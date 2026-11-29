@@ -4,10 +4,10 @@
 
 Tensora GIS is an engineering-grade geospatial modeling and simulation suite designed for highway, railway, and municipal infrastructure projects. Built with TypeScript and React, Tensora GIS unifies four core engineering disciplines into a cohesive, high-performance web platform powered by real global Digital Elevation Models (DEMs):
 
-1. **Stormwater Catchment, Stream Delineation & DPR Cross-Drainage Hydraulics** - Real Earth D8 flow accumulation, formation modeling, 70%-framed delineation reports, and multi-codal DPR Excel workbooks (IRC / MoRTH / IS vs. FHWA / AASHTO / USGS).
-2. **Water Distribution Modelling & Transient Surge** - EPANET-standard Global Gradient Algorithm (GGA), Extended Period Simulation (EPS) with diurnal patterns, Fire Flow analysis, Darwin automated pipe optimization, and Joukowsky/Allievi Water Hammer physics with 1D Method of Characteristics (MOC).
-3. **Wastewater Collection & Sewer Hydraulics** - EPA SWMM 5.2 engine, circular partial-flow Manning hydraulics, 1D Saint-Venant Dynamic Wave routing with Preissmann virtual slot, tractive force self-cleansing checks, drop structures, lift station pumping cycles, Pomeroy-Parkhurst $\text{H}_2\text{S}$ corrosion, and I&I analysis.
-4. **River Analysis & 2D Hydrodynamic CFD** - In-browser 2D Saint-Venant shallow-water finite-volume solver with WebGPU hardware acceleration, authentic solid civil structures, modifiable mesh shaping along river centerlines, well-balanced Audusse hydrostatic reconstruction, LiDAR bathymetric carving, and interactive 3D ParaView/OpenFOAM exports.
+1. **Stormwater Catchment, Stream Delineation & DPR Cross-Drainage Hydraulics** - Real Earth D8 flow accumulation, formation modeling, 70%-framed delineation reports, and 5-sheet multi-codal DPR Excel workbooks (`IRC:SP:13-2022` / `IRC:SP:42-2014` / `IRC:78-2014` / `IS 458:2021` vs. `FHWA HDS-5` / `AASHTO` / `USGS` / `HEC-18`).
+2. **Water Distribution Modelling & Transient Surge** - EPANET-compatible Global Gradient Algorithm (GGA), Extended Period Simulation (EPS) with diurnal patterns, Fire Flow analysis, Darwin automated pipe optimization, and Joukowsky/Allievi Water Hammer physics with 1D Method of Characteristics (MOC), plus 11-sheet Excel export.
+3. **Wastewater Collection & Sewer Hydraulics** - EPA SWMM `.INP`-compatible hydraulic solver, circular partial-flow Manning hydraulics, 1D Saint-Venant Dynamic Wave routing with Preissmann virtual slot & CSR BiCGSTAB Jacobian solve, tractive force self-cleansing checks, drop structures, lift station pumping cycles, Pomeroy-Parkhurst $\text{H}_2\text{S}$ corrosion, I&I analysis, and 12-sheet Excel export.
+4. **River Analysis & 2D Hydrodynamic CFD** - In-browser 2D Saint-Venant shallow-water finite-volume solver with WebGPU/WebGL2/CPU execution paths, authentic solid civil structures, modifiable mesh shaping along river centerlines, well-balanced Audusse hydrostatic reconstruction, LiDAR bathymetric carving, 8-sheet DPR Excel export, and interactive 3D ParaView VTK / OpenFOAM case exports.
 
 ---
 
@@ -41,32 +41,32 @@ Designed specifically for road and railway corridor cross-drainage culvert desig
 
 - **Corridor Ingestion & Linear Referencing**: Ingests alignment vectors (`.kml` / `.kmz`) and survey chainage registers (`.csv` / `.xlsx`). Interactively projects any station perpendicularly onto the 3D alignment, reporting coordinates in both Decimal Degrees and Degrees-Minutes-Seconds (DMS).
 - **Physical Formation Modeling**: Models the embankment cross-section ($12\text{ m}$ formation half-width) and cuts the formation to simulate culvert invert placement at the true toe of slope, preventing artificial upstream pooling or false catchment truncation.
-- **Priority-Flood D8 Routing**: Resolves hydrological flow directions, accumulates upstream drainage areas, and extracts the primary channel draining directly into the target crossing.
+- **Depression Filling & D8 Routing**: Resolves depressions in conditioned DEM cells (`fillDepressions`), accumulates upstream D8 drainage areas (`computeD8Accumulation`), and extracts the primary channel draining directly into the target crossing.
 - **Dynamic Scope Expansion**: Automatically evaluates relief drop ($\Delta h$). If drop is under $5\text{ m}$, the analysis radius systematically scales ($500\text{ m} \to 1{,}000\text{ m} \to 2{,}000\text{ m}$) to locate the true hydrologic divide.
 - **Spatially Distributed Green-Ampt Infiltration Physics**: Full USDA 7-soil parameter classification table ($K_s$, $\psi$, $\theta_s$, $\theta_r$, $n$). Evaluates the time-to-ponding criterion $F_p = \frac{K_s \psi \Delta\theta}{i - K_s}$ and executes an implicit Newton-Raphson solver for cumulative infiltration depth $F(t)$ and Hortonian overland excess $i_{eff}(t)$ with tolerance $< 10^{-9}\text{ m}$.
-- **2D Semi-Implicit Diffusive-Wave Overland Routing**: 2D local inertial formulation (Bates et al., 2010) with adaptive CFL gravity-wave time-stepping, embankment toe ponding, culvert abstraction coupling, and WebGPU WGSL compute kernel acceleration (`src/river/gpu/overland_diffusive.wgsl`).
+- **2D Semi-Implicit Diffusive-Wave Overland Routing**: 2D local inertial formulation (Bates et al., 2010) with adaptive CFL gravity-wave time-stepping, embankment toe ponding, culvert abstraction coupling, and standalone WebGPU WGSL compute shader (`src/river/gpu/overland_diffusive.wgsl`).
 - **FHWA HDS-5 Culvert Rating Hydraulics**: Inlet control (Form 1 unsubmerged / Form 2 submerged) with smooth transition blending, full-barrel and part-full outlet control energy balance ($H_L = (K_e + 19.63 n^2 L / R_h^{4/3} + 1) V^2 / 2g$), governing headwater rating curve $HW(Q)$, and inverse bisection rating solver $Q(HW)$.
 - **Dual Engineering Codal Provisions (Indian vs. International)**:
   - **Indian Codal Provisions**:
-    - **Standards**: IRC:SP:13-2004, IRC:5-2015, IRC:SP:42, IS 456, IS 10430.
+    - **Standards**: `IRC:SP:13-2022`, `IRC:SP:42-2014`, `IRC:78-2014`, `IS 458:2021`.
     - **Rational Method**: $Q_r = 0.028 \cdot P \cdot f \cdot I_c \cdot A$ with Kirpich overland time of concentration $t_c = 0.0195 \cdot (L^{0.77} / S^{0.385})$ and rainfall intensity $I_c = \frac{F}{(t_c + c)^d}$.
     - **Empirical Flood Envelopes**: Dickens ($Q = C_d A^{3/4}$), Ryves ($Q = C_y A^{2/3}$), and Inglis ($Q = \frac{124 A}{\sqrt{A + 10.4}}$).
     - **Regime Hydraulics & Scour**: Lacey regime waterway width $W = 4.825 \sqrt{Q}$, Molesworth afflux $h_a = \left(\frac{V^2}{17.88} + 0.015\right) \left(\left(\frac{A}{a}\right)^2 - 1\right)$, and Lacey regime scour depth $d_{sm} = 1.34 \left(\frac{q^2}{f_{Lacey}}\right)^{1/3}$ with codal bend/pier multiplier ($1.50 - 2.00$).
     - **Compliance Thresholds**: Velocity $0.60 - 3.00\text{ m/s}$, Max Afflux $h_a \le 0.30\text{ m}$, Max $HW/D \le 1.20$.
   - **International Standards**:
-    - **Standards**: FHWA HDS-5, AASHTO, USGS National Streamflow Statistics (NSS), USBR, HEC-18 / HEC-20.
+    - **Standards**: `FHWA HDS-5`, `AASHTO`, `USGS NSS`, `USBR`, `HEC-18 / HEC-20`.
     - **Rational Method**: $Q = 0.00278 \cdot C \cdot I \cdot A$ (metric) with USGS regional regression envelope $Q = a \cdot A^b$.
     - **Culvert Hydraulics & Scour**: FHWA waterway multiplier $3.65 \sqrt{Q}$, USBR backwater, and HEC-18 contraction/local scour depth ($d_s / y_0 = 2.0 K_1 K_2 K_3 (a / y_0)^{0.65} Fr_1^{0.43}$).
     - **Compliance Thresholds**: Velocity $0.90 - 4.50\text{ m/s}$, Max Backwater $h_a \le 0.15\text{ m}$, Max $HW/D \le 1.50$.
   - **Live Standard Switcher**: Global UI toggle in both the Header and ReportCard dynamically switches all active calculation sheets, formulas, and labels in real time.
 - **Shared Detailed Project Report (DPR) 5-Worksheet Excel Architecture**:
-  - `src/utils/dprExcelBase.ts`: Single-source truth for typography (Calibri/Consolas), 60+ engineering number formats, cell borders, fill palettes, and codal constants lookup tables.
-  - `src/utils/stormwaterDprBuilder.ts` & `src/server/stormwaterDprWorkbook.ts`: Generates a fully formatted 5-worksheet DPR workbook with live UPPERCASE Excel formulas, cell cross-references, conditional formatting rules, and embedded 70% framed North-up catchment snapshot:
+  - `src/utils/dprExcelBase.ts`: Single-source truth for typography (`Calibri`/`Consolas`), engineering number formats, cell borders, fill palettes, and codal constants lookup tables.
+  - `src/utils/stormwaterDprBuilder.ts` & `src/server/excelGenerator.ts`: Generates a formatted 5-worksheet DPR workbook with live UPPERCASE Excel formulas, cell cross-references, conditional formatting rules, and embedded 70% framed North-up catchment snapshot:
     1. `00_Codal_Constants`: Live tabular lookups of codal constants, runoff coefficients, velocity envelopes, afflux limits, and scour multipliers.
     2. `01_CD_Executive_Summary`: Alignment, chainage, coordinates, high-resolution snapshot, and dynamic KPI links to calculations.
     3. `02_Hydrology_Worked_Calcs`: Full step-by-step worked formulas ($t_c, I_c, Q_r$, empirical envelopes, and $Q_{design}$).
     4. `03_Culvert_Hydraulics_Scour`: Lacey waterway, Manning barrel capacity, velocity compliance, afflux, $HW/D$, and regime scour.
-    5. `04_Catchment_Hypsometry`: 25+ elevation bands detailing area distribution, cumulative hypsometry, and stream profile.
+    5. `04_Catchment_Hypsometry`: Elevation bands detailing area distribution, cumulative hypsometry, and stream profile.
 - **Offline Client Excel Parity**: ExcelJS is bundled directly into the client production bundle with background prewarming (`prewarmExcelJS()`), guaranteeing 100% offline DPR generation on static hosts (GitHub Pages) with zero broken CDN chunks. Safe 10-second deferred blob URL cleanup prevents premature download cancellation.
 
 ### 2. Water Distribution & Transient Surge Modelling
@@ -92,7 +92,7 @@ Comprehensive pressurized pipeline network analysis based on the EPANET Global G
 
 ### 3. Wastewater Collection & SWMM Sewer Hydraulics
 
-Full dynamic sanitary and storm sewer modeling running on the EPA SWMM 5.2 computational engine with Bentley SewerGEMS-grade capabilities:
+Dynamic sanitary and storm sewer modeling implemented in TypeScript with full EPA SWMM 5.2 `.INP` file interoperability (`swmmParser.ts`, `wastewaterHydraulicsEngine.ts`, `dynamicWaveSolver.ts`):
 
 - **Collection Network Topology**: Manholes, Gravity Conduits, Wet Wells, Lift Station Pumps, Force Mains, and Outfalls.
 - **Full 1D Saint-Venant Dynamic Wave Routing with Preissmann Virtual Slot**: Continuity and momentum PDE conservation laws with a narrow Preissmann slot ($T_s = \frac{g A_{full}}{a^2}$) appended along the pipe crown when depth exceeds barrel diameter ($y > D$). Unifies open-channel gravity Manning flow and pressurized pipe surcharging within a single continuous hyperbolic system without numerical switching.
@@ -107,42 +107,41 @@ Full dynamic sanitary and storm sewer modeling running on the EPA SWMM 5.2 compu
 - **Inflow & Infiltration (I&I) Routing**: Groundwater baseline infiltration plus RTK unit hydrograph wet weather inflow calculations.
 - **Automated Pipe Sizing & Slope Sizing**: Automatically adjusts diameters and minimum gradients to eliminate surcharges while satisfying self-cleansing constraints.
 - **EPA SWMM Two-Way Interoperability**: Full parsing and export of `[OPTIONS] FLOW_ROUTING DYNWAVE`, `INERTIAL_DAMPING`, and conduit surcharge attributes.
-- **10-Worksheet Calculation Workbook**: Multi-worksheet calculation register covering Network Overview, Manhole Register, Gravity Pipe Hydraulics, Pump Stations, Outfalls, 24-Hr Routing, Auto-Design, Corrosion, and I&I.
+- **12-Worksheet Calculation Workbook**: Multi-worksheet calculation register (`wastewaterExcelExport.ts`) covering `00_Codal_Constants`, `Executive_Summary`, `Manhole_Schedule`, `Gravity_Conduit_Hydraulics`, `Lift_Stations_And_Pumps`, `Force_Main_Hydraulics`, `EPS_24Hr_Dynamic_Routing`, `Automated_Pipe_Sizing_Design`, `H2S_Corrosion_and_Odor_Risk`, `Inflow_Infiltration_Analysis`, `Outfall_and_Discharge_Summary`, and `Dynamic_Wave_Geyser_Results`.
 
 ### 4. River Analysis & 2D Hydrodynamic CFD Modelling
 
 Tensora GIS includes an in-browser two-dimensional depth-averaged Saint-Venant shallow-water hydrodynamic solver with coupled depth-averaged RANS turbulence and sediment transport running client-side, designed to simulate real river reaches, floodplains, and hydraulic structures directly on the user's computer:
 
 - **In-Browser Hardware Acceleration (WebGPU / WebGL2 / CPU)**:
-  - **Client-Side Hardware Execution**: Solves the 2D finite-volume shallow-water equations in real time using the client machine's integrated or discrete GPU via WebGPU compute shaders (`WGSL`).
-  - **GPGPU & CPU Fallbacks**: Seamless fallback to WebGL2 floating-point render textures (`GLSL`) and a multi-threaded CPU reference solver in TypeScript.
-  - **Live Telemetry**: Interactive simulation operating at up to 60 FPS with live computational throughput metrics (MegaCells/sec).
+  - **Client-Side Hardware Execution**: Solves the 2D finite-volume shallow-water equations on the client machine's integrated or discrete GPU via WebGPU compute shaders (`WGSL`).
+  - **GPGPU & CPU Fallbacks**: Seamless fallback to WebGL2 floating-point render textures (`GLSL`) and a single-threaded CPU reference solver in TypeScript (`cpuSolver.ts`).
+  - **Live Telemetry**: Interactive simulation loop with real-time frame rate and computational throughput readouts.
 - **2nd-Order MUSCL-Hancock Space-Time Reconstruction**:
-  - Piecewise linear spatial reconstruction with TVD Minmod and Van Leer limiters across curvilinear quad cells.
-  - Audusse well-balanced water surface elevation reconstruction ($\eta = h + z_b$) strictly preserving the Lake-at-Rest C-property ($< 10^{-7}\text{ m/s}$ spurious velocities over complex bathymetry).
-  - Half-step Hancock predictor at cell centroids eliminating numerical diffusion in vortex wakes and shear layers.
+  - Piecewise linear spatial reconstruction with TVD Minmod and Van Leer limiters across curvilinear quad cells (`reconstructMusclFaceStates`, `src/river/gpu/muscl_reconstruct.wgsl`).
+  - Audusse well-balanced water surface elevation reconstruction ($\eta = h + z_b$) strictly preserving the Lake-at-Rest C-property ($< 10^{-5}\text{ m/s}$ verified threshold; $< 2\times 10^{-7}\text{ m/s}$ observed on benchmark drops).
+  - Half-step Hancock predictor at cell centroids with 2x2 curvilinear metric Jacobian transformation.
 - **GPU Local Time-Stepping (LTS) Sub-Cycling**:
-  - Anisotropic cell CFL evaluation partitioned into $2^k$ power-of-two tiers ($1\times, 2\times, 4\times, 8\times$) in WebGPU WGSL (`src/river/gpu/lts_subcycle.wgsl`).
-  - Interface flux accumulators preserve exact machine-precision mass conservation between cells of differing LTS tiers, accelerating wide overbank simulations by $3\times - 5\times$.
+  - Anisotropic cell CFL evaluation partitioned into $2^k$ power-of-two tiers ($1\times, 2\times, 4\times, 8\times$) via `computeCellLtsTiers` and standalone WebGPU WGSL (`src/river/gpu/lts_subcycle.wgsl`).
 - **Weakly Dispersive Non-Hydrostatic Dynamic Pressure Projection**:
   - Decomposes total pressure into hydrostatic ($\rho g (\eta - z)$) plus depth-averaged dynamic non-hydrostatic pressure ($q$).
-  - Solves the 2D elliptic Poisson equation on GPU (`src/river/gpu/poisson_cg.wgsl`) and CPU via Jacobi / Conjugate Gradient iteration, projecting divergence-free velocities to capture vertical accelerations over submerged weirs and bridge decks.
+  - Solves the discrete 2D elliptic Poisson system via Gauss-Seidel SOR relaxation on CPU (`applyNonHydrostaticPressureCorrection`) and ping-pong Jacobi relaxation in WGSL (`src/river/gpu/poisson_cg.wgsl`), projecting divergence-free velocities over submerged structures.
 - **Bank Slumping & Critical Angle-of-Repose Avalanching**:
-  - Couples Exner morphodynamics with an angle-of-repose avalanching algorithm. When local bed slope exceeds $\phi_{submerged} \approx 30^\circ - 33^\circ$, excess sediment is redistributed laterally to downhill neighbors, guaranteeing exact volume conservation ($\sum \Delta z_b A_c = 0$) and preventing unphysical vertical cliffs.
+  - Couples Exner morphodynamics with an angle-of-repose avalanching algorithm. When local bed slope exceeds submerged angle of repose, excess sediment is redistributed laterally to downhill neighbors, preserving global volume conservation ($\sum \Delta z_b A_c = 0$).
 - **Solid Civil Hydraulic Structures & Flow Disruption (Coupled CFD)**:
-  - Structures are **authentic 2D closed solid civil bodies with physical thickness**, not decorative lines or polylines.
-  - **Physical Flow Disruption**: Water flow cannot penetrate solid structure cells ($h = 0$, $\mathbf{u} = 0$, strictly enforced via no-slip zero-flux reflective boundary walls). River currents strike the upstream face, creating dynamic stagnation pressure heads, backwater curves, and wake vortex recirculation zones downstream.
-  - **10 Supported Civil Structure Types**:
-    1. *Bridge Piers*: Sharp-nosed ($K_1=0.7$), round-nosed ($0.9$), circular ($1.0$), and square ($1.1$) piers with drag force ($F_d = \frac{1}{2} C_D \rho A V^2$), HEC-18 localized scour depth estimation, and wake turbulence shedding.
-    2. *Spur Dikes / Groynes*: Bank-anchored deflecting groynes with adjustable permeability ($0.0$ rock mound to $0.5$ timber piles), deflection angle ($70^\circ$ repelling to $110^\circ$ attracting), and Melville & Coleman head scour depth estimation.
-    3. *Levees & Floodwalls*: 100% lateral solid flow barriers with broad-crested weir overtopping and Villemonte submergence correction.
-    4. *Hydraulic Control Weirs*: Broad-crested and sharp-crested discharge formulations ($Q = C_d L H^{3/2}$) with submergence reduction.
-    5. *River Training Deflectors & Guide Walls*: Multi-point guide bunds redirecting high-velocity flow to protect vulnerable banks and intakes.
-    6. *Multi-Span Highway Bridges*: Yarnell pier drag headloss, submerged low-chord orifice pressure flow, and roadway deck weir overtopping.
-    7. *Box Culverts*: Dual-mode FHWA HDS-5 governing rating curves (Inlet Control vs. Outlet Control full-barrel pipe friction).
-    8. *Sluice & Radial Gates*: Underflow and free overflow orifice discharge with transition hydraulics.
-    9. *Road Embankments*: Highway embankment weir overflow modeling overtopping lanes during extreme flood events.
-    10. *Geometric Solid Obstacles*: Rotated rectangular caissons, circular cylinders/islands, and arbitrary multi-vertex solid polygons.
+  - Structures are **2D solid/modulated civil bodies with physical thickness** (`cellIndices`), not decorative polylines.
+  - **Physical Flow Disruption**: Solid cells enforce $h = 0$, $\mathbf{u} = 0$ with reflective wall conditions (`reflectWallVelocity`), creating upstream stagnation heads, backwater curves, and wake shear.
+  - **15 Supported `RiverStructureType` Definitions (Across 10 Civil Structure Categories)**:
+    1. *Bridge Piers (`bridge-pier`)*: Sharp-nosed, round-nosed, circular, and square piers with drag coefficient $C_D$ and HEC-18 local scour depth estimation.
+    2. *Spur Dikes / Groynes (`spurdike`)*: Bank-anchored deflecting groynes with adjustable permeability, deflection angle, and Melville & Coleman head scour depth estimation.
+    3. *Levees & Floodwalls (`levee`)*: Lateral flow barriers with broad-crested weir overtopping and submergence checks.
+    4. *Hydraulic Control Weirs (`weir`)*: Broad-crested and sharp-crested discharge formulations ($Q = C_d L H^{3/2}$) with head differential gating.
+    5. *River Training Deflectors & Guide Walls (`custom-deflector`)*: Multi-point guide bunds redirecting high-velocity flow.
+    6. *Multi-Span Highway Bridges (`bridge`)*: Pier drag headloss, submerged low-chord orifice pressure flow, and roadway deck weir overtopping.
+    7. *Box Culverts (`culvert`)*: Bidirectional head-differential orifice/outlet hydraulics.
+    8. *Sluice & Radial Gates (`gate`)*: Bidirectional underflow gate discharge.
+    9. *Road Embankments (`embankment`)*: Embankment weir overflow overtopping checks.
+    10. *Geometric Solid & Linear CAD Obstacles (`line`, `polyline`, `polygon`, `rectangle`, `circle`, `obstacle`)*: Freehand lines/walls, 3-point rotated rectangles, circular caissons/islands, and arbitrary multi-vertex polygons.
 - **Intelligent Full-River Reach Coverage & Centerline Mesh Generation**:
   - **Full-River Reach Coverage by Default**: For all 30 global rivers in `GLOBAL_RIVER_DATABASE`, HydroRIVERS, and user-detected waterways, the computational mesh defaults to spanning 100% of the entire river reach from upstream inlet to downstream outlet with zero coordinate skew or geographic drift.
   - **Adaptive 2D CFD Discretization**: Automatically determines optimal streamwise cell count ($n_x = 25 - 160$) and spacing ($\Delta x$) based on channel width $W_{\text{mean}}$ and reach length $L_{\text{reach}}$, synthesizing well-conditioned aspect ratios ($1.0 \le \Delta x / \Delta y \le 2.0$) and total cell counts ($300 - 1{,}300$ cells) that execute at a silky smooth 60 FPS in WebGPU WGSL and CPU solvers.
@@ -176,12 +175,12 @@ Tensora GIS includes an in-browser two-dimensional depth-averaged Saint-Venant s
     - *Standard $k-\varepsilon$ and $k-\omega$ SST*: Depth-averaged transport equations with Rastogi & Rodi (1978) bed-shear source terms ($P_{kv} = u_*^3/h$, $P_{\epsilon v} = 3.6 u_*^4/h^2$) that prevent catastrophic $\epsilon$ blowup in shallow water, preserving physical eddy viscosity $\nu_t$.
   - **Coupled Sediment Transport & Morphodynamics**:
     - 2D advection-diffusion of suspended sediment plume dispersion.
-    - Empirical transport capacities (Engelund & Hansen total load, Meyer-Peter & Müller bedload, van Rijn).
+    - Empirical transport capacities (Engelund & Hansen total load, Meyer-Peter & Müller bedload, van Rijn, and Toffaleti).
     - Exner equation bed elevation updates coupled directly to local water depth ($h^{n+1} = \max(0, h^n - \Delta z_b)$) with wall boundary flux masking to prevent artificial mass loss.
   - **Reynolds Transport Outflow Tracking**: Physical downstream boundary outflow integration ($Q_{out}$) ensures accurate cumulative mass conservation auditing.
 - **LiDAR Survey Point Cloud Ingestion & Bathymetric Rectification**:
   - **Multi-Format Ingestion**: Parses Lat/Lng/Elev, Lng/Lat/Elev, and local metric $[X, Y, Z]$ total station and terrestrial LiDAR point clouds with automatic geo-referencing.
-  - **Adaptive Spatial Bucket Expansion**: Expands IDW search radius up to 8 buckets ($R \approx 320\text{ m}$) guaranteeing **100% terrain coverage** even on sparse surveys or elongated meshes.
+  - **Adaptive Spatial Bucket Expansion**: Expands IDW search radius up to 8 buckets ($R \approx 320\text{ m}$) to interpolate sparse surveys or elongated meshes.
   - **Downstream Monotonic Thalweg Enforcement**: Enforces a non-increasing bed profile downstream to eliminate spurious adverse slope humps.
   - **Hydro-Enforced Bathymetry Carving**: Carves active wet channels below LiDAR water surface plateaus while preserving elevated floodplain overbanks with dual-zone Manning roughness.
 - **Curated Global Benchmark Reaches & Procedural Terrain Synthesis**:
@@ -189,9 +188,9 @@ Tensora GIS includes an in-browser two-dimensional depth-averaged Saint-Venant s
   - **Procedural Reach Generation**: For locations outside the 30 curated reaches, the engine queries the Copernicus 30m DEM and creates a procedural reach along the sampled terrain slope when clicking on the map.
 - **In-Browser Hydrodynamic Visualization & Reporting**:
   - Continuous color contour maps for depth ($h$), velocity magnitude ($|\mathbf{V}|$), total dynamic head ($H$), turbulent kinetic energy ($k$), water surface elevation ($\text{WSE}$), Froude number ($\text{Fr}$), bed shear stress ($\tau_b$), eddy viscosity ($\nu_t$), sediment concentration ($C$), and bed morphodynamics ($\Delta z_b$).
-  - Animated continuous streamlines and velocity direction arrows.
-  - NASA SWOT radar altimetry comparison (WSE difference, Nash-Sutcliffe Efficiency NSE, and Strickler roughness adjustment).
-  - 6-sheet engineering Excel workbook (`.xlsx`) export detailing Executive Summary, 2D Hydrodynamics Flow Field, RANS Turbulence Diagnostics, Sediment Transport & Morphodynamics, Hydraulic Structures, and NASA SWOT Calibration.
+  - Animated continuous streamlines, velocity direction arrows, and interactive 3D ParaView-style visualizer (`ParaView3DVisualizer`) with cut-plane slicing and RK2 streamline traces.
+  - NASA SWOT radar altimetry comparison (`evaluateSwotCalibration`: WSE difference, Nash-Sutcliffe Efficiency `nse` when pass data varies / `null` for constant-target passes, and Strickler roughness adjustment).
+  - **8-sheet IRC:89-2019 DPR Engineering Excel workbook (`.xlsx`)** export (`00_IRC89_Codal_Constants`, `01_Executive_Summary`, `02_Worked_River_Training_Calcs`, `03_2D_Hydrodynamics`, `04_RANS_Turbulence`, `05_Sediment_Morphodynamics`, `06_Hydraulic_Structures`, `07_SWOT_Calibration`), plus North-up ESRI ASCII Grid (`.asc`), GeoJSON, and CSV exports.
 
 ---
 
@@ -236,20 +235,20 @@ Tensora GIS utilizes a dual-mode hybrid architecture:
 tensora-gis/
 ├── .github/workflows/         # CI and GitHub Pages deployment pipelines
 ├── scripts/                   # Automated regression and physics self-test suites
-│   ├── engine-selftest.ts             # 77 offline hydrology, Green-Ampt, 2D diffusive & FHWA HDS-5 tests
-│   ├── verify-stormwater-excel.ts     # Excel export & 70% snapshot verification
-│   ├── wastewater-selftest.ts         # SWMM 5.2 Dynamic Wave, Preissmann slot, CSR BiCGSTAB & geyser test suite
+│   ├── engine-selftest.ts             # Hydrology, Green-Ampt, 2D diffusive & FHWA HDS-5 (74 offline / 126 live DEM)
+│   ├── verify-stormwater-excel.ts     # 5-sheet Stormwater DPR Excel export & formula verification (118 checks)
+│   ├── wastewater-selftest.ts         # SWMM .INP, Dynamic Wave Preissmann slot, BiCGSTAB & geyser suite
 │   ├── water-transient-selftest.ts    # EPANET GGA, EPS, Fire Flow, 1D MOC & DVCM column separation suite
-│   ├── river-cfd-selftest.ts          # 2D Shallow-Water Saint-Venant FVM solver tests
-│   ├── knowledge-graph-selftest.ts    # 8.5M Reach census & spatial shard loader
+│   ├── river-cfd-selftest.ts          # 2D Shallow-Water Saint-Venant FVM solver & 8-sheet DPR Excel tests
+│   ├── knowledge-graph-selftest.ts    # 30-reach catalog, 1°×1° shard format & procedural synthesis checks
 │   ├── turbulence-selftest.ts         # Depth-averaged RANS (k-ε, k-ω SST) closure tests
 │   ├── sediment-selftest.ts           # Exner morphodynamics & sediment transport
-│   ├── openfoam-3d-selftest.ts        # OpenFOAM case directory (.zip) & blockMeshDict
+│   ├── openfoam-3d-selftest.ts        # OpenFOAM case directory (.zip), STL alignment & blockMeshDict
 │   ├── autocad-cfd-paraview-selftest.ts # Solid CAD structures & ParaView VTK export
-│   ├── gpu-solver-selftest.ts         # WebGPU / WebGL2 / CPU parity, MUSCL-Hancock, LTS & avalanching benchmarks
+│   ├── gpu-solver-selftest.ts         # WGSL/GLSL shader audits, CPU C-property, MUSCL, LTS & avalanching
 │   ├── solid-cfd-mesh-selftest.ts     # Solid structure footprinting & flow disruption
 │   ├── move-mesh-selftest.ts          # Pure drag & drop Leaflet interactive mesh alignment
-│   ├── lidar-accuracy-selftest.ts     # LiDAR IDW parsing, Audusse C-property & Toro S* HLLC
+│   ├── lidar-accuracy-selftest.ts     # LiDAR IDW parsing, Audusse C-property & normal inflow mass flux
 │   └── verify-crossing.ts             # End-to-end corridor crossing verification
 ├── server.ts                  # Express backend & Vite middleware server
 ├── src/
@@ -269,20 +268,20 @@ tensora-gis/
 │   ├── river/                 # River Analysis & 2D Hydrodynamic CFD Core Engine
 │   │   ├── calibration/       # NASA SWOT radar altimetry assimilation & Manning n tuning
 │   │   ├── components/        # Specialized physics panels (Turbulence, Sediment, LiDAR, etc.)
-│   │   ├── data/              # 8.5M Reach HydroRIVERS catalog & spatial shard loader
-│   │   ├── export/            # OpenFOAM 3D case packager, ParaView VTK & Excel exports
+│   │   ├── data/              # 30 curated world river reaches, SWOT benchmark metadata & shard loader
+│   │   ├── export/            # 8-sheet River DPR Excel, GeoJSON, North-up ASCII Grid & CSV exporters
 │   │   ├── geometry/          # Mesh generation, arbitrary shaping, deformation & LiDAR IDW
 │   │   ├── gpu/               # WebGPU WGSL compute, WebGL2 GLSL & CPU reference solvers
+│   │   ├── openfoam/          # OpenFOAM 3D case packager, watertight STL & ParaView VTK exporter
 │   │   ├── sediment/          # Multi-formula sediment transport & Exner morphodynamics
-│   │   ├── solver/            # Finite-volume 2D Saint-Venant solver & CFL time-stepper
+│   │   ├── solver/            # Finite-volume 2D Saint-Venant engine & CFL time-stepper
 │   │   ├── structures/        # Authentic solid CAD civil hydraulic structures & CFD coupling
 │   │   ├── turbulence/        # Depth-averaged RANS models (Mixing length, k-ε, k-ω SST)
 │   │   └── types/             # Hydrodynamic, mesh, and solver interface definitions
 │   ├── data/                  # Standard reference alignments and sample networks
 │   ├── server/                # Server-side snapshot canvas & Excel generators
-│   │   ├── snapshotCanvas.ts          # Server-side @napi-rs/canvas rasterization
-│   │   ├── stormwaterDprWorkbook.ts   # Server-side 5-worksheet DPR Excel builder
-│   │   └── index.ts                   # Server export index
+│   │   ├── excelGenerator.ts          # Server-side 5-worksheet DPR Excel builder
+│   │   └── snapshotGenerator.ts       # Server-side @napi-rs/canvas rasterization
 │   ├── types/                 # TypeScript interfaces and engineering data models
 │   └── utils/                 # Hydraulic, hydrological, and geospatial computation engines
 │       ├── geoUtils.ts                # Geodesy, Haversine, DMS formatting, polyline math
@@ -301,7 +300,7 @@ tensora-gis/
 │       ├── swmmParser.ts              # EPA SWMM .INP parser/exporter with [PATTERNS] & inverts
 │       ├── dynamicWaveSolver.ts       # 1D Dynamic Wave Preissmann slot sewer solver
 │       ├── wastewaterHydraulicsEngine.ts # Partial-flow Manning & lift station solver
-│       └── wastewaterExcelExport.ts   # 10-sheet wastewater calculation workbook
+│       └── wastewaterExcelExport.ts   # 12-sheet wastewater calculation workbook
 ├── index.html                 # Single SPA HTML entrypoint
 └── package.json               # Dependencies and build scripts
 ```
@@ -356,17 +355,21 @@ npm test
 # Run dedicated River CFD, GPU, CAD Solid & LiDAR verification suites (10 suites)
 npm run test:river
 
-# Run comprehensive Stormwater DPR Excel export assertion suite (116 assertions)
+# Run comprehensive Stormwater DPR Excel export assertion suite (118 checks)
 npx tsx scripts/verify-stormwater-excel.ts
 
 # Individual module self-tests:
-npx tsx scripts/gpu-solver-selftest.ts         # WebGPU, WebGL2, CPU parity & performance
-npx tsx scripts/solid-cfd-mesh-selftest.ts    # Solid CAD civil structures & CFD flow disruption
-npx tsx scripts/move-mesh-selftest.ts         # Interactive Leaflet gizmo mesh drag-and-drop
-npx tsx scripts/lidar-accuracy-selftest.ts    # LiDAR IDW parsing, Audusse C-property & Toro S*
-npx tsx scripts/engine-selftest.ts --offline  # 77 offline stormwater delineation tests
-npx tsx scripts/wastewater-selftest.ts        # SWMM hydraulic engine stability & 10-run suite
-npx tsx scripts/water-transient-selftest.ts   # EPANET GGA, EPS, Fire Flow & Hammer surge
+npx tsx scripts/gpu-solver-selftest.ts         # WGSL/GLSL shader audits, CPU C-property, MUSCL & LTS
+npx tsx scripts/solid-cfd-mesh-selftest.ts     # Solid CAD civil structures & CFD flow disruption
+npx tsx scripts/move-mesh-selftest.ts          # Interactive Leaflet gizmo mesh drag-and-drop
+npx tsx scripts/lidar-accuracy-selftest.ts     # LiDAR IDW parsing, Audusse C-property & mass conservation
+npx tsx scripts/engine-selftest.ts --offline   # 74 offline stormwater delineation tests (omit flag for 126 live DEM tests)
+npx tsx scripts/verify-crossing.ts             # Live DEM corridor crossing verification (17 checks)
+npx tsx scripts/api-selftest.ts                # End-to-end Express API, snapshot, KML, 5-sheet Excel & OpenFOAM checks (40 checks; requires running server)
+npx tsx scripts/global-river-selftest.ts       # Live Copernicus DEM river reach ingestion check
+npx tsx scripts/wastewater-selftest.ts         # SWMM .INP, Dynamic Wave, BiCGSTAB & multi-model checks
+npx tsx scripts/water-transient-selftest.ts    # EPANET GGA, EPS, Fire Flow & 1D MOC surge
+npx tsx scripts/water-stability-10runs.ts      # 10-run EPANET + 1D MOC stress stability checks
 ```
 
 ---
@@ -385,22 +388,22 @@ docker build -t tensora-gis .
 docker run -p 8080:3000 tensora-gis
 ```
 
-The container includes Node 22, installs all native build tools required for `@napi-rs/canvas`, builds the client assets, and launches the Express production server. Ready for deployment on Google Cloud Run, AWS App Runner, Render, Railway, or Fly.io.
+The container uses `node:22-slim`, builds the Vite SPA in a builder stage, copies compiled `dist/` plus Express runtime dependencies (`@napi-rs/canvas` prebuilt native addon, `exceljs`, `tsx`), exposes a `/api/health` `HEALTHCHECK`, and starts the Express production server on port 3000. Ready for deployment on Google Cloud Run, AWS App Runner, Render, Railway, or Fly.io.
 
 ### Static Hosting (GitHub Pages)
 
-The repository automatically deploys to GitHub Pages on every push to `master` via GitHub Actions (`.github/workflows/deploy-pages.yml`). When running in a purely static environment, all computation engines, canvas snapshot generators, and Excel builders gracefully execute inside the browser runtime.
+The repository automatically deploys to GitHub Pages on every push to `master` via GitHub Actions (`.github/workflows/deploy-pages.yml`), running `npm run lint` and `npm test` prior to building. When running in a purely static environment, all computation engines, canvas snapshot generators, and Excel builders execute inside the browser runtime.
 
 ---
 
 ## Engineering Standards & Data Integrity
 
-- **Open Standards**: Fully compatible with EPA SWMM 5.2 and EPANET 2.2 input and output standards.
-- **Dual Engineering Codal Provisions**: Unifies Indian codal provisions (IRC:SP:13-2004, IRC:5-2015, IRC:SP:42, IS 456, Lacey / Khosla) and International standards (FHWA HDS-5, AASHTO, USGS NSS, USBR, HEC-18 / HEC-20) with live formula recalculation.
-- **WAI-ARIA Accessibility**: Complete keyboard navigation, non-blocking notification banners (zero intrusive `alert()` popups), and standard dialog roles (`role="dialog"`, `aria-modal="true"`, `Escape` key close handlers) across all engineering modal interfaces.
-- **Zero Fabrication Guarantee**: The engine never invents baseline elevations or speculative hydrologic divides; any unavailable DEM tile or unverified boundary surfaces transparently with diagnostic telemetry.
+- **Open Standards**: File-format interoperability with EPA SWMM 5.2 and EPANET 2.2 `.INP` models.
+- **Dual Engineering Codal Provisions**: Unifies Indian codal provisions (`IRC:SP:13-2022`, `IRC:SP:42-2014`, `IRC:78-2014`, `IS 458:2021`, `IRC:89-2019`, Lacey / Molesworth) and International standards (`FHWA HDS-5`, `AASHTO`, `USGS NSS`, `USBR`, `HEC-18 / HEC-20`) with live formula recalculation.
+- **WAI-ARIA Accessibility**: Keyboard navigation, non-blocking notification banners, and standard dialog roles (`role="dialog"`, `aria-modal="true"`, `Escape` key close handlers) across engineering modal interfaces.
+- **Zero Fabrication Guarantee**: The engine never invents baseline elevations, synthetic SWOT errors, or hardcoded KPI summaries; unavailable DEM tiles or unverified data surface transparently with diagnostic errors or `'N/A'` / `'UNTESTED'` states.
 - **Traceable Attribution**: Exported workbooks and KML packages document the DEM elevation source, spatial resolution, and boundary coordinates.
-- **Zero Proprietary Lock-In**: Models export directly to industry-standard `.INP`, `.XLSX`, `.GEOJSON`, and `.ASC` files for seamless import into Bentley OpenFlows (WaterGEMS, SewerGEMS, HAMMER), EPA desktop software, ParaView, or OpenFOAM.
+- **Zero Proprietary Lock-In**: Models export directly to industry-standard `.INP`, `.XLSX`, `.GEOJSON`, `.CSV`, `.VTK`, `.STL`, OpenFOAM `.ZIP`, and `.ASC` files for seamless import into desktop GIS, ParaView, OpenFOAM, EPA SWMM/EPANET, or spreadsheet workflows.
 
 ---
 

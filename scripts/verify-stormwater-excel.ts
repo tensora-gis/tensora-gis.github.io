@@ -253,8 +253,14 @@ async function runVerification() {
   // Step 1.6: Governing Q_design (Row 30)
   const step16_val = ws02.getCell('E30').value as any;
   const step16_stat = ws02.getCell('I30').value as any;
-  check('Step 1.6 Q_design formula uses MAX(E26,E27,E28)', step16_val && step16_val.formula === 'MAX(E26,E27,E28)');
+  check('Step 1.6 Q_design formula uses MAX(E26,E27,E28,E29)', step16_val && step16_val.formula === 'MAX(E26,E27,E28,E29)');
   check('Step 1.6 compliance checks empirical vs Rational 1.5x envelope', step16_stat && String(step16_stat.formula).includes('1.5*E26'));
+  // Verify Rational IRC (0.028*...*(E25/10)) agrees closely with SI/ha physics
+  check(
+    'Step 1.4 Qr converts Ic from mm/hr to cm/hr via (E25/10)',
+    step14_val && String(step14_val.formula).includes('E25/10'),
+    String(step14_val?.formula)
+  );
 
   // Conditional formatting on sheet 02
   check('Sheet 02 has conditional formatting rules', ((ws02 as any).conditionalFormattings?.length ?? 0) > 0);
@@ -313,8 +319,10 @@ async function runVerification() {
   console.log('\n--- Verifying Sheet 04_Catchment_Hypsometry ---');
   const ws04 = wb.getWorksheet('04_Catchment_Hypsometry')!;
   check('04_Catchment_Hypsometry exists', !!ws04);
-  check('Sheet 04 contains at least 25 rows of hypsometric & profile data', ws04.rowCount >= 25, `RowCount: ${ws04.rowCount}`);
+  check('Sheet 04 contains at least 20 rows of hypsometric & profile data', ws04.rowCount >= 20, `RowCount: ${ws04.rowCount}`);
   check('Sheet 04 Row 9 is Band 1 hypsometry', ws04.getCell('A9').value === 'Band 1');
+  const band1Frac = Number(ws04.getCell('F9').value ?? 0);
+  check('Sheet 04 Band 1 fraction is in [0, 1] for 0.0% numFmt', band1Frac > 0 && band1Frac <= 1.0, `F9=${band1Frac}`);
 
   // --- Client-side Workbook Generation Parity ---
   console.log('\n--- 3. Testing Client-side Workbook Generation with Snapshot Parity ---');

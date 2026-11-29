@@ -248,16 +248,45 @@ console.log('\n[6] POST /api/export-excel');
   const buf = Buffer.from(await r.arrayBuffer());
   check('Excel request succeeds', r.ok, `status=${r.status}`);
   check('Excel response is a .xlsx (ZIP magic PK)', buf.subarray(0, 2).toString() === 'PK');
-  check('Excel response has a filename', /Hydrology_Report_CH_/.test(r.headers.get('content-disposition') ?? ''));
+  check(
+    'Excel response has DPR IRC filename',
+    /Cross_Drainage_DPR_IRC_CH_/.test(r.headers.get('content-disposition') ?? ''),
+    r.headers.get('content-disposition') ?? ''
+  );
   console.log(`        workbook ≈ ${(buf.length / 1024).toFixed(0)} KB`);
 
   const wb = new ExcelJS.Workbook();
   await wb.xlsx.load(buf as never);
   const names = wb.worksheets.map((w) => w.name);
-  check('workbook has a hydrology summary sheet', names.some((n) => n.startsWith('CH_')), names.join(', '));
-  check('workbook contains only the 1st summary sheet', wb.worksheets.length === 1, `sheets=${wb.worksheets.length}`);
-  check('Chainage Register sheet is eliminated', !names.includes('Chainage_Register'), names.join(', '));
-  check('Catchment Boundary sheet is eliminated', !names.includes('Catchment_Boundary'), names.join(', '));
+  const expectedSheets = [
+    '00_Codal_Constants',
+    '01_CD_Executive_Summary',
+    '02_Hydrology_Worked_Calcs',
+    '03_Culvert_Hydraulics_Scour',
+    '04_Catchment_Hypsometry',
+  ];
+  check('workbook contains all 5 DPR worksheets', wb.worksheets.length === 5 && expectedSheets.every((s) => names.includes(s)), names.join(', '));
+
+  let formulaCount = 0;
+  let formulaErrors = 0;
+  for (const ws of wb.worksheets) {
+    ws.eachRow((row) => {
+      row.eachCell((cell) => {
+        const val = cell.value;
+        if (val && typeof val === 'object' && 'formula' in val) {
+          formulaCount++;
+          const txt = `${val.formula} ${val.result ?? ''}`;
+          if (txt.includes('#REF!') || txt.includes('#NAME?')) {
+            formulaErrors++;
+          }
+        }
+      });
+    });
+  }
+  check('DPR workbook contains live Excel formulas without #REF!/#NAME?', formulaCount >= 15 && formulaErrors === 0, `formulas=${formulaCount}, errors=${formulaErrors}`);
+
+  const summarySheet = wb.getWorksheet('01_CD_Executive_Summary');
+  check('01_CD_Executive_Summary embeds snapshot image', (summarySheet?.getImages().length ?? 0) > 0);
 }
 
 console.log('\n[7] Excel rejects malformed requests');
@@ -268,6 +297,21 @@ console.log('\n[7] Excel rejects malformed requests');
     body: JSON.stringify({ latitudeDD: 27.2, longitudeDD: 77.8 }),
   });
   check('Excel export rejects a payload with no geometry', r.status === 400, `status=${r.status}`);
+}
+
+console.log('\n[8] OpenFOAM status & 3D case endpoint');
+{
+  const st = await fetch(`${BASE}/api/openfoam/status`);
+  const stJson = await st.json();
+  check('GET /api/openfoam/status returns solver metadata', st.ok && stJson.solver === 'interFoam', JSON.stringify(stJson));
+
+  const zipRes = await fetch(`${BASE}/api/openfoam/case`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ upstreamDischargeM3s: 1200 }),
+  });
+  const zipBuf = Buffer.from(await zipRes.arrayBuffer());
+  check('POST /api/openfoam/case returns ZIP archive', zipRes.ok && zipBuf.subarray(0, 2).toString() === 'PK' && zipBuf.length > 5000, `status=${zipRes.status}, bytes=${zipBuf.length}`);
 }
 
 console.log(`\n${'='.repeat(60)}`);

@@ -25,7 +25,6 @@ jobs:
 
       - name: Engine self-test
         run: npm test
-        continue-on-error: true
 
       - name: Build
         run: npm run build

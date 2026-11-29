@@ -7,6 +7,7 @@ import {
   TurbulenceParameters,
   TurbulenceModelType,
 } from '../types/turbulence';
+import { SafeNumberInput } from './SafeNumberInput';
 
 interface TurbulencePanelProps {
   isOpen: boolean;
@@ -127,49 +128,47 @@ export const TurbulencePanel: React.FC<TurbulencePanelProps> = ({
           <div className="grid grid-cols-2 gap-3 text-xs">
             <div>
               <label className="text-slate-400 block mb-1">von Kármán Constant κ</label>
-              <input
-                type="number"
+              <SafeNumberInput
                 step="0.01"
+                min={0.1}
+                max={1.0}
                 value={parameters.kappa}
-                aria-label="von Kármán Constant κ"
-                onChange={(e) => handleChange('kappa', parseFloat(e.target.value) || 0.41)}
-                className="w-full bg-slate-800 border border-slate-700 rounded p-1.5 text-slate-100"
+                ariaLabel="von Kármán Constant κ"
+                onCommit={(val) => handleChange('kappa', val)}
               />
             </div>
 
             <div>
               <label className="text-slate-400 block mb-1">Eddy Viscosity Cap (m²/s)</label>
-              <input
-                type="number"
+              <SafeNumberInput
                 step="0.5"
+                min={0.01}
                 value={parameters.eddyViscosityCapM2s}
-                aria-label="Eddy Viscosity Cap (m²/s)"
-                onChange={(e) => handleChange('eddyViscosityCapM2s', parseFloat(e.target.value) || 5.0)}
-                className="w-full bg-slate-800 border border-slate-700 rounded p-1.5 text-slate-100"
+                ariaLabel="Eddy Viscosity Cap (m²/s)"
+                onCommit={(val) => handleChange('eddyViscosityCapM2s', val)}
               />
             </div>
 
             <div>
               <label className="text-slate-400 block mb-1">c_μ (k-ε closure)</label>
-              <input
-                type="number"
+              <SafeNumberInput
                 step="0.01"
+                min={0.01}
+                max={1.0}
                 value={parameters.cMu}
-                aria-label="c_μ (k-ε closure)"
-                onChange={(e) => handleChange('cMu', parseFloat(e.target.value) || 0.09)}
-                className="w-full bg-slate-800 border border-slate-700 rounded p-1.5 text-slate-100"
+                ariaLabel="c_μ (k-ε closure)"
+                onCommit={(val) => handleChange('cMu', val)}
               />
             </div>
 
             <div>
               <label className="text-slate-400 block mb-1">Turbulent Schmidt σ_c (Sediment)</label>
-              <input
-                type="number"
+              <SafeNumberInput
                 step="0.1"
+                min={0.1}
                 value={parameters.schmidtNumberSediment}
-                aria-label="Turbulent Schmidt σ_c (Sediment)"
-                onChange={(e) => handleChange('schmidtNumberSediment', parseFloat(e.target.value) || 1.0)}
-                className="w-full bg-slate-800 border border-slate-700 rounded p-1.5 text-slate-100"
+                ariaLabel="Turbulent Schmidt σ_c (Sediment)"
+                onCommit={(val) => handleChange('schmidtNumberSediment', val)}
               />
             </div>
           </div>
@@ -177,7 +176,7 @@ export const TurbulencePanel: React.FC<TurbulencePanelProps> = ({
           <div className="mt-3 flex items-center justify-between p-2 bg-slate-800/40 border border-slate-700/60 rounded text-xs">
             <div>
               <div className="font-medium text-slate-200">Equilibrium Bed Wall Functions</div>
-              <div className="text-[10px] text-slate-400">Prescribe k, ε from bed friction velocity u*</div>
+              <div className="text-[10px] text-slate-400">Prescribe k, ε / ω from bed friction velocity u*</div>
             </div>
             <input
               type="checkbox"

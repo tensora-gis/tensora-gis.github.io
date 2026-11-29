@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import {createRoot} from 'react-dom/client';
 import { TriangleAlert } from 'lucide-react';
 import App from './App.tsx';
+import 'leaflet/dist/leaflet.css';
 import './index.css';
 import {useGoogleAuth} from './auth/useGoogleAuth';
 import {SignInScreen} from './auth/SignInScreen';
@@ -25,10 +26,10 @@ function RecorderToast({message}: {message: string}) {
 }
 
 function Root() {
-  const {user, signIn, signOut, recordingWarning} = useGoogleAuth();
+  const {user, signIn, signOut, continueLocalDemo, recordingWarning} = useGoogleAuth();
 
   if (!user) {
-    return <SignInScreen onAuthenticated={signIn} />;
+    return <SignInScreen onAuthenticated={signIn} onContinueLocal={continueLocalDemo} />;
   }
   return (
     <>

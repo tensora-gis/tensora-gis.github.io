@@ -36,11 +36,11 @@ export function buildReachFromPolyline(
     throw new Error('Centerline must have at least 2 points');
   }
 
-  const meanWidth = options.meanWidthM || 25.0;
-  const manningN = options.defaultManningN || 0.035;
-  const discharge = options.dischargeEstimateM3s || 20.0;
-  const slope = options.slope || 0.001; // 0.1% bed slope default
-  const baseInvert = options.initialInvertElevM || 100.0;
+  const meanWidth = options.meanWidthM ?? 25.0;
+  const manningN = options.defaultManningN ?? 0.035;
+  const discharge = options.dischargeEstimateM3s ?? 20.0;
+  const slope = options.slope ?? 0.001;
+  const baseInvert = options.initialInvertElevM ?? 100.0;
 
   // Calculate stations along centerline
   let currentStation = 0;
@@ -204,6 +204,19 @@ export async function snapCenterlinePointsToValley(
     } else {
       snappedCenterline.push(orig);
     }
+  }
+
+  // Recompute cumulative stationM after valley snapping so stations reflect updated polyline
+  let accumStation = centerline[0]?.stationM ?? 0;
+  for (let i = 0; i < snappedCenterline.length; i++) {
+    if (i > 0) {
+      const prev = snappedCenterline[i - 1];
+      const curr = snappedCenterline[i];
+      const [px, py] = geoToLocalMeters(prev.lat, prev.lng, originLat, originLng);
+      const [cx, cy] = geoToLocalMeters(curr.lat, curr.lng, originLat, originLng);
+      accumStation += Math.hypot(cx - px, cy - py);
+    }
+    snappedCenterline[i] = { ...snappedCenterline[i], stationM: accumStation };
   }
 
   return snappedCenterline;

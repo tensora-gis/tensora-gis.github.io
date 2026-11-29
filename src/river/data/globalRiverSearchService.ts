@@ -14,8 +14,12 @@ import {
   CrossSectionStation,
 } from '../types/riverReach';
 import { fetchBulkElevations } from '../../utils/elevationService';
-import { createDefaultEmpiricalStation } from '../geometry/empiricalSection';
+import {
+  createDefaultEmpiricalStation,
+  estimateBankfullDepthM,
+} from '../geometry/empiricalSection';
 import { lookupGrwlRiverWidth } from './grwlLoader';
+import { GLOBAL_RIVER_DATABASE } from './globalRiverDatabase';
 
 export interface GlobalRiverSearchResult {
   id: string;
@@ -235,31 +239,66 @@ export async function buildRealWorldRiverReach(
   const dischargeM3s = options.dischargeM3s || Math.max(30.0, Math.round(Math.pow(meanWidthM / 4.0, 2)));
   const manningN = options.manningN || 0.032;
 
-  // 1. Extract or generate centerline coordinates along actual waterway
+  // 1. Extract or derive centerline coordinates along actual waterway
   let rawCoords: { lat: number; lng: number }[] = [];
 
   if (options.geojson && options.geojson.type === 'LineString') {
     rawCoords = options.geojson.coordinates.map(([lng, lat]: [number, number]) => ({ lat, lng }));
   } else if (options.geojson && options.geojson.type === 'MultiLineString') {
     rawCoords = options.geojson.coordinates[0]?.map(([lng, lat]: [number, number]) => ({ lat, lng })) || [];
+  } else {
+    const dbMatch = GLOBAL_RIVER_DATABASE.find((r) => r.id === id);
+    if (dbMatch && dbMatch.centerline.length >= 2) {
+      rawCoords = dbMatch.centerline.map((pt) => ({ lat: pt.lat, lng: pt.lng }));
+    }
   }
 
-  // If no GeoJSON line, synthesize a realistic meander reach centered at (centerLat, centerLng)
+  // If no GeoJSON or curated centerline, probe 8 valley azimuths via Copernicus GLO-30 DEM
+  // so we trace the lowest terrain axis rather than climbing a canyon hillside.
   if (rawCoords.length < 2) {
+    const halfLenM = targetLenM * 0.5;
+    const cosLat = Math.max(0.2, Math.cos((centerLat * Math.PI) / 180));
+    const probeAngles = 8;
+    const probeCoords: { lat: number; lng: number }[] = [];
+    for (let a = 0; a < probeAngles; a++) {
+      const theta = (a * Math.PI) / probeAngles;
+      const dLatRad = (halfLenM * Math.cos(theta)) / 111320.0;
+      const dLngRad = (halfLenM * Math.sin(theta)) / (111320.0 * cosLat);
+      probeCoords.push({ lat: centerLat - dLatRad, lng: centerLng - dLngRad });
+      probeCoords.push({ lat: centerLat + dLatRad, lng: centerLng + dLngRad });
+    }
+    let bestStart = probeCoords[0];
+    let bestEnd = probeCoords[1];
+    try {
+      const probeDem = await fetchBulkElevations(probeCoords);
+      let minValleyCost = Infinity;
+      for (let a = 0; a < probeAngles; a++) {
+        const zA = probeDem.elevations[2 * a];
+        const zB = probeDem.elevations[2 * a + 1];
+        if (zA !== null && zB !== null && Number.isFinite(zA) && Number.isFinite(zB)) {
+          const avgZ = 0.5 * (zA + zB);
+          if (avgZ < minValleyCost) {
+            minValleyCost = avgZ;
+            if (zA >= zB) {
+              bestStart = probeCoords[2 * a];
+              bestEnd = probeCoords[2 * a + 1];
+            } else {
+              bestStart = probeCoords[2 * a + 1];
+              bestEnd = probeCoords[2 * a];
+            }
+          }
+        }
+      }
+    } catch {
+      // Fall back to probe axis 0 and let step 2 validate DEM coverage loudly
+    }
+
     const numPts = 11;
-    const dLat = (targetLenM / 111320.0) * 0.9;
-    const dLng = (targetLenM / (111320.0 * Math.cos((centerLat * Math.PI) / 180))) * 0.4;
-
-    const startLat = centerLat - dLat * 0.5;
-    const startLng = centerLng - dLng * 0.5;
-
     for (let k = 0; k < numPts; k++) {
       const frac = k / (numPts - 1);
-      // Gentle natural meander sine wave
-      const meanderOffset = 0.0012 * Math.sin(frac * Math.PI * 2.0);
       rawCoords.push({
-        lat: startLat + frac * dLat,
-        lng: startLng + frac * dLng + meanderOffset,
+        lat: bestStart.lat + frac * (bestEnd.lat - bestStart.lat),
+        lng: bestStart.lng + frac * (bestEnd.lng - bestStart.lng),
       });
     }
   }
@@ -268,17 +307,60 @@ export async function buildRealWorldRiverReach(
   const demResult = await fetchBulkElevations(rawCoords);
   const elevs = demResult.elevations;
 
-  // Compute stations and bed elevations
-  let currentStation = 0;
-  const centerline: RiverCenterlinePoint[] = [];
-
-  let fallbackElev = 100.0;
+  // Enforce minimum valid DEM coverage rather than fabricating a 100.0m fallback slope
+  const validIndices: number[] = [];
   for (let k = 0; k < elevs.length; k++) {
-    if (elevs[k] !== null && isFinite(elevs[k]!)) {
-      fallbackElev = elevs[k]!;
-      break;
+    if (elevs[k] !== null && Number.isFinite(elevs[k]!)) {
+      validIndices.push(k);
     }
   }
+  const minRequired = Math.max(2, Math.ceil(rawCoords.length * 0.5));
+  if (validIndices.length < minRequired) {
+    throw new Error(
+      `Copernicus GLO-30 DEM coverage insufficient for ${name} (${validIndices.length}/${rawCoords.length} points). Cannot invent fallback terrain elevations.`
+    );
+  }
+
+  // Linearly interpolate isolated DEM voids between neighboring valid points
+  const resolvedElevs: number[] = new Array(rawCoords.length);
+  for (let i = 0; i < rawCoords.length; i++) {
+    if (elevs[i] !== null && Number.isFinite(elevs[i]!)) {
+      resolvedElevs[i] = elevs[i]!;
+    } else {
+      let prevIdx = -1;
+      for (let p = i - 1; p >= 0; p--) {
+        if (elevs[p] !== null && Number.isFinite(elevs[p]!)) { prevIdx = p; break; }
+      }
+      let nextIdx = -1;
+      for (let n = i + 1; n < rawCoords.length; n++) {
+        if (elevs[n] !== null && Number.isFinite(elevs[n]!)) { nextIdx = n; break; }
+      }
+      if (prevIdx >= 0 && nextIdx >= 0) {
+        const t = (i - prevIdx) / (nextIdx - prevIdx);
+        resolvedElevs[i] = elevs[prevIdx]! + t * (elevs[nextIdx]! - elevs[prevIdx]!);
+      } else if (prevIdx >= 0) {
+        resolvedElevs[i] = elevs[prevIdx]!;
+      } else {
+        resolvedElevs[i] = elevs[nextIdx]!;
+      }
+    }
+  }
+
+  // Orient upstream -> downstream and enforce non-increasing downstream thalweg profile
+  if (resolvedElevs[0] < resolvedElevs[resolvedElevs.length - 1]) {
+    rawCoords.reverse();
+    resolvedElevs.reverse();
+  }
+  for (let i = 1; i < resolvedElevs.length; i++) {
+    if (resolvedElevs[i] > resolvedElevs[i - 1]) {
+      resolvedElevs[i] = resolvedElevs[i - 1];
+    }
+  }
+
+  // Compute stations and bed elevations
+  const channelDepthM = estimateBankfullDepthM(dischargeM3s);
+  let currentStation = 0;
+  const centerline: RiverCenterlinePoint[] = [];
 
   for (let i = 0; i < rawCoords.length; i++) {
     const pt = rawCoords[i];
@@ -289,8 +371,7 @@ export async function buildRealWorldRiverReach(
       currentStation += Math.hypot(dx, dy);
     }
 
-    // Use DEM elevation, carved slightly for channel invert
-    let zBed = elevs[i] !== null ? elevs[i]! - 2.5 : fallbackElev - currentStation * 0.0005;
+    const zBed = resolvedElevs[i] - channelDepthM;
 
     centerline.push({
       lat: pt.lat,
@@ -301,22 +382,30 @@ export async function buildRealWorldRiverReach(
     });
   }
 
-  const reachLengthM = Math.max(targetLenM, currentStation);
+  const reachLengthM = currentStation > 0 ? currentStation : targetLenM;
 
   // 3. Create cross-sections
+  const midIdx = Math.floor(centerline.length / 2);
+  const upInvert = centerline[0]?.bedElevationM ?? 100.0;
+  const midInvert = centerline[midIdx]?.bedElevationM ?? upInvert;
+  const dnInvert = centerline[centerline.length - 1]?.bedElevationM ?? midInvert;
   const crossSections: CrossSectionStation[] = [
-    createDefaultEmpiricalStation(0, centerline[0]?.bedElevationM || 100.0, dischargeM3s, manningN),
+    createDefaultEmpiricalStation(0, upInvert, dischargeM3s, manningN, meanWidthM, channelDepthM),
     createDefaultEmpiricalStation(
-      reachLengthM * 0.5,
-      centerline[Math.floor(centerline.length / 2)]?.bedElevationM || 98.5,
+      centerline[midIdx]?.stationM ?? reachLengthM * 0.5,
+      midInvert,
       dischargeM3s,
-      manningN
+      manningN,
+      meanWidthM,
+      channelDepthM
     ),
     createDefaultEmpiricalStation(
       reachLengthM,
-      centerline[centerline.length - 1]?.bedElevationM || 97.0,
+      dnInvert,
       dischargeM3s,
-      manningN
+      manningN,
+      meanWidthM,
+      channelDepthM
     ),
   ];
 

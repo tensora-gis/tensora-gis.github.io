@@ -442,7 +442,19 @@ export function updateStructureLiveParameters(
     if (updated.type === 'levee' || updated.type === 'embankment') {
       const topW = updated.topWidthM ?? updated.wallThicknessM ?? 4.5;
       const slope = updated.sideSlopeHtoV ?? 2.5;
-      const height = Math.max(1.0, (updated.crestElevationM ?? 103.5) - 100.0);
+      let refBed = mesh.cells[0]?.bedElevation ?? 0;
+      if (structure.cellIndices.length > 0) {
+        let sumBed = 0;
+        let cnt = 0;
+        for (const cid of structure.cellIndices) {
+          if (mesh.cells[cid]) {
+            sumBed += mesh.cells[cid].bedElevation;
+            cnt++;
+          }
+        }
+        if (cnt > 0) refBed = sumBed / cnt;
+      }
+      const height = Math.max(1.0, (updated.crestElevationM ?? refBed + 3.5) - refBed);
       finalCoords = createSolidLeveeFootprint(genPoints, topW, slope, height);
     } else if (updated.type === 'weir') {
       const crestW = updated.crestWidthM ?? updated.wallThicknessM ?? 6.0;
@@ -928,7 +940,8 @@ export function createStructureFromMapPolyline(
     avgBedElevM = res.avgBedElevM;
   }
 
-  const fallbackIndices = cellIndices.length > 0 ? cellIndices : [Math.floor(mesh.cells.length / 2)];
+  // Do not silently relocate off-domain structures onto the middle channel cell
+  const fallbackIndices = cellIndices;
   const id = `${type}-${Date.now()}`;
 
   switch (type) {

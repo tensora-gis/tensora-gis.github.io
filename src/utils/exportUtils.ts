@@ -1,7 +1,12 @@
 import { CorridorAlignment, HydrologyReport } from '../types/hydrology';
 import { generateClientHydrologySnapshot } from './stormwaterSnapshot';
 import { populateStormwaterDprWorkbook } from './stormwaterDprBuilder';
-import { getGlobalDesignStandard, DprDesignStandard, DprProjectMetadata } from './dprExcelBase';
+import {
+  getGlobalDesignStandard,
+  DprDesignStandard,
+  DprProjectMetadata,
+  StormwaterDesignOptions,
+} from './dprExcelBase';
 import { loadExcelJS } from './excelLoader';
 
 const LABEL_FILL = {
@@ -304,6 +309,9 @@ export function buildSnapshotPayload(
     allTracks: alignment?.allTracks,
     tributaryPaths: report.tributaryPaths,
     contours: report.contours,
+    elevationProfile: report.elevationProfile,
+    hypsometryBands: report.hypsometryBands,
+    corridorCrossSection: report.corridorCrossSection,
     chainages: alignment?.chainages?.map((c) => ({
       chainage: c.chainage,
       formatted: c.formatted,
@@ -334,14 +342,14 @@ export function downloadBlob(blob: Blob, filename: string): void {
 /**
  * Exports the formatted Excel workbook.
  *
- * Tries server-side /api/export-excel with pre-rendered client snapshot base64.
- * If server is offline or fails, seamlessly builds the exact same workbook
- * client-side with ExcelJS, complete with the embedded 70% catchment snapshot!
+ * Uses backend /api/export-excel when running with API server, and generates
+ * the full 5-worksheet ExcelJS workbook client-side directly on static hosts.
  */
 export async function exportExcelReport(
   report: HydrologyReport,
   alignment?: CorridorAlignment | null,
-  designStandard?: DprDesignStandard
+  designStandard?: DprDesignStandard,
+  stormwaterOptions?: StormwaterDesignOptions
 ): Promise<void> {
   const standard = designStandard || getGlobalDesignStandard();
   const prefix = standard === 'INTERNATIONAL' ? 'Cross_Drainage_Report_FHWA_CH_' : 'Cross_Drainage_DPR_IRC_CH_';
@@ -357,30 +365,38 @@ export async function exportExcelReport(
     }
   }
 
-  const payload: Record<string, unknown> = buildSnapshotPayload(report, alignment);
-  payload.designStandard = standard;
-  if (clientSnapshotDataUrl) {
-    payload.snapshotBase64 = clientSnapshotDataUrl.split(',')[1];
-  }
+  const isStaticHost =
+    typeof window !== 'undefined' &&
+    (window.location.hostname.endsWith('.github.io') || import.meta.env?.VITE_STATIC_DEPLOY === 'true');
 
-  try {
-    const resp = await fetch('/api/export-excel', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-
-    if (resp.ok) {
-      downloadBlob(await resp.blob(), filename);
-      return;
+  if (!isStaticHost) {
+    const payload: Record<string, unknown> = buildSnapshotPayload(report, alignment);
+    payload.designStandard = standard;
+    if (stormwaterOptions) payload.stormwaterOptions = stormwaterOptions;
+    if (clientSnapshotDataUrl) {
+      payload.snapshotBase64 = clientSnapshotDataUrl.split(',')[1];
     }
-  } catch (err) {
-    console.warn('Server /api/export-excel call failed, using client-side generator:', err);
+
+    try {
+      const resp = await fetch('/api/export-excel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+
+      if (resp.ok) {
+        downloadBlob(await resp.blob(), filename);
+        return;
+      }
+    } catch (err) {
+      console.warn('Server /api/export-excel unavailable, falling back to client-side ExcelJS:', err);
+    }
   }
 
-  // Client-side workbook generation fallback with embedded snapshot
+  // Client-side workbook generation with embedded snapshot
   const blob = await buildClientHydrologyWorkbook(report, alignment, clientSnapshotDataUrl, {
     designStandard: standard,
+    stormwaterOptions,
   });
   downloadBlob(blob, filename);
 }

@@ -160,13 +160,18 @@ export async function generateClientHydrologySnapshot(
   const minRow = Math.max(0, Math.floor(minMercY / 256.0));
   const maxRow = Math.min(maxTileIndex, Math.floor(maxMercY / 256.0));
 
-  // 5. Fetch Satellite Tiles (Esri World Imagery)
+  // 5. Fetch Satellite Tiles with Esri primary & OpenStreetMap fallback
   const tilePromises: Promise<{ col: number; row: number; img: HTMLImageElement | null }>[] = [];
   for (let c = minCol; c <= maxCol; c++) {
     for (let r = minRow; r <= maxRow; r++) {
-      const url = `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${bestZoom}/${r}/${c}`;
+      const esriUrl = `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${bestZoom}/${r}/${c}`;
+      const osmUrl = `https://tile.openstreetmap.org/${bestZoom}/${c}/${r}.png`;
       tilePromises.push(
-        loadTileImage(url, 3500).then((img) => ({ col: c, row: r, img }))
+        loadTileImage(esriUrl, 3500).then(async (img) => {
+          if (img && img.naturalWidth > 0) return { col: c, row: r, img };
+          const fallbackImg = await loadTileImage(osmUrl, 3000);
+          return { col: c, row: r, img: fallbackImg };
+        })
       );
     }
   }
@@ -413,6 +418,89 @@ export async function generateClientHydrologySnapshot(
   ctx.strokeStyle = '#0f172a';
   ctx.lineWidth = 2.5;
   ctx.stroke();
+
+  // 12. North Arrow (top-right) & Bottom Legend Bar (parity with server snapshot)
+  const naX = width - 36;
+  const naY = 36;
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.78)';
+  ctx.beginPath();
+  ctx.arc(naX, naY, 16, 0, 2 * Math.PI);
+  ctx.fill();
+  ctx.strokeStyle = '#475569';
+  ctx.lineWidth = 1.2;
+  ctx.stroke();
+
+  ctx.fillStyle = '#ef4444';
+  ctx.beginPath();
+  ctx.moveTo(naX, naY - 11);
+  ctx.lineTo(naX + 4, naY);
+  ctx.lineTo(naX, naY - 2);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle = '#f8fafc';
+  ctx.beginPath();
+  ctx.moveTo(naX, naY + 11);
+  ctx.lineTo(naX - 4, naY);
+  ctx.lineTo(naX, naY + 2);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 9px Arial, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('N', naX, naY - 13);
+  ctx.textAlign = 'left';
+
+  const legH = 28;
+  const legY = height - legH;
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
+  ctx.fillRect(0, legY, width, legH);
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.1)';
+  ctx.beginPath();
+  ctx.moveTo(0, legY);
+  ctx.lineTo(width, legY);
+  ctx.stroke();
+
+  ctx.font = 'bold 11px Arial, sans-serif';
+  let lx = 16;
+
+  ctx.fillStyle = '#dc2626';
+  ctx.fillRect(lx, legY + 13, 16, 3);
+  ctx.fillStyle = '#e2e8f0';
+  ctx.fillText('Alignment', lx + 22, legY + 18);
+  lx += 100;
+
+  ctx.fillStyle = 'rgba(34, 211, 238, 0.4)';
+  ctx.fillRect(lx, legY + 9, 14, 11);
+  ctx.strokeStyle = '#22d3ee';
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(lx, legY + 9, 14, 11);
+  ctx.fillStyle = '#e2e8f0';
+  ctx.fillText('Catchment', lx + 20, legY + 18);
+  lx += 105;
+
+  ctx.fillStyle = '#ef4444';
+  ctx.fillRect(lx, legY + 13, 16, 3);
+  ctx.fillStyle = '#e2e8f0';
+  ctx.fillText('Stream Flow', lx + 22, legY + 18);
+  lx += 110;
+
+  ctx.fillStyle = '#22d3ee';
+  ctx.beginPath();
+  ctx.arc(lx + 5, legY + 14, 5, 0, 2 * Math.PI);
+  ctx.fill();
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 1.2;
+  ctx.stroke();
+  ctx.fillStyle = '#e2e8f0';
+  ctx.fillText('Culvert Invert', lx + 15, legY + 18);
+
+  ctx.font = '10px Arial, sans-serif';
+  ctx.fillStyle = '#94a3b8';
+  const attr = 'Tensora GIS · 70% Catchment Frame · Esri World Imagery';
+  const attrW = ctx.measureText(attr).width;
+  ctx.fillText(attr, width - attrW - 16, legY + 18);
 
   // Convert canvas to image
   const dataUrl = canvas.toDataURL('image/png');

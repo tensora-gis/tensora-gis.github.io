@@ -22,7 +22,7 @@ import {
 } from '../types/sediment';
 import { RiverHydraulicStructure } from '../structures/structureTypes';
 import { IRiverSolver, createRiverSolver } from '../gpu/solverFactory';
-import { computeStableTimeStep } from '../gpu/cpuSolver';
+import { computeStableTimeStep, interpolateUpstreamDischarge } from '../gpu/cpuSolver';
 
 export interface RiverCfdEngineOptions {
   mesh: RiverGridMesh;
@@ -114,35 +114,53 @@ export class RiverCfdEngine {
   public step(dtSec?: number): void {
     if (!this.solver) return;
     const state = this.solver.getState();
+    const preTimeSec = state.hydro.timeSec;
     const actualDt = dtSec || computeStableTimeStep(this.mesh, state.hydro, 0.45, 0.5);
 
     this.solver.step(actualDt);
 
-    // Track boundary flux approximations (Reynolds Transport Theorem volume conservation)
-    const qIn = this.boundaries.upstreamDischargeM3s;
-    this.cumulativeInflowVolumeM3 += qIn * actualDt;
-
-    // Track downstream boundary outflow
-    let qOut = 0.0;
-    const nx = this.mesh.nx;
-    const ny = this.mesh.ny;
-    for (let j = 0; j < ny; j++) {
-      const c = (nx - 1) * ny + j;
-      if (c < this.mesh.cells.length) {
-        const cell = this.mesh.cells[c];
-        const h = state.hydro.depth[c];
-        if (h > 0.001) {
-          const u = state.hydro.u[c];
-          const v = state.hydro.v[c];
-          // Downstream face is face index 1
-          const [nxF, nyF] = cell.faceNormals[1] || [1, 0];
-          const lenF = cell.faceLengths[1] || 1.0;
-          const vnOut = Math.max(0.0, u * nxF + v * nyF);
-          qOut += h * vnOut * lenF;
+    if (typeof this.solver.getLastStepFluxes === 'function') {
+      const fluxes = this.solver.getLastStepFluxes();
+      this.cumulativeInflowVolumeM3 += fluxes.inflowVolM3 + fluxes.sourceVolM3;
+      this.cumulativeOutflowVolumeM3 += fluxes.outflowVolM3;
+    } else {
+      const qIn = interpolateUpstreamDischarge(this.boundaries, preTimeSec);
+      const rainfallRateMs = (this.boundaries.rainfallMmPerHour || 0) / (3600.0 * 1000.0);
+      let totalAreaM2 = 0.0;
+      for (let c = 0; c < this.mesh.cells.length; c++) {
+        totalAreaM2 += this.mesh.cells[c].areaM2;
+      }
+      let qTrib = 0.0;
+      if (this.boundaries.tributaryInflows) {
+        for (const t of this.boundaries.tributaryInflows) {
+          qTrib += t.dischargeM3s || 0;
         }
       }
+      this.cumulativeInflowVolumeM3 += (qIn + rainfallRateMs * totalAreaM2 + qTrib) * actualDt;
+
+      // Track downstream boundary outflow from active state
+      let qOut = 0.0;
+      const nx = this.mesh.nx;
+      const ny = this.mesh.ny;
+      const postState = this.solver.getState();
+      for (let j = 0; j < ny; j++) {
+        const c = (nx - 1) * ny + j;
+        if (c < this.mesh.cells.length) {
+          const cell = this.mesh.cells[c];
+          const h = postState.hydro.depth[c];
+          if (h > 0.001) {
+            const u = postState.hydro.u[c];
+            const v = postState.hydro.v[c];
+            // Downstream face is face index 1
+            const [nxF, nyF] = cell.faceNormals[1] || [1, 0];
+            const lenF = cell.faceLengths[1] || Math.sqrt(cell.areaM2);
+            const vnOut = Math.max(0.0, u * nxF + v * nyF);
+            qOut += h * vnOut * lenF;
+          }
+        }
+      }
+      this.cumulativeOutflowVolumeM3 += qOut * actualDt;
     }
-    this.cumulativeOutflowVolumeM3 += qOut * actualDt;
 
     this.recordGaugeReadings();
   }
@@ -166,6 +184,11 @@ export class RiverCfdEngine {
       this.step(stepDt);
       elapsed += stepDt;
       stepCount++;
+
+      // Sync asynchronous GPU backends periodically so CFL & gauge histories evolve cleanly
+      if (this.backendType !== 'cpu' && stepCount % 10 === 0 && typeof this.solver!.readback === 'function') {
+        await this.solver!.readback();
+      }
 
       if (stepCount % 20 === 0 && onProgress) {
         onProgress(Math.min(100, (elapsed / totalDurationSec) * 100), elapsed);
@@ -195,7 +218,11 @@ export class RiverCfdEngine {
         const wse = state.hydro.wse[c];
         const vel = state.hydro.velocityMag[c];
         const cell = this.mesh.cells[c];
-        const qLocal = vel * h * Math.sqrt(cell.areaM2);
+        const widthApprox =
+          cell.faceLengths[1] && cell.faceLengths[3]
+            ? 0.5 * (cell.faceLengths[1] + cell.faceLengths[3])
+            : Math.sqrt(cell.areaM2);
+        const qLocal = vel * h * widthApprox;
 
         const point: GaugeTimePoint = {
           timeSec: t,
@@ -235,11 +262,13 @@ export class RiverCfdEngine {
     let maxDepth = 0;
     let maxVel = 0;
     let maxWse = -Infinity;
+    let maxDryBed = numCells > 0 ? this.mesh.cells[0].bedElevation : 0;
     let sumVel = 0;
     let wetCount = 0;
     let inundatedAreaM2 = 0;
     let currentVolM3 = 0;
     let critFroudeCount = 0;
+    let allFinite = numCells > 0;
 
     let maxNuT = 0;
     let sumNuT = 0;
@@ -252,13 +281,19 @@ export class RiverCfdEngine {
       const h = state.hydro.depth[c];
       const vel = state.hydro.velocityMag[c];
       const wse = state.hydro.wse[c];
+      const bed = this.mesh.cells[c].bedElevation;
       const area = this.mesh.cells[c].areaM2;
 
+      if (!Number.isFinite(h) || !Number.isFinite(vel) || !Number.isFinite(wse) || h < 0) {
+        allFinite = false;
+      }
+
+      if (bed > maxDryBed) maxDryBed = bed;
       if (h > maxDepth) maxDepth = h;
       if (vel > maxVel) maxVel = vel;
-      if (wse > maxWse) maxWse = wse;
 
       if (h > 0.01) {
+        if (wse > maxWse) maxWse = wse;
         sumVel += vel;
         wetCount++;
         inundatedAreaM2 += area;
@@ -279,14 +314,18 @@ export class RiverCfdEngine {
 
     const meanVel = wetCount > 0 ? sumVel / wetCount : 0;
     const meanNuT = numCells > 0 ? sumNuT / numCells : 0;
+    const resolvedMaxWse = Number.isFinite(maxWse) ? maxWse : maxDryBed;
 
-    // Reynolds Transport Theorem volume conservation audit
-    const expectedVol = Math.max(
-      0.0,
-      this.initialWaterVolumeM3 + this.cumulativeInflowVolumeM3 - this.cumulativeOutflowVolumeM3
-    );
-    const denom = Math.max(1.0, this.initialWaterVolumeM3 + this.cumulativeInflowVolumeM3);
-    const massError = Math.abs((currentVolM3 - expectedVol) / denom) * 100.0;
+    // Unclamped Reynolds Transport Theorem volume conservation audit
+    const expectedVol =
+      this.initialWaterVolumeM3 + this.cumulativeInflowVolumeM3 - this.cumulativeOutflowVolumeM3;
+    const denom = this.initialWaterVolumeM3 + this.cumulativeInflowVolumeM3;
+    const massError = denom > 1e-6 ? Math.abs((currentVolM3 - expectedVol) / denom) * 100.0 : 0.0;
+    const converged =
+      allFinite &&
+      state.hydro.stepCount > 0 &&
+      maxVel < 100.0 &&
+      Number.isFinite(massError);
 
     const historiesObj: Record<string, GaugeTimePoint[]> = {};
     for (const [id, hist] of this.gaugeHistories.entries()) {
@@ -294,17 +333,17 @@ export class RiverCfdEngine {
     }
 
     return {
-      converged: true,
+      converged,
       totalTimeSimulatedSec: state.hydro.timeSec,
       totalSteps: state.hydro.stepCount,
       backendUsed: this.backendType,
       maxWaterDepthM: maxDepth,
       maxVelocityMs: maxVel,
-      maxWseM: maxWse,
+      maxWseM: resolvedMaxWse,
       meanVelocityMs: meanVel,
       totalInundationAreaHa: inundatedAreaM2 / 10000.0,
       totalWaterVolumeM3: currentVolM3,
-      massConservationErrorPercent: Math.min(100.0, massError),
+      massConservationErrorPercent: massError,
       criticalFroudeCellsCount: critFroudeCount,
       turbulenceSummary: {
         model: this.turbParams.model,

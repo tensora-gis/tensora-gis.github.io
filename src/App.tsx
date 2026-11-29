@@ -1,7 +1,7 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import { CorridorAlignment, HydrologyReport, HydrologyRunFailure, ChainageRecord } from './types/hydrology';
 import { createDefaultSampleCorridor } from './data/defaultSample';
-import { delineateCatchment } from './utils/delineationEngine';
+import { CatchmentHydrographResult, delineateCatchment } from './utils/delineationEngine';
 import {
   resolveCoordinateForTargetChainage,
   enrichChainagesWithElevation,
@@ -36,6 +36,8 @@ export default function App({
   const [activeTab, setActiveTab] = useState<ActiveModuleTab>('stormwater');
   const [isLeftMenuOpen, setIsLeftMenuOpen] = useState<boolean>(true);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState<boolean>(false);
+  const [hydrographResult, setHydrographResult] = useState<CatchmentHydrographResult | null>(null);
+  const requestIdRef = useRef(0);
 
   /**
    * Resolves a chainage to an exact point on the corridor and delineates it.
@@ -44,6 +46,7 @@ export default function App({
    */
   const runDelineation = useCallback(
     async (ch: number, target: CorridorAlignment) => {
+      const reqId = ++requestIdRef.current;
       setIsLoading(true);
       try {
         const { lat, lng, bearing } = resolveCoordinateForTargetChainage(ch, target);
@@ -55,11 +58,11 @@ export default function App({
           lng,
           corridorBearing: bearing,
           surveyElevation: station?.elevation,
-          // The formation must be modelled, or the embankment hides the
-          // drainage that actually arrives at the crossing.
           corridor: target.coordinates,
           corridorStartChainage: target.startChainage,
         });
+
+        if (reqId !== requestIdRef.current) return null;
 
         if (outcome.report) {
           setReport(outcome.report);
@@ -70,6 +73,7 @@ export default function App({
         }
         return outcome.report;
       } catch (err) {
+        if (reqId !== requestIdRef.current) return null;
         console.error('Delineation error:', err);
         setReport(null);
         setFailure({
@@ -84,7 +88,9 @@ export default function App({
         });
         return null;
       } finally {
-        setIsLoading(false);
+        if (reqId === requestIdRef.current) {
+          setIsLoading(false);
+        }
       }
     },
     []
@@ -101,55 +107,63 @@ export default function App({
     [alignment, runDelineation]
   );
 
+  const runFreePointDelineation = useCallback(async (lat: number, lng: number) => {
+    const reqId = ++requestIdRef.current;
+    setIsLoading(true);
+    try {
+      const outcome = await delineateCatchment({
+        targetChainage: 0,
+        lat,
+        lng,
+        chainageLabel: 'MAP POINT',
+      });
+      if (reqId !== requestIdRef.current) return null;
+      if (outcome.report) {
+        setReport(outcome.report);
+        setFailure(null);
+      } else {
+        setReport(null);
+        setFailure(outcome.failure);
+      }
+      return outcome.report;
+    } catch (err) {
+      if (reqId !== requestIdRef.current) return null;
+      console.error('Free-point delineation error:', err);
+      setReport(null);
+      setFailure({
+        targetChainage: 0,
+        targetChainageFormatted: 'Free-point (Map Click)',
+        latitudeDD: lat,
+        longitudeDD: lng,
+        scopeAppliedM: 500,
+        scopeExpandedDueToFlatRelief: false,
+        demCoverage: 0,
+        message: `Free-point delineation failed: ${err instanceof Error ? err.message : String(err)}`,
+      });
+      return null;
+    } finally {
+      if (reqId === requestIdRef.current) {
+        setIsLoading(false);
+      }
+    }
+  }, []);
+
   /**
-   * Direct latitude/longitude entry. The point is projected onto the corridor
-   * and the chainage it corresponds to is identified, so the analysis still
-   * belongs to a station on the alignment.
+   * Direct latitude/longitude entry. Snaps to the corridor when close; otherwise
+   * delineates directly at the specified geographical coordinate.
    */
   const handleSelectCoordinates = useCallback(
-    (lat: number, lng: number) => {
+    async (lat: number, lng: number) => {
       const target = alignment;
       if (target && target.coordinates.length >= 2) {
         const snap = findNearestPointOnPolyline(lat, lng, target.coordinates, target.startChainage);
-        return runDelineation(Math.round(snap.chainage * 1000) / 1000, target);
-      }
-      // No corridor to reference: analyse exactly where the user pointed.
-      setIsLoading(true);
-      void (async () => {
-        try {
-          const outcome = await delineateCatchment({
-            targetChainage: 0,
-            lat,
-            lng,
-            chainageLabel: 'MAP POINT',
-          });
-          if (outcome.report) {
-            setReport(outcome.report);
-            setFailure(null);
-          } else {
-            setReport(null);
-            setFailure(outcome.failure);
-          }
-        } catch (err) {
-          console.error('Free-point delineation error:', err);
-          setReport(null);
-          setFailure({
-            targetChainage: 0,
-            targetChainageFormatted: 'Free-point (Map Click)',
-            latitudeDD: lat,
-            longitudeDD: lng,
-            scopeAppliedM: 500,
-            scopeExpandedDueToFlatRelief: false,
-            demCoverage: 0,
-            message: `Free-point delineation failed: ${err instanceof Error ? err.message : String(err)}`,
-          });
-        } finally {
-          setIsLoading(false);
+        if (snap.distanceM <= 2000) {
+          return runDelineation(Math.round(snap.chainage * 1000) / 1000, target);
         }
-      })();
-      return Promise.resolve(null);
+      }
+      return runFreePointDelineation(lat, lng);
     },
-    [alignment]
+    [alignment, runDelineation, runFreePointDelineation]
   );
 
   const handleMapClick = useCallback(
@@ -157,13 +171,13 @@ export default function App({
       if (alignment && alignment.coordinates.length >= 2) {
         const snap = findNearestPointOnPolyline(lat, lng, alignment.coordinates, alignment.startChainage);
         if (snap.distanceM <= SNAP_TO_CORRIDOR_M) {
-          void handleSelectChainage(Math.round(snap.chainage));
+          void handleSelectChainage(Math.round(snap.chainage * 1000) / 1000);
           return;
         }
       }
-      void handleSelectCoordinates(lat, lng);
+      void runFreePointDelineation(lat, lng);
     },
-    [alignment, handleSelectChainage, handleSelectCoordinates]
+    [alignment, handleSelectChainage, runFreePointDelineation]
   );
 
   const handleAlignmentUpdated = useCallback(
@@ -247,7 +261,7 @@ export default function App({
 
       updatedAlign.chainages = await enrichChainagesWithElevation(updatedAlign.chainages);
 
-      if (updatedAlign.chainages.length > 0) {
+      if (updatedAlign.chainages.length > 0 && updatedAlign.coordinates.length < 2) {
         updatedAlign.startChainage = updatedAlign.chainages[0].chainage;
         updatedAlign.endChainage = updatedAlign.chainages[updatedAlign.chainages.length - 1].chainage;
       }
@@ -264,6 +278,7 @@ export default function App({
     setAlignment(null);
     setReport(null);
     setFailure(null);
+    setHydrographResult(null);
   }, []);
 
   const handleLoadDemo = useCallback(async () => {
@@ -284,8 +299,8 @@ export default function App({
       setFailure({
         targetChainage: 69340,
         targetChainageFormatted: '69+340',
-        latitudeDD: 15.3173,
-        longitudeDD: 75.7139,
+        latitudeDD: 27.2448444,
+        longitudeDD: 77.8258667,
         scopeAppliedM: 500,
         scopeExpandedDueToFlatRelief: false,
         demCoverage: 0,
@@ -306,13 +321,17 @@ export default function App({
       <Header
         activeTab={activeTab}
         onToggleMenu={() => {
-          setIsLeftMenuOpen((prev) => !prev);
-          setIsMobileMenuOpen((prev) => !prev);
+          if (typeof window !== 'undefined' && window.innerWidth < 768) {
+            setIsMobileMenuOpen((prev) => !prev);
+          } else {
+            setIsLeftMenuOpen((prev) => !prev);
+          }
         }}
         onClearData={handleClearData}
         activeChainage={report ? report.targetChainageFormatted : 'None'}
         totalChainages={alignment ? alignment.chainages.length : 0}
         corridorName={alignment ? alignment.name : 'Ready for Upload'}
+        elevationSource={report?.elevationSource ?? null}
         onOpenRegister={() => setIsRegisterOpen(true)}
         hasData={!!alignment}
         user={user}
@@ -342,13 +361,14 @@ export default function App({
             alignment={alignment}
             onSelectChainage={(ch) => void handleSelectChainage(ch)}
             onSelectCoordinates={(lat, lng) => void handleSelectCoordinates(lat, lng)}
-            onAlignmentUpdated={(a) => void handleAlignmentUpdated(a)}
-            onChainagesUpdated={(r, f) => void handleChainagesUpdated(r, f)}
+            onAlignmentUpdated={handleAlignmentUpdated}
+            onChainagesUpdated={handleChainagesUpdated}
             isLoading={isLoading}
             onOpenRegister={() => setIsRegisterOpen(true)}
             onClearData={handleClearData}
             onLoadDemo={() => void handleLoadDemo()}
             onUpdateReport={handleUpdateReport}
+            onHydrographComputed={setHydrographResult}
           />
 
           <div className="flex-1 h-full min-h-[350px] relative">
@@ -356,6 +376,8 @@ export default function App({
               report={report}
               alignment={alignment}
               onMapClickCoordinate={handleMapClick}
+              onSelectChainage={(ch) => void handleSelectChainage(ch)}
+              hydrographResult={hydrographResult}
             />
           </div>
         </main>

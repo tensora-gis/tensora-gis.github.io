@@ -38,27 +38,32 @@ export function assembleGlobalReach(inputs: RawReachInputs): RiverReachDefinitio
 
   // 1. Determine discharge (prefer GRDC observed, then GRADES modeled, then HydroRIVERS)
   const dischargeM3s =
-    inputs.grdc?.meanObservedDischargeM3s ||
-    inputs.grades?.meanDailyDischargeM3s ||
-    inputs.hydroRivers?.meanAnnualDischargeM3s ||
+    inputs.grdc?.meanObservedDischargeM3s ??
+    inputs.grades?.meanDailyDischargeM3s ??
+    inputs.hydroRivers?.meanAnnualDischargeM3s ??
     100.0;
 
   // 2. Determine river width (prefer GRWL Landsat, then SWOT, then hydraulic geometry)
-  const knownWidthM = inputs.grwl?.widthM || inputs.swotVolume?.bottomWidthM;
+  const knownWidthM =
+    inputs.grwl?.widthM && inputs.grwl.widthM > 0
+      ? inputs.grwl.widthM
+      : inputs.swotVolume?.bottomWidthM && inputs.swotVolume.bottomWidthM > 0
+      ? inputs.swotVolume.bottomWidthM
+      : undefined;
   const geom = computeEmpiricalHydraulicGeometry(dischargeM3s, knownWidthM);
-  const finalWidthM = knownWidthM || geom.widthM;
+  const finalWidthM = knownWidthM ?? geom.widthM;
 
   // 3. Determine bed slope
-  const slope = (inputs.sword.slopeMmPerKm || 100) / 1000000.0;
+  const slope = (inputs.sword.slopeMmPerKm ?? 100) / 1000000.0;
 
   // 4. Construct Centerline Points from SWORD coordinates
   const centerline: RiverCenterlinePoint[] = [];
   let cumDistanceM = 0;
   const coords = inputs.sword.coordinates;
 
-  const baseInvertM = inputs.swotSp?.wseM ? inputs.swotSp.wseM - geom.depthM : 100.0;
+  const baseInvertM = inputs.swotSp?.wseM != null ? inputs.swotSp.wseM - geom.depthM : 100.0;
 
-  if (coords && coords.length > 0) {
+  if (coords && coords.length >= 2) {
     for (let i = 0; i < coords.length; i++) {
       const [lng, lat] = coords[i];
       if (i > 0) {
@@ -76,20 +81,27 @@ export function assembleGlobalReach(inputs: RawReachInputs): RiverReachDefinitio
       });
     }
   } else {
-    // Single point fallback with 3000m reach
+    // Missing multi-point coordinates: span synthetic straight segment from anchor point (if 1 coord) or (0,0)
+    const fallbackLength = inputs.sword.lengthM && inputs.sword.lengthM > 0 ? inputs.sword.lengthM : 3000;
+    const anchorLng = coords?.[0]?.[0] ?? 0;
+    const anchorLat = coords?.[0]?.[1] ?? 0;
+    const dLat = fallbackLength / 111320.0;
     centerline.push(
-      { lat: 0, lng: 0, stationM: 0, widthM: finalWidthM, bedElevationM: baseInvertM },
-      { lat: 0.02, lng: 0.02, stationM: 3000, widthM: finalWidthM, bedElevationM: baseInvertM - 3000 * slope }
+      { lat: anchorLat, lng: anchorLng, stationM: 0, widthM: finalWidthM, bedElevationM: baseInvertM },
+      { lat: anchorLat + dLat, lng: anchorLng, stationM: fallbackLength, widthM: finalWidthM, bedElevationM: baseInvertM - fallbackLength * slope }
     );
-    cumDistanceM = 3000;
+    cumDistanceM = fallbackLength;
   }
 
   // 5. Cross Sections
   const manningN = 0.030;
+  const stationDepthM = inputs.swotVolume?.activeChannelDepthM && inputs.swotVolume.activeChannelDepthM > 0
+    ? inputs.swotVolume.activeChannelDepthM
+    : geom.depthM;
   const crossSections: CrossSectionStation[] = [
-    createDefaultEmpiricalStation(0, baseInvertM, dischargeM3s, manningN),
-    createDefaultEmpiricalStation(cumDistanceM * 0.5, baseInvertM - cumDistanceM * 0.5 * slope, dischargeM3s, manningN),
-    createDefaultEmpiricalStation(cumDistanceM, baseInvertM - cumDistanceM * slope, dischargeM3s, manningN),
+    createDefaultEmpiricalStation(0, baseInvertM, dischargeM3s, manningN, finalWidthM, stationDepthM),
+    createDefaultEmpiricalStation(cumDistanceM * 0.5, baseInvertM - cumDistanceM * 0.5 * slope, dischargeM3s, manningN, finalWidthM, stationDepthM),
+    createDefaultEmpiricalStation(cumDistanceM, baseInvertM - cumDistanceM * slope, dischargeM3s, manningN, finalWidthM, stationDepthM),
   ];
 
   // 6. License metadata & accuracy tier
@@ -120,7 +132,7 @@ export function assembleGlobalReach(inputs: RawReachInputs): RiverReachDefinitio
     centerline,
     crossSections,
     bounds: [minLat - pad, minLng - pad, maxLat + pad, maxLng + pad],
-    reachLengthM: Math.max(500, cumDistanceM),
+    reachLengthM: cumDistanceM > 0 ? cumDistanceM : (inputs.sword.lengthM || 500),
     meanWidthM: finalWidthM,
     defaultManningN: manningN,
     upstreamDischargeEstimateM3s: dischargeM3s,

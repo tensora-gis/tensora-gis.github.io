@@ -146,11 +146,26 @@ export const ParaView3DVisualizer: React.FC<ParaView3DVisualizerProps> = ({
         Math.round(84 + (1 - t) * (150 - 84)),
       ];
     } else if (palette === 'turbo') {
-      // Turbo
-      const r = Math.round(255 * Math.sin(t * Math.PI));
-      const g = Math.round(255 * Math.sin(t * Math.PI * 0.85 + 0.3));
-      const b = Math.round(255 * Math.cos(t * Math.PI * 0.5));
-      return [Math.max(0, Math.min(255, r)), Math.max(0, Math.min(255, g)), Math.max(0, Math.min(255, b))];
+      // Piecewise Anton Mikhailov Google Turbo LUT matching colorbar CSS stops
+      const stops: [number, number, number, number][] = [
+        [0.0, 48, 18, 59],
+        [0.2, 70, 107, 227],
+        [0.4, 26, 228, 182],
+        [0.6, 162, 252, 60],
+        [0.8, 251, 128, 34],
+        [1.0, 122, 4, 3],
+      ];
+      for (let s = 0; s < stops.length - 1; s++) {
+        if (t <= stops[s + 1][0]) {
+          const f = (t - stops[s][0]) / (stops[s + 1][0] - stops[s][0]);
+          return [
+            Math.round(stops[s][1] + f * (stops[s + 1][1] - stops[s][1])),
+            Math.round(stops[s][2] + f * (stops[s + 1][2] - stops[s][2])),
+            Math.round(stops[s][3] + f * (stops[s + 1][3] - stops[s][3])),
+          ];
+        }
+      }
+      return [122, 4, 3];
     } else {
       // Classic Ansys Fluent / OpenFOAM CFD Rainbow Palette:
       // Deep Navy Blue -> Royal Blue -> Cyan -> Emerald Green -> Yellow -> Orange -> Crimson Red
@@ -191,6 +206,14 @@ export const ParaView3DVisualizer: React.FC<ParaView3DVisualizerProps> = ({
       const ny = mesh.ny;
       const cells = mesh.cells;
 
+      // Sync canvas backing size with container layout pixels
+      if (canvas.clientWidth > 100 && canvas.clientHeight > 100) {
+        if (canvas.width !== canvas.clientWidth || canvas.height !== canvas.clientHeight) {
+          canvas.width = canvas.clientWidth;
+          canvas.height = canvas.clientHeight;
+        }
+      }
+
       // Coordinate scaling: center bounding box at origin
       let minX = Infinity, maxX = -Infinity;
       let minY = Infinity, maxY = -Infinity;
@@ -206,9 +229,9 @@ export const ParaView3DVisualizer: React.FC<ParaView3DVisualizerProps> = ({
         maxZ = Math.max(maxZ, cell.bedElevation + (hydro.depth[c] || 0));
       }
 
-      const cx = 0.5 * (minX + maxX);
-      const cy = 0.5 * (minY + maxY);
-      const cz = 0.5 * (minZ + maxZ);
+      const cx = 0.5 * (minX + maxX) + cam.target[0];
+      const cy = 0.5 * (minY + maxY) + cam.target[1];
+      const cz = 0.5 * (minZ + maxZ) + cam.target[2];
       const maxDim = Math.max(maxX - minX, maxY - minY, 10.0);
       const scale = (Math.min(width, height) * 0.8) / (maxDim * cam.distance);
 
@@ -378,7 +401,7 @@ export const ParaView3DVisualizer: React.FC<ParaView3DVisualizerProps> = ({
           const solidSideColor = isObstacleOrBaffle ? '#1e293b' : (s.cadProperties?.color || '#334155');
           const solidStrokeColor = isObstacleOrBaffle ? '#64748b' : '#94a3b8';
 
-          let zBase = 100.0;
+          let zBase = isFinite(minZ) ? minZ : 0.0;
           if (s.cellIndices && s.cellIndices.length > 0) {
             let minBed = Infinity;
             for (const idx of s.cellIndices) {
@@ -616,52 +639,114 @@ export const ParaView3DVisualizer: React.FC<ParaView3DVisualizerProps> = ({
         }
       }
 
-      // 4. Render 3D Lagrangian Velocity Streamlines (Flow Ribbons)
-      if (showStreamlines) {
-        const numStreamlines = 14;
-        const timeOffset = animTimeRef.current;
+      // 4. Render Real RK2 Velocity-Advected 3D Streamlines
+      if (showStreamlines && cells.length > 0) {
+        const numStreamlines = Math.min(14, Math.max(4, ny * 2));
+        const dsStep = Math.max(2.0, maxDim / Math.max(20, nx * 2));
+        const maxArcSteps = Math.max(40, nx * 3);
 
-        for (let stream = 0; stream < numStreamlines; stream++) {
-          const lateralFrac = (stream + 0.5) / numStreamlines;
-          const startJ = Math.floor(lateralFrac * (ny - 1));
+        // Nearest wet-cell lookup helper around previous cell
+        const sampleVelocityField = (px: number, py: number, hintIdx: number): { u: number; v: number; z: number; idx: number } | null => {
+          const hintCell = cells[hintIdx];
+          let bestIdx = -1;
+          let bestDist2 = Infinity;
 
-          ctx.beginPath();
-          let started = false;
-
-          for (let i = 0; i < nx; i += 2) {
-            const cIdx = i * ny + startJ;
-            const cell = cells[cIdx];
-            if (!cell) continue;
-
-            const h = hydro.depth[cIdx] || 0;
-            if (h < 0.01) continue;
-
-            const vel = hydro.velocityMag[cIdx] || 0;
-            const wse = cell.bedElevation + h * 0.7; // 70% depth streamlines
-
-            // Small wave oscillation along streamline
-            const pulse = 0.05 * Math.sin(timeOffset * 2.0 + i * 0.4);
-            const pt = project(cell.centerX, cell.centerY, wse + pulse);
-
-            if (!started) {
-              ctx.moveTo(pt.px, pt.py);
-              started = true;
-            } else {
-              ctx.lineTo(pt.px, pt.py);
+          if (hintCell) {
+            const candidates = [hintIdx, ...hintCell.neighbors.filter((n) => n >= 0)];
+            for (const c of candidates) {
+              const cc = cells[c];
+              if (!cc) continue;
+              for (const n2 of cc.neighbors) {
+                if (n2 >= 0 && cells[n2]) {
+                  const d2 = (cells[n2].centerX - px) ** 2 + (cells[n2].centerY - py) ** 2;
+                  if (d2 < bestDist2) {
+                    bestDist2 = d2;
+                    bestIdx = n2;
+                  }
+                }
+              }
+              const d2 = (cc.centerX - px) ** 2 + (cc.centerY - py) ** 2;
+              if (d2 < bestDist2) {
+                bestDist2 = d2;
+                bestIdx = c;
+              }
             }
           }
+          if (bestIdx < 0 || bestDist2 > maxDim * maxDim * 0.04) {
+            for (let c = 0; c < cells.length; c++) {
+              const d2 = (cells[c].centerX - px) ** 2 + (cells[c].centerY - py) ** 2;
+              if (d2 < bestDist2) {
+                bestDist2 = d2;
+                bestIdx = c;
+              }
+            }
+          }
+          if (bestIdx < 0) return null;
+          const cell = cells[bestIdx];
+          const h = hydro.depth[bestIdx] || 0;
+          if (h < 0.01) return null;
+          const cellLenMax = Math.max(4.0, Math.sqrt(cell.areaM2) * 2.2);
+          if (bestDist2 > cellLenMax * cellLenMax) return null;
+          return {
+            u: hydro.u[bestIdx] || 0,
+            v: hydro.v[bestIdx] || 0,
+            z: cell.bedElevation + h * 0.75,
+            idx: bestIdx,
+          };
+        };
 
-          if (started) {
-            ctx.strokeStyle = 'rgba(255, 255, 255, 0.75)';
-            ctx.lineWidth = 2.0;
+        for (let stream = 0; stream < numStreamlines; stream++) {
+          const startJ = Math.min(ny - 1, Math.floor(((stream + 0.5) / numStreamlines) * ny));
+          const seedIdx = startJ;
+          const seedCell = cells[seedIdx];
+          if (!seedCell || (hydro.depth[seedIdx] || 0) < 0.01) continue;
+
+          let curX = seedCell.centerX;
+          let curY = seedCell.centerY;
+          let hintIdx = seedIdx;
+          const pts: { px: number; py: number; speed: number }[] = [];
+
+          for (let step = 0; step < maxArcSteps; step++) {
+            const s1 = sampleVelocityField(curX, curY, hintIdx);
+            if (!s1) break;
+            const speed1 = Math.hypot(s1.u, s1.v);
+            if (speed1 < 1e-3) break;
+
+            const pt = project(curX, curY, s1.z);
+            pts.push({ px: pt.px, py: pt.py, speed: speed1 });
+
+            // RK2 midpoint integration along unit velocity direction
+            const midX = curX + 0.5 * dsStep * (s1.u / speed1);
+            const midY = curY + 0.5 * dsStep * (s1.v / speed1);
+            const s2 = sampleVelocityField(midX, midY, s1.idx) || s1;
+            const speed2 = Math.max(1e-3, Math.hypot(s2.u, s2.v));
+            curX += dsStep * (s2.u / speed2);
+            curY += dsStep * (s2.v / speed2);
+            hintIdx = s2.idx;
+          }
+
+          if (pts.length >= 2) {
+            ctx.beginPath();
+            ctx.moveTo(pts[0].px, pts[0].py);
+            for (let k = 1; k < pts.length; k++) {
+              ctx.lineTo(pts[k].px, pts[k].py);
+            }
+            ctx.strokeStyle = 'rgba(255, 255, 255, 0.72)';
+            ctx.lineWidth = 1.8;
+            if (isSimulating) {
+              ctx.setLineDash([12, 8]);
+              ctx.lineDashOffset = -animTimeRef.current * 24;
+            }
             ctx.stroke();
+            ctx.setLineDash([]);
           }
         }
       }
 
-      // 5. Render 3D Velocity Vector Glyphs (Cones)
+      // 5. Render 3D Velocity-Scaled Vector Glyphs
       if (showVectorGlyphs) {
         const step = Math.max(1, Math.floor(nx / 16));
+        const maxVelRef = Math.max(0.25, ...Array.from(hydro.velocityMag));
         for (let i = 0; i < nx; i += step) {
           for (let j = 0; j < ny; j += Math.max(1, Math.floor(ny / 5))) {
             const cIdx = i * ny + j;
@@ -670,17 +755,18 @@ export const ParaView3DVisualizer: React.FC<ParaView3DVisualizerProps> = ({
 
             const h = hydro.depth[cIdx] || 0;
             const vel = hydro.velocityMag[cIdx] || 0;
-            if (h < 0.02 || vel < 0.05) continue;
+            if (h < 0.02 || vel < 0.02) continue;
 
             const u = hydro.u[cIdx] || 0;
             const v = hydro.v[cIdx] || 0;
             const wse = cell.bedElevation + h;
 
             const pStart = project(cell.centerX, cell.centerY, wse);
-            const vecLen = Math.min(25, vel * 12);
+            const velFrac = Math.min(1.2, vel / maxVelRef);
+            const worldGlyphLen = maxDim * (0.01 + 0.045 * velFrac);
             const pEnd = project(
-              cell.centerX + (u / vel) * (maxDim * 0.03),
-              cell.centerY + (v / vel) * (maxDim * 0.03),
+              cell.centerX + (u / vel) * worldGlyphLen,
+              cell.centerY + (v / vel) * worldGlyphLen,
               wse
             );
 
@@ -693,10 +779,11 @@ export const ParaView3DVisualizer: React.FC<ParaView3DVisualizerProps> = ({
 
             // Arrow head
             const angle = Math.atan2(pEnd.py - pStart.py, pEnd.px - pStart.px);
+            const headPx = Math.max(4, Math.min(9, 4 + 5 * velFrac));
             ctx.beginPath();
             ctx.moveTo(pEnd.px, pEnd.py);
-            ctx.lineTo(pEnd.px - 6 * Math.cos(angle - Math.PI / 6), pEnd.py - 6 * Math.sin(angle - Math.PI / 6));
-            ctx.lineTo(pEnd.px - 6 * Math.cos(angle + Math.PI / 6), pEnd.py - 6 * Math.sin(angle + Math.PI / 6));
+            ctx.lineTo(pEnd.px - headPx * Math.cos(angle - Math.PI / 6), pEnd.py - headPx * Math.sin(angle - Math.PI / 6));
+            ctx.lineTo(pEnd.px - headPx * Math.cos(angle + Math.PI / 6), pEnd.py - headPx * Math.sin(angle + Math.PI / 6));
             ctx.closePath();
             ctx.fillStyle = '#38bdf8';
             ctx.fill();
@@ -831,6 +918,7 @@ export const ParaView3DVisualizer: React.FC<ParaView3DVisualizerProps> = ({
     verticalExaggeration,
     wireframe,
     isAutoRotating,
+    isSimulating,
     fieldRange,
   ]);
 
@@ -843,19 +931,7 @@ export const ParaView3DVisualizer: React.FC<ParaView3DVisualizerProps> = ({
     return () => window.removeEventListener('mouseup', handleGlobalMouseUp);
   }, []);
 
-  // Escape key listener to close viewer
-  useEffect(() => {
-    if (!isOpen) return;
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, onClose]);
-
-  // Mouse interaction handlers for 3D Camera Orbit & Pan
+  // Mouse interaction handlers for 3D Camera Orbit, Pan & Zoom
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
     isDraggingRef.current = true;
     dragButtonRef.current = e.button;
@@ -879,9 +955,16 @@ export const ParaView3DVisualizer: React.FC<ParaView3DVisualizerProps> = ({
         0.05,
         Math.min(Math.PI * 0.48, cameraRef.current.pitch + dy * 0.008)
       );
+    } else if (dragButtonRef.current === 1 || (dragButtonRef.current === 0 && e.shiftKey)) {
+      // Shift+Left click or Middle click: Camera-plane horizontal Pan
+      const reachSpan = Math.max(50, mesh.reachLengthM || 500) * cameraRef.current.distance;
+      const panScale = reachSpan * 0.0015;
+      const yaw = cameraRef.current.yaw;
+      cameraRef.current.target[0] -= (dx * Math.cos(yaw) + dy * Math.sin(yaw)) * panScale;
+      cameraRef.current.target[1] -= (-dx * Math.sin(yaw) + dy * Math.cos(yaw)) * panScale;
     } else {
-      // Right click or Shift+Left click: Pan
-      cameraRef.current.distance = Math.max(0.4, cameraRef.current.distance + dy * 0.003);
+      // Right click drag: Smooth Zoom
+      cameraRef.current.distance = Math.max(0.3, Math.min(4.0, cameraRef.current.distance + dy * 0.003));
     }
   };
 
@@ -897,6 +980,7 @@ export const ParaView3DVisualizer: React.FC<ParaView3DVisualizerProps> = ({
 
   // Reset Camera Views
   const setCameraView = (view: 'iso' | 'top' | 'side') => {
+    cameraRef.current.target = [0, 0, 0];
     if (view === 'iso') {
       cameraRef.current.pitch = 0.65;
       cameraRef.current.yaw = 0.85;
@@ -1078,6 +1162,40 @@ export const ParaView3DVisualizer: React.FC<ParaView3DVisualizerProps> = ({
               />
               <span>Wireframe</span>
             </label>
+
+            <label className="flex items-center gap-1 cursor-pointer text-slate-300">
+              <input
+                type="checkbox"
+                checked={showCutPlane}
+                onChange={(e) => setShowCutPlane(e.target.checked)}
+                className="rounded border-slate-700 text-rose-500"
+              />
+              <span>Cut Plane</span>
+            </label>
+
+            {showCutPlane && (
+              <div className="flex items-center gap-1.5 bg-slate-800/80 px-2 py-0.5 rounded border border-slate-700">
+                <select
+                  value={cutPlaneType}
+                  onChange={(e) => setCutPlaneType(e.target.value as 'transverse' | 'longitudinal')}
+                  aria-label="Cut plane axis"
+                  className="bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5 text-[11px] text-slate-200"
+                >
+                  <option value="transverse">Transverse Slice</option>
+                  <option value="longitudinal">Longitudinal Profile</option>
+                </select>
+                <input
+                  type="range"
+                  min="0"
+                  max="1"
+                  step="0.02"
+                  value={cutStationRatio}
+                  onChange={(e) => setCutStationRatio(parseFloat(e.target.value))}
+                  aria-label="Cut plane position"
+                  className="w-16 accent-rose-500"
+                />
+              </div>
+            )}
           </div>
 
           {/* Camera Presets & Vertical Exaggeration */}
@@ -1180,8 +1298,8 @@ export const ParaView3DVisualizer: React.FC<ParaView3DVisualizerProps> = ({
                     : colorPalette === 'viridis'
                     ? 'linear-gradient(to right, #440154, #31688e, #35b779, #fde725)'
                     : colorPalette === 'turbo'
-                    ? 'linear-gradient(to right, #30123b, #1ae4b6, #a2fc3c, #e8380d)'
-                    : 'linear-gradient(to right, blue, cyan, lime, yellow, red)',
+                    ? 'linear-gradient(to right, #30123b, #4145ab, #2ab6f1, #2fe78f, #a2fc3c, #febd2a, #e8380d, #7a0403)'
+                    : 'linear-gradient(to right, #0000ff, #00ffff, #00ff00, #ffff00, #ff0000)',
               }}
             />
 
@@ -1196,8 +1314,8 @@ export const ParaView3DVisualizer: React.FC<ParaView3DVisualizerProps> = ({
           {/* Navigation Guide (HUD Overlay) */}
           <div className="absolute bottom-3 left-4 text-[10px] text-slate-400 bg-slate-900/80 px-3 py-1.5 rounded-lg border border-slate-800 pointer-events-none flex items-center gap-3">
             <span>🖱️ Left-Drag: Orbit</span>
-            <span>Right-Drag: Zoom</span>
-            <span>Wheel: Scale</span>
+            <span>Shift+Drag / Middle: Pan</span>
+            <span>Wheel / Right-Drag: Zoom</span>
             <span className="text-cyan-400 font-semibold">Interactive 3D Hydrodynamic Streamline Engine</span>
           </div>
         </div>

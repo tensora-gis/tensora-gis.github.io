@@ -16,13 +16,14 @@ export interface GrdcCaravanRecord {
 }
 
 export function parseGrdcCaravan(raw: any): GrdcCaravanRecord {
+  const numOr = (v: unknown, fb: number) => (v !== undefined && v !== null && Number.isFinite(Number(v)) ? Number(v) : fb);
   return {
     gaugeId: String(raw.gauge_id),
     reachId: String(raw.reach_id),
     stationName: String(raw.station_name),
-    country: String(raw.country || ''),
-    drainageAreaKm2: Number(raw.area_km2 || 1000),
-    meanObservedDischargeM3s: Number(raw.q_mean || 80),
+    country: String(raw.country ?? ''),
+    drainageAreaKm2: numOr(raw.area_km2, 0),
+    meanObservedDischargeM3s: numOr(raw.q_mean, 0),
     license: 'CC-BY-4.0',
   };
 }

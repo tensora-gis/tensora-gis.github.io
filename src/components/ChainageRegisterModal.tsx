@@ -30,6 +30,10 @@ export const ChainageRegisterModal: React.FC<ChainageRegisterModalProps> = ({
   const [exportError, setExportError] = useState<string | null>(null);
 
   useEffect(() => {
+    setSearchTerm('');
+  }, [isOpen, chainages]);
+
+  useEffect(() => {
     if (!isOpen) return;
     searchRef.current?.focus();
 
@@ -218,6 +222,7 @@ export const ChainageRegisterModal: React.FC<ChainageRegisterModalProps> = ({
               type="search"
               aria-label="Filter chainage records"
               placeholder="Filter by chainage, latitude or longitude..."
+              value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
               className="w-full bg-[#0a0a0a] border border-[#222] rounded pl-9 pr-3 py-1.5 text-xs text-[#e5e7eb] placeholder:text-[#737373] focus:outline-none focus:border-amber-500 font-mono-numbers focus-tech font-tech"
             />
@@ -253,7 +258,7 @@ export const ChainageRegisterModal: React.FC<ChainageRegisterModalProps> = ({
               </thead>
               <tbody className="divide-y divide-[#222] font-mono-numbers text-[#d1d5db]">
                 {visible.map((ch) => {
-                  const isSelected = Math.abs(ch.chainage - activeChainage) < 0.001;
+                  const isSelected = Math.abs(ch.chainage - activeChainage) < 0.1;
                   const hasElevation =
                     ch.elevation !== undefined && ch.elevation !== null && isFinite(ch.elevation);
                   return (

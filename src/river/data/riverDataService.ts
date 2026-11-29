@@ -8,7 +8,7 @@ import {
   SwotRiverObservation,
 } from '../types/riverReach';
 import { GLOBAL_BUNDLED_REACHES, createBenchmark500mReach, createConicalFlumeReach } from './hydroRiversLoader';
-import { fetchSwotObservationForReach } from './swotRiverVolumeLoader';
+import { fetchSwotObservationForReach, fetchBenchmarkTargetForReach } from './swotRiverVolumeLoader';
 import { getDischargeEstimatesForReach, DischargeEstimateRecord } from './dischargeLoader';
 import { generateRiverGridMesh } from '../geometry/meshGenerator';
 import {
@@ -109,7 +109,11 @@ export class RiverDataService {
     return fetchSwotObservationForReach(reachId);
   }
 
-  public static getDischarge(reachId: string): DischargeEstimateRecord {
+  public static getBenchmarkData(reachId: string): SwotRiverObservation | null {
+    return fetchBenchmarkTargetForReach(reachId);
+  }
+
+  public static getDischarge(reachId: string): DischargeEstimateRecord | null {
     return getDischargeEstimatesForReach(reachId);
   }
 

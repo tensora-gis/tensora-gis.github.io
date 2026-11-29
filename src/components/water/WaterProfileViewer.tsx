@@ -4,11 +4,14 @@ import {
   WaterReservoir,
   WaterTank,
 } from '../../types/waterDistribution';
+import type { MocTransientResult } from '../../utils/mocTransientSolver';
+import { sampleTerrainAlongSegment } from '../../utils/waterTerrainService';
 import { X, TrendingUp, ShieldAlert, Play, Pause, RotateCcw } from 'lucide-react';
 
 interface WaterProfileViewerProps {
   network: WaterDistributionNetwork;
   selectedRouteNodeIds: string[];
+  mocResult?: MocTransientResult | null;
   onClose: () => void;
 }
 
@@ -28,22 +31,35 @@ interface ProfileNodePoint {
 export const WaterProfileViewer: React.FC<WaterProfileViewerProps> = ({
   network,
   selectedRouteNodeIds,
+  mocResult,
   onClose,
 }) => {
   const [showTransientEnvelopes, setShowTransientEnvelopes] = useState(true);
   const [scrubberTimeSec, setScrubberTimeSec] = useState<number>(0.0);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
+  const [terrainSamples, setTerrainSamples] = useState<{ distanceM: number; elevation: number }[] | null>(null);
+
+  const mocMaxTimeSec = useMemo(() => {
+    const ts = mocResult?.timeSeries;
+    if (!ts || ts.length === 0) return 0;
+    return Math.max(0.5, ts[ts.length - 1].timeSec);
+  }, [mocResult]);
 
   useEffect(() => {
-    if (!isPlaying) return;
+    if (!isPlaying || mocMaxTimeSec <= 0) return;
+    const stepDt = Math.max(0.02, mocMaxTimeSec / 100);
     const timer = setInterval(() => {
       setScrubberTimeSec((prev) => {
-        const next = prev + 0.04;
-        return next > 4.0 ? 0.0 : Math.round(next * 100) / 100;
+        const next = prev + stepDt;
+        return next > mocMaxTimeSec ? 0.0 : Math.round(next * 100) / 100;
       });
     }, 40);
     return () => clearInterval(timer);
-  }, [isPlaying]);
+  }, [isPlaying, mocMaxTimeSec]);
+
+  useEffect(() => {
+    setScrubberTimeSec((prev) => (prev > mocMaxTimeSec ? 0 : prev));
+  }, [mocMaxTimeSec]);
 
   // Compute profile stations along the selected route
   const profileData = useMemo(() => {
@@ -137,9 +153,9 @@ export const WaterProfileViewer: React.FC<WaterProfileViewerProps> = ({
             maxSurge = Math.max(maxSurge, cp.maxTransientHeadM);
             minSurge = Math.min(minSurge, cp.minTransientHeadM ?? head);
             hasEngineSurge = true;
-          } else {
+          } else if (cp.velocity !== undefined && Math.abs(cp.velocity) > 0) {
             const a = cp.waveSpeedMs || 1050;
-            const v = Math.abs(cp.velocity || 0.8);
+            const v = Math.abs(cp.velocity);
             const deltaH = (a * v) / 9.80665;
             maxDelta = Math.max(maxDelta, deltaH);
           }
@@ -149,8 +165,8 @@ export const WaterProfileViewer: React.FC<WaterProfileViewerProps> = ({
           minSurge = head - maxDelta;
         }
       } else {
-        maxSurge = head + 12;
-        minSurge = head - 12;
+        maxSurge = head;
+        minSurge = head;
       }
 
       const vaporLimitHead = groundElev - 10.0;
@@ -171,6 +187,58 @@ export const WaterProfileViewer: React.FC<WaterProfileViewerProps> = ({
 
     return points;
   }, [network, selectedRouteNodeIds]);
+
+  // Fetch intermediate terrain elevation profile points along the route from real DEM
+  useEffect(() => {
+    let cancelled = false;
+    if (!profileData || profileData.length < 2) {
+      setTerrainSamples(null);
+      return;
+    }
+
+    const getNodeCoords = (id: string) =>
+      network.junctions.find((j) => j.id === id) ||
+      network.reservoirs.find((r) => r.id === id) ||
+      network.tanks.find((t) => t.id === id);
+
+    (async () => {
+      const merged: { distanceM: number; elevation: number }[] = [];
+      for (let i = 0; i < profileData.length - 1; i++) {
+        const pA = profileData[i];
+        const pB = profileData[i + 1];
+        const nA = getNodeCoords(pA.id);
+        const nB = getNodeCoords(pB.id);
+        if (!nA || !nB) continue;
+        try {
+          const intervalM = Math.max(15, (pB.distanceM - pA.distanceM) / 5);
+          const seg = await sampleTerrainAlongSegment(nA.lat, nA.lng, nB.lat, nB.lng, intervalM);
+          if (cancelled) return;
+          const totalSegDist = seg.length > 0 ? Math.max(1e-6, seg[seg.length - 1].distanceFromStartM) : 1;
+          seg.forEach((pt, idx) => {
+            if (pt.elevation !== null) {
+              const frac = seg.length > 1 && totalSegDist > 1e-6
+                ? Math.min(1, pt.distanceFromStartM / totalSegDist)
+                : idx / Math.max(1, seg.length - 1);
+              const distM = pA.distanceM + frac * (pB.distanceM - pA.distanceM);
+              merged.push({ distanceM: distM, elevation: pt.elevation });
+            }
+          });
+        } catch {
+          // Offline or terrain API unreachable; omit intermediate terrain points cleanly
+        }
+      }
+      if (!cancelled && merged.length >= 2) {
+        merged.sort((a, b) => a.distanceM - b.distanceM);
+        setTerrainSamples(merged);
+      } else if (!cancelled) {
+        setTerrainSamples(null);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [profileData, network.junctions, network.reservoirs, network.tanks]);
 
   if (!profileData || profileData.length < 2) {
     return (
@@ -201,6 +269,7 @@ export const WaterProfileViewer: React.FC<WaterProfileViewerProps> = ({
   const totalDist = profileData[profileData.length - 1].distanceM;
   const allElevations = [
     ...profileData.map((p) => p.groundElevation),
+    ...(terrainSamples ? terrainSamples.map((s) => s.elevation) : []),
     ...profileData.map((p) => p.hydraulicHead),
     ...(showTransientEnvelopes
       ? [
@@ -222,7 +291,10 @@ export const WaterProfileViewer: React.FC<WaterProfileViewerProps> = ({
     ((elev - minElev) / Math.max(1, maxElev - minElev)) * (height - padding.top - padding.bottom);
 
   // SVG Path Strings
-  const groundPoints = profileData.map((p) => `${getX(p.distanceM)},${getY(p.groundElevation)}`);
+  const groundPoints =
+    terrainSamples && terrainSamples.length >= profileData.length
+      ? terrainSamples.map((s) => `${getX(s.distanceM)},${getY(s.elevation)}`)
+      : profileData.map((p) => `${getX(p.distanceM)},${getY(p.groundElevation)}`);
   const groundPath = `M ${groundPoints.join(' L ')}`;
 
   const hglPoints = profileData.map((p) => `${getX(p.distanceM)},${getY(p.hydraulicHead)}`);
@@ -237,20 +309,32 @@ export const WaterProfileViewer: React.FC<WaterProfileViewerProps> = ({
   const vaporLimitPoints = profileData.map((p) => `${getX(p.distanceM)},${getY(p.vaporLimitHead)}`);
   const vaporLimitPath = `M ${vaporLimitPoints.join(' L ')}`;
 
-  // Dynamic transient HGL wave computed at scrubberTimeSec
-  const totalL = Math.max(10, profileData[profileData.length - 1].distanceM);
-  const dynamicWavePoints = profileData.map((p) => {
-    const meanA = 1050; // typical acoustic celerity (m/s)
-    const phase = (2 * Math.PI * (p.distanceM - meanA * scrubberTimeSec)) / (2 * totalL);
-    const decay = Math.exp(-0.25 * scrubberTimeSec);
-    const deltaSurge = (p.maxTransientHead - p.hydraulicHead) * Math.cos(phase) * decay;
-    const dynamicH = Math.max(
-      p.minTransientHead,
-      Math.min(p.maxTransientHead, p.hydraulicHead + deltaSurge)
-    );
-    return `${getX(p.distanceM)},${getY(dynamicH)}`;
-  });
-  const dynamicWavePath = `M ${dynamicWavePoints.join(' L ')}`;
+  // Real time-interpolated MOC H(t) waveform across the route when mocResult.timeSeries exists
+  const ts = mocResult?.timeSeries;
+  let dynamicWavePath: string | null = null;
+  if (ts && ts.length > 0) {
+    let idxLo = 0;
+    let idxHi = 0;
+    for (let i = 0; i < ts.length; i++) {
+      if (ts[i].timeSec <= scrubberTimeSec) idxLo = i;
+      if (ts[i].timeSec >= scrubberTimeSec) {
+        idxHi = i;
+        break;
+      }
+      idxHi = i;
+    }
+    const fLo = ts[idxLo];
+    const fHi = ts[idxHi];
+    const span = Math.max(1e-9, fHi.timeSec - fLo.timeSec);
+    const alpha = idxLo === idxHi ? 0 : Math.max(0, Math.min(1, (scrubberTimeSec - fLo.timeSec) / span));
+    const wavePts = profileData.map((p) => {
+      const h0 = fLo.nodeHeads.get(p.id) ?? p.hydraulicHead;
+      const h1 = fHi.nodeHeads.get(p.id) ?? h0;
+      const dynamicH = h0 + alpha * (h1 - h0);
+      return `${getX(p.distanceM)},${getY(dynamicH)}`;
+    });
+    dynamicWavePath = `M ${wavePts.join(' L ')}`;
+  }
 
   // Cavitation risk check along route
   const hasCavitationRisk = profileData.some((p) => p.minTransientHead <= p.vaporLimitHead);
@@ -268,16 +352,20 @@ export const WaterProfileViewer: React.FC<WaterProfileViewerProps> = ({
           <div className="hidden sm:flex items-center gap-3 text-xs font-mono">
             <div className="flex items-center gap-1.5">
               <span className="w-3 h-0.5 bg-[#10b981]" />
-              <span className="text-[#a3a3a3] text-[11px]">Ground (Real DEM)</span>
+              <span className="text-[#a3a3a3] text-[11px]">
+                {terrainSamples ? 'Ground (DEM Profile)' : 'Ground (Node Elev)'}
+              </span>
             </div>
             <div className="flex items-center gap-1.5">
               <span className="w-3 h-0.5 bg-[#38bdf8]" />
               <span className="text-[#a3a3a3] text-[11px]">Steady HGL</span>
             </div>
-            <div className="flex items-center gap-1.5">
-              <span className="w-3 h-0.5 bg-[#38bdf8] shadow-[0_0_6px_#38bdf8]" />
-              <span className="text-cyan-300 text-[11px] font-bold">Wave H(t)</span>
-            </div>
+            {dynamicWavePath && (
+              <div className="flex items-center gap-1.5">
+                <span className="w-3 h-0.5 bg-[#38bdf8] shadow-[0_0_6px_#38bdf8]" />
+                <span className="text-cyan-300 text-[11px] font-bold">MOC Wave H(t)</span>
+              </div>
+            )}
             {showTransientEnvelopes && (
               <>
                 <div className="flex items-center gap-1.5">
@@ -298,12 +386,13 @@ export const WaterProfileViewer: React.FC<WaterProfileViewerProps> = ({
         </div>
 
         <div className="flex items-center gap-2">
-          {/* Transient Wave Time Scrubber */}
+          {/* Transient Wave Time Scrubber (only active when real MOC wave data is present) */}
           <div className="flex items-center gap-1.5 bg-[#181818] px-2 py-0.5 rounded border border-[#333]">
             <button
-              onClick={() => setIsPlaying((p) => !p)}
-              className="p-1 text-cyan-400 hover:text-cyan-300 transition"
-              title={isPlaying ? 'Pause transient wave' : 'Play transient wave'}
+              onClick={() => dynamicWavePath && setIsPlaying((p) => !p)}
+              disabled={!dynamicWavePath}
+              className="p-1 text-cyan-400 hover:text-cyan-300 transition disabled:opacity-30"
+              title={dynamicWavePath ? (isPlaying ? 'Pause transient wave' : 'Play MOC transient wave') : 'Run Compute Hydraulics for MOC waveform'}
             >
               {isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
             </button>
@@ -312,24 +401,26 @@ export const WaterProfileViewer: React.FC<WaterProfileViewerProps> = ({
                 setIsPlaying(false);
                 setScrubberTimeSec(0);
               }}
-              className="p-1 text-[#888] hover:text-white transition"
+              disabled={!dynamicWavePath}
+              className="p-1 text-[#888] hover:text-white transition disabled:opacity-30"
               title="Reset wave time to t=0s"
             >
               <RotateCcw className="w-3 h-3" />
             </button>
             <span className="text-[10px] font-mono text-cyan-300 w-14 tabular-nums">
-              t={scrubberTimeSec.toFixed(2)}s
+              {dynamicWavePath ? `t=${scrubberTimeSec.toFixed(2)}s` : 'Steady'}
             </span>
             <input
               type="range"
               min={0}
-              max={4.0}
+              max={mocMaxTimeSec || 1}
               step={0.02}
+              disabled={!dynamicWavePath}
               value={scrubberTimeSec}
               onChange={(e) => {
                 setScrubberTimeSec(Number(e.target.value));
               }}
-              className="w-16 h-1 bg-[#333] accent-cyan-400 rounded cursor-pointer"
+              className="w-16 h-1 bg-[#333] accent-cyan-400 rounded cursor-pointer disabled:opacity-30"
             />
           </div>
 
@@ -415,13 +506,15 @@ export const WaterProfileViewer: React.FC<WaterProfileViewerProps> = ({
           />
 
           {/* Instantaneous Time-Domain Transient Surge Wave H(x, t) */}
-          <path
-            d={dynamicWavePath}
-            fill="none"
-            stroke="#38bdf8"
-            strokeWidth="2.8"
-            style={{ filter: 'drop-shadow(0 0 3px #0284c7)' }}
-          />
+          {dynamicWavePath && (
+            <path
+              d={dynamicWavePath}
+              fill="none"
+              stroke="#38bdf8"
+              strokeWidth="2.8"
+              style={{ filter: 'drop-shadow(0 0 3px #0284c7)' }}
+            />
+          )}
 
           {/* Maximum Transient Surge Head Envelope (H_max) */}
           {showTransientEnvelopes && (

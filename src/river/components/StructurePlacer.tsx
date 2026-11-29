@@ -226,7 +226,8 @@ export const StructurePlacer: React.FC<StructurePlacerProps> = ({
     let structObj: RiverHydraulicStructure;
 
     if (selectedType === 'levee') {
-      const solidCoords = createSolidLeveeFootprint(coords, topWidthM, sideSlopeHtoV, 3.5);
+      const leveeHeightM = Math.max(1.0, crestElevM - localBedElev);
+      const solidCoords = createSolidLeveeFootprint(coords, topWidthM, sideSlopeHtoV, leveeHeightM);
       const solidCells = queryCellsInPolygon(solidCoords, mesh);
       const levee: RiverLeveeStructure = {
         id: `levee-${Date.now()}`,
@@ -332,19 +333,52 @@ export const StructurePlacer: React.FC<StructurePlacerProps> = ({
       };
       structObj = gate;
     } else if (selectedType === 'spurdike') {
-      const spurCells = affectedCells.slice(0, Math.max(1, Math.floor(mesh.ny * 0.4)));
-      const bankPt = coords[0];
-      const spurHead = coords[Math.min(coords.length - 1, Math.floor(mesh.ny * 0.4))];
+      const bankPos = spurBank === 'right' ? 0 : affectedCells.length - 1;
+      const oppPos = spurBank === 'right' ? affectedCells.length - 1 : 0;
+      const bankCell = mesh.cells[affectedCells[bankPos]];
+      const oppCell = mesh.cells[affectedCells[oppPos]];
+      const bankPt = { lat: bankCell.centerLat, lng: bankCell.centerLng };
+
+      // Compute metric inward normal & downstream tangent in meters using selected bank, length & angle
+      const cosLat = Math.max(0.1, Math.cos((bankPt.lat * Math.PI) / 180.0));
+      const inDx = (oppCell.centerLng - bankCell.centerLng) * 111320.0 * cosLat;
+      const inDy = (oppCell.centerLat - bankCell.centerLat) * 111320.0;
+      const inLen = Math.max(1e-4, Math.hypot(inDx, inDy));
+      const inUx = inDx / inLen;
+      const inUy = inDy / inLen;
+
+      // Bank neighbor downstream/upstream for tangent orientation
+      const nbrDownIdx = bankCell.neighbors[1] >= 0 ? bankCell.neighbors[1] : bankCell.id;
+      const nbrUpIdx = bankCell.neighbors[3] >= 0 ? bankCell.neighbors[3] : bankCell.id;
+      const cDown = mesh.cells[nbrDownIdx];
+      const cUp = mesh.cells[nbrUpIdx];
+      const tDx = (cDown.centerLng - cUp.centerLng) * 111320.0 * cosLat;
+      const tDy = (cDown.centerLat - cUp.centerLat) * 111320.0;
+      const tLen = Math.max(1e-4, Math.hypot(tDx, tDy));
+      const tx = tLen > 1e-3 ? tDx / tLen : inUy;
+      const ty = tLen > 1e-3 ? tDy / tLen : -inUx;
+
+      const angRad = (Math.max(15, Math.min(165, spurAngleDeg)) * Math.PI) / 180.0;
+      const lenM = Math.max(2.0, spurLengthM);
+      const offsetX = lenM * (Math.cos(angRad) * tx + Math.sin(angRad) * inUx);
+      const offsetY = lenM * (Math.cos(angRad) * ty + Math.sin(angRad) * inUy);
+
+      const spurHead = {
+        lat: bankPt.lat + offsetY / 111320.0,
+        lng: bankPt.lng + offsetX / (111320.0 * cosLat),
+      };
+
       const solidCoords = createSolidGroyneFootprint(bankPt, spurHead, 3.5);
       const solidCells = queryCellsInPolygon(solidCoords, mesh);
+      const bankSideCell = affectedCells[bankPos] !== undefined ? [affectedCells[bankPos]] : [];
       const spur: RiverSpurdikeStructure = {
         id: `spurdike-${Date.now()}`,
-        name: structureName || 'Custom Spur Dike',
+        name: structureName || `Custom Spur Dike (${spurBank === 'right' ? 'Right' : 'Left'} Bank)`,
         type: 'spurdike',
         enabled: true,
-        coordinates: solidCoords.length > 0 ? solidCoords : coords.slice(0, spurCells.length),
+        coordinates: solidCoords.length > 0 ? solidCoords : [bankPt, spurHead],
         generatorPoints: [bankPt, spurHead],
-        cellIndices: solidCells.length > 0 ? solidCells : spurCells,
+        cellIndices: solidCells.length > 0 ? solidCells : bankSideCell,
         stationM,
         crestElevationM: crestElevM,
         lengthM: spurLengthM,
@@ -568,6 +602,12 @@ export const StructurePlacer: React.FC<StructurePlacerProps> = ({
             const rotVal = (cur as any).rotationDeg ?? (cur as any).deflectionAngleDeg ?? 0;
             const permVal = (cur as any).permeability ?? 0.0;
             const isSolid = (cur as any).solidMasking !== false;
+            const anchorBed =
+              cur.cellIndices[0] !== undefined && mesh.cells[cur.cellIndices[0]]
+                ? mesh.cells[cur.cellIndices[0]].bedElevation
+                : localBedElev;
+            const crestSliderMin = Math.floor(anchorBed - 2);
+            const crestSliderMax = Math.ceil(anchorBed + 15);
 
             return (
               <div className="mt-3 p-4 bg-slate-900 border border-cyan-500/50 rounded-xl shadow-xl space-y-3">
@@ -593,7 +633,7 @@ export const StructurePlacer: React.FC<StructurePlacerProps> = ({
                 </div>
 
                 <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
-                  {/* Crest Elevation */}
+                  {/* Crest Elevation (anchored to bed datum so min/max never jump mid-drag) */}
                   <div className="bg-slate-950/60 p-2.5 rounded-lg border border-slate-800">
                     <div className="flex justify-between text-slate-400 mb-1">
                       <span>Crest Elevation</span>
@@ -602,8 +642,8 @@ export const StructurePlacer: React.FC<StructurePlacerProps> = ({
                     <input
                       type="range"
                       aria-label="Crest Elevation"
-                      min={(crestVal - 5).toFixed(1)}
-                      max={(crestVal + 5).toFixed(1)}
+                      min={crestSliderMin}
+                      max={crestSliderMax}
                       step="0.05"
                       value={crestVal}
                       onChange={(e) => handleModifyStructure(cur.id, { crestElevationM: parseFloat(e.target.value), topElevationM: parseFloat(e.target.value) })}
@@ -1062,13 +1102,23 @@ export const StructurePlacer: React.FC<StructurePlacerProps> = ({
                   <label className="text-slate-400 block mb-1">Pier Nose Shape</label>
                   <select
                     value={pierShape}
-                    onChange={(e) => setPierShape(e.target.value as any)}
+                    onChange={(e) => {
+                      const nextShape = e.target.value as 'round-nose' | 'sharp-nose' | 'circular' | 'square';
+                      setPierShape(nextShape);
+                      const cdMap: Record<typeof nextShape, number> = {
+                        'round-nose': 1.0,
+                        'sharp-nose': 0.7,
+                        'circular': 1.2,
+                        'square': 2.0,
+                      };
+                      setPierDragCd(cdMap[nextShape]);
+                    }}
                     className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-100"
                   >
-                    <option value="round-nose">Round Nose (Cd ≈ 1.0, K1 = 1.0)</option>
-                    <option value="sharp-nose">Sharp Aerodynamic Nose (Cd ≈ 0.7, K1 = 0.9)</option>
-                    <option value="circular">Circular Cylinder (Cd ≈ 1.2, K1 = 1.0)</option>
-                    <option value="square">Square / Blunt (Cd ≈ 2.0, K1 = 1.1)</option>
+                    <option value="round-nose">Round Nose (Cd=1.0, HEC-18 K1=1.0)</option>
+                    <option value="sharp-nose">Sharp Nose (Cd=0.7, HEC-18 K1=0.9)</option>
+                    <option value="circular">Circular Cylinder (Cd=1.2, HEC-18 K1=1.0)</option>
+                    <option value="square">Square / Blunt (Cd=2.0, HEC-18 K1=1.1)</option>
                   </select>
                 </div>
                 <div>

@@ -7,6 +7,7 @@ import {
   SedimentParameters,
   SedimentFormula,
 } from '../types/sediment';
+import { SafeNumberInput } from './SafeNumberInput';
 
 interface SedimentPanelProps {
   isOpen: boolean;
@@ -144,48 +145,47 @@ export const SedimentPanel: React.FC<SedimentPanelProps> = ({
           <div className="grid grid-cols-2 gap-3 text-xs">
             <div>
               <label className="text-slate-400 block mb-1">Median Grain Size d_50 (mm)</label>
-              <input
-                type="number"
+              <SafeNumberInput
                 step="0.05"
+                min={0.001}
                 value={parameters.d50Mm}
-                aria-label="Median Grain Size d_50 (mm)"
-                onChange={(e) => handleChange('d50Mm', parseFloat(e.target.value) || 0.5)}
-                className="w-full bg-slate-800 border border-slate-700 rounded p-1.5 text-slate-100"
+                ariaLabel="Median Grain Size d_50 (mm)"
+                onCommit={(val) => handleChange('d50Mm', val)}
               />
             </div>
 
             <div>
               <label className="text-slate-400 block mb-1">Specific Gravity s = ρ_s / ρ_w</label>
-              <input
-                type="number"
+              <SafeNumberInput
                 step="0.05"
+                min={1.01}
                 value={parameters.specificGravity}
-                aria-label="Specific Gravity s"
-                onChange={(e) => handleChange('specificGravity', parseFloat(e.target.value) || 2.65)}
-                className="w-full bg-slate-800 border border-slate-700 rounded p-1.5 text-slate-100"
+                ariaLabel="Specific Gravity s"
+                onCommit={(val) => handleChange('specificGravity', val)}
               />
             </div>
 
             <div>
               <label className="text-slate-400 block mb-1">Bed Packing Porosity p</label>
-              <input
-                type="number"
+              <SafeNumberInput
                 step="0.02"
+                min={0.05}
+                max={0.95}
                 value={parameters.bedPorosity}
-                aria-label="Bed Packing Porosity p"
-                onChange={(e) => handleChange('bedPorosity', parseFloat(e.target.value) || 0.4)}
-                className="w-full bg-slate-800 border border-slate-700 rounded p-1.5 text-slate-100"
+                ariaLabel="Bed Packing Porosity p"
+                onCommit={(val) => handleChange('bedPorosity', val)}
               />
             </div>
 
             <div>
               <label className="text-slate-400 block mb-1">Decoupled Sub-Step Interval</label>
-              <input
-                type="number"
+              <SafeNumberInput
+                integer
+                step="1"
+                min={1}
                 value={parameters.decoupledIntervalSteps}
-                aria-label="Decoupled Sub-Step Interval"
-                onChange={(e) => handleChange('decoupledIntervalSteps', parseInt(e.target.value) || 5)}
-                className="w-full bg-slate-800 border border-slate-700 rounded p-1.5 text-slate-100"
+                ariaLabel="Decoupled Sub-Step Interval"
+                onCommit={(val) => handleChange('decoupledIntervalSteps', val)}
               />
             </div>
           </div>

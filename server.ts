@@ -1,5 +1,4 @@
 import express from 'express';
-import { createServer as createViteServer } from 'vite';
 import path from 'path';
 import {
   generateHydrologySnapshot,
@@ -60,17 +59,22 @@ app.post('/api/export-excel', async (req, res) => {
       return res.status(400).json({ error: 'Invalid report request: missing or malformed coordinates.' });
     }
 
-    const params = req.body as SnapshotParams & { designStandard?: 'INDIAN_DPR' | 'INTERNATIONAL' };
+    const params = req.body as SnapshotParams & {
+      designStandard?: 'INDIAN_DPR' | 'INTERNATIONAL';
+      stormwaterOptions?: import('./src/utils/dprExcelBase').StormwaterDesignOptions;
+    };
     const std = params.designStandard || 'INDIAN_DPR';
     let snapshotBuffer: Buffer | undefined;
     if (params.snapshotBase64 && typeof params.snapshotBase64 === 'string') {
-      try {
-        snapshotBuffer = Buffer.from(params.snapshotBase64, 'base64');
-      } catch (e) {
-        console.warn('Could not decode snapshotBase64, using server-rendered snapshot:', e);
+      const cleanedB64 = params.snapshotBase64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '').trim();
+      if (cleanedB64.length > 0 && /^[A-Za-z0-9+/=\s]+$/.test(cleanedB64)) {
+        snapshotBuffer = Buffer.from(cleanedB64, 'base64');
       }
     }
-    const buffer = await createHydrologyExcelWorkbook(params, snapshotBuffer, { designStandard: std });
+    const buffer = await createHydrologyExcelWorkbook(params, snapshotBuffer, {
+      designStandard: std,
+      stormwaterOptions: params.stormwaterOptions,
+    });
     const cleanCh =
       String(params.targetChainageFormatted ?? params.targetChainage ?? 'MAP_POINT').replace(
         /[^0-9.+a-zA-Z_-]/g,
@@ -125,18 +129,18 @@ app.post('/api/openfoam/case', async (req, res) => {
     const reach = req.body.reach || createRhineReach();
     const mesh = req.body.mesh || generateRiverGridMesh(reach);
     const structures = req.body.structures || [];
-    const boundaries = req.body.boundaries || {
+    const boundaries = req.body.boundaries ?? {
       upstreamType: 'constant-discharge',
-      upstreamDischargeM3s: req.body.upstreamDischargeM3s || 250.0,
+      upstreamDischargeM3s: req.body.upstreamDischargeM3s ?? 250.0,
       downstreamType: 'normal-depth',
       downstreamSlope: 0.001,
-      downstreamStageM: req.body.downstreamStageM || 102.0,
+      downstreamStageM: req.body.downstreamStageM ?? 102.0,
       rainfallMmPerHour: 0.0,
       initialWaterDepthM: 2.5,
-      manningRoughnessDefault: req.body.manningN || 0.03,
+      manningRoughnessDefault: req.body.manningN ?? 0.03,
     };
-    const hydro = req.body.hydro || createInitialHydroState(mesh, boundaries, structures);
-    const turb = req.body.turb || createInitialTurbulenceState(mesh);
+    const hydro = req.body.hydro ?? createInitialHydroState(mesh, boundaries, structures);
+    const turb = req.body.turb ?? createInitialTurbulenceState(mesh);
 
     const buffer = await buildOpenFoamCaseBuffer({
       reach,
@@ -144,10 +148,10 @@ app.post('/api/openfoam/case', async (req, res) => {
       hydro,
       turb,
       structures,
-      upstreamDischargeM3s: req.body.upstreamDischargeM3s || 250.0,
-      downstreamStageM: req.body.downstreamStageM || boundaries.downstreamStageM || 102.0,
-      manningN: req.body.manningN || boundaries.manningRoughnessDefault || 0.03,
-      simEndTimeSec: req.body.simEndTimeSec || req.body.endTime || 30.0,
+      upstreamDischargeM3s: req.body.upstreamDischargeM3s ?? 250.0,
+      downstreamStageM: req.body.downstreamStageM ?? boundaries.downstreamStageM ?? 102.0,
+      manningN: req.body.manningN ?? boundaries.manningRoughnessDefault ?? 0.03,
+      simEndTimeSec: req.body.simEndTimeSec ?? req.body.endTime ?? 30.0,
     });
 
     const filename = `OpenFOAM_Case_${String(reach.id || 'reach').replace(/[^a-zA-Z0-9_-]/g, '_')}.zip`;
@@ -165,6 +169,7 @@ async function startServer() {
   const isProd = process.env.NODE_ENV === 'production';
 
   if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',

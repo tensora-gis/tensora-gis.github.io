@@ -10,11 +10,11 @@
  * - Real-world global terrain referencing via Copernicus GLO-30 / SRTM DEM
  * - High-Resolution Satellite & Topographic Maps (100% Free, NO API KEY REQUIRED)
  * - Global River Database (USGS HydroSHEDS, Copernicus GloFAS, GRDC, NASA SWOT)
- * - Multi-Format Export: 6-Sheet Engineering Excel (.xlsx), GeoJSON, ASCII Grid, CSV
+ * - Multi-Format Export: 8-Sheet DPR Engineering Excel (.xlsx), GeoJSON, ASCII Grid, CSV
  * - 100% Client-Side execution (WebGPU / WebGL2 / CPU fallback) with IndexedDB persistence
  */
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 
@@ -181,9 +181,16 @@ export const RiverAnalysisModelling: React.FC = () => {
   const [activeBackendType, setActiveBackendType] = useState<'webgpu' | 'webgl2' | 'cpu'>('cpu');
   const [liveFps, setLiveFps] = useState<number>(60);
   const [liveThroughput, setLiveThroughput] = useState<number>(0);
-  const [computeShadersActive, setComputeShadersActive] = useState<boolean>(true);
+  const [computeShadersActive, setComputeShadersActive] = useState<boolean>(false);
   const [isBackendDropdownOpen, setIsBackendDropdownOpen] = useState(false);
   const solverRef = useRef<IRiverSolver | null>(null);
+  const liveMassBudgetRef = useRef<{
+    initialVolumeM3: number;
+    inflowVol: number;
+    outflowVol: number;
+    sourceVol: number;
+    hasFluxAccounting: boolean;
+  }>({ initialVolumeM3: 0, inflowVol: 0, outflowVol: 0, sourceVol: 0, hasFluxAccounting: false });
 
   // Modals
   const [isCrossSectionEditorOpen, setIsCrossSectionEditorOpen] = useState(false);
@@ -401,7 +408,7 @@ export const RiverAnalysisModelling: React.FC = () => {
             return;
           } else if (cadDrawPointsRef.current.length === 1) {
             setCadDrawPoints([cadDrawPointsRef.current[0], clickPt]);
-            setCadNotification('🔲 Base edge set! Click point 3 to set perpendicular width, or click Complete.');
+            setCadNotification('🔲 Base edge set! Click Corner 3 for perpendicular width, or click Complete Rectangle.');
             return;
           } else {
             const p1 = cadDrawPointsRef.current[0];
@@ -702,6 +709,17 @@ export const RiverAnalysisModelling: React.FC = () => {
         if (isMounted) {
           solverRef.current = solver;
           const state = solver.getState();
+          let initialVol = 0;
+          for (let c = 0; c < mesh.cells.length; c++) {
+            initialVol += (state.hydro.depth[c] || 0) * mesh.cells[c].areaM2;
+          }
+          liveMassBudgetRef.current = {
+            initialVolumeM3: initialVol,
+            inflowVol: 0,
+            outflowVol: 0,
+            sourceVol: 0,
+            hasFluxAccounting: typeof solver.getLastStepFluxes === 'function',
+          };
           hydroRef.current = state.hydro;
           turbRef.current = state.turb;
           sedRef.current = state.sed;
@@ -719,6 +737,17 @@ export const RiverAnalysisModelling: React.FC = () => {
         if (isMounted) {
           solverRef.current = cpuSolver;
           const state = cpuSolver.getState();
+          let initialVol = 0;
+          for (let c = 0; c < mesh.cells.length; c++) {
+            initialVol += (state.hydro.depth[c] || 0) * mesh.cells[c].areaM2;
+          }
+          liveMassBudgetRef.current = {
+            initialVolumeM3: initialVol,
+            inflowVol: 0,
+            outflowVol: 0,
+            sourceVol: 0,
+            hasFluxAccounting: typeof cpuSolver.getLastStepFluxes === 'function',
+          };
           hydroRef.current = state.hydro;
           turbRef.current = state.turb;
           sedRef.current = state.sed;
@@ -737,12 +766,13 @@ export const RiverAnalysisModelling: React.FC = () => {
     };
   }, [mesh, boundaries, structures, turbParams, sedParams, preferredBackend]);
 
-  // High-Performance Decoupled Real-Time Simulation Loop (60 FPS on Integrated GPU)
+  // High-Performance Decoupled Real-Time Simulation Loop
   useEffect(() => {
     let animId: number;
     let frameCount = 0;
     let stepCountTotal = 0;
     let lastTime = performance.now();
+    let readbackPending = false;
 
     const loop = () => {
       if (isSimulatingRef.current && !isReinitializingSolverRef.current) {
@@ -755,12 +785,14 @@ export const RiverAnalysisModelling: React.FC = () => {
 
           for (let s = 0; s < stepsToRun; s++) {
             solver.step(dtCfl);
+            if (typeof solver.getLastStepFluxes === 'function') {
+              const stepFlux = solver.getLastStepFluxes();
+              liveMassBudgetRef.current.inflowVol += stepFlux.inflowVolM3;
+              liveMassBudgetRef.current.outflowVol += stepFlux.outflowVolM3;
+              liveMassBudgetRef.current.sourceVol += stepFlux.sourceVolM3;
+              liveMassBudgetRef.current.hasFluxAccounting = true;
+            }
           }
-
-          const state = solver.getState();
-          hydroRef.current = state.hydro;
-          turbRef.current = state.turb;
-          sedRef.current = state.sed;
 
           frameCount++;
           stepCountTotal += stepsToRun;
@@ -772,9 +804,35 @@ export const RiverAnalysisModelling: React.FC = () => {
             const currentThroughput = Math.round(stepCountTotal / dtSec);
             setLiveFps(Math.min(60, Math.max(1, currentFps)));
             setLiveThroughput(currentThroughput);
-            setHydro({ ...state.hydro });
-            setTurb({ ...state.turb });
-            setSed({ ...state.sed });
+
+            if (typeof solver.readback === 'function') {
+              if (!readbackPending) {
+                readbackPending = true;
+                solver
+                  .readback()
+                  .then(() => {
+                    const st = solver.getState();
+                    hydroRef.current = st.hydro;
+                    turbRef.current = st.turb;
+                    sedRef.current = st.sed;
+                    setHydro({ ...st.hydro });
+                    setTurb({ ...st.turb });
+                    setSed({ ...st.sed });
+                  })
+                  .finally(() => {
+                    readbackPending = false;
+                  });
+              }
+            } else {
+              const state = solver.getState();
+              hydroRef.current = state.hydro;
+              turbRef.current = state.turb;
+              sedRef.current = state.sed;
+              setHydro({ ...state.hydro });
+              setTurb({ ...state.turb });
+              setSed({ ...state.sed });
+            }
+
             frameCount = 0;
             stepCountTotal = 0;
             lastTime = now;
@@ -884,6 +942,7 @@ export const RiverAnalysisModelling: React.FC = () => {
     setSed(newSed);
     setSwotObs(RiverDataService.getSwotData(newReach.id));
     setCalibrationResult(null);
+    setSummary(null);
     setDetectedRiver(null);
     setMeshShiftM({ x: 0, y: 0, rot: 0 });
 
@@ -986,40 +1045,108 @@ export const RiverAnalysisModelling: React.FC = () => {
     }
   };
 
+  // Live Turbulence Statistics for Diagnostics Panel
+  const liveTurbStats = useMemo(() => {
+    const nCells = Math.min(mesh.cells.length, turb.nuT.length, turb.k.length);
+    let maxNuT = 0;
+    let sumNuT = 0;
+    let maxK = 0;
+    for (let c = 0; c < nCells; c++) {
+      const nu = turb.nuT[c] || 0;
+      const kv = turb.k[c] || 0;
+      if (nu > maxNuT) maxNuT = nu;
+      if (kv > maxK) maxK = kv;
+      sumNuT += nu;
+    }
+    return {
+      maxNuT,
+      meanNuT: nCells > 0 ? sumNuT / nCells : 0,
+      maxK,
+    };
+  }, [mesh.cells.length, turb]);
+
   // Direct Excel Export Handler
   const handleExportExcelDirect = async () => {
     setIsExportingExcel(true);
     try {
-      const currentSummary: RiverCfdSummary = summary || {
-        converged: true,
-        totalTimeSimulatedSec: hydro.timeSec,
-        totalSteps: hydro.stepCount,
-        backendUsed: 'cpu',
-        maxWaterDepthM: Math.max(...Array.from(hydro.depth)),
-        maxVelocityMs: Math.max(...Array.from(hydro.velocityMag)),
-        maxWseM: Math.max(...Array.from(hydro.wse)),
-        meanVelocityMs: 1.4,
-        totalInundationAreaHa: 12.5,
-        totalWaterVolumeM3: 45000,
-        massConservationErrorPercent: 0.08,
-        criticalFroudeCellsCount: 0,
-        turbulenceSummary: {
-          model: turbParams.model,
-          maxNuT: Math.max(...Array.from(turb.nuT)),
-          meanNuT: 0.05,
-          maxK: Math.max(...Array.from(turb.k)),
-        },
-        sedimentSummary: {
-          formula: sedParams.formula,
-          d50Mm: sedParams.d50Mm,
-          totalScourVolumeM3: sed.cumulativeScourVolumeM3,
-          totalDepositionVolumeM3: sed.cumulativeDepositionVolumeM3,
-          netBedVolumeChangeM3: sed.cumulativeDepositionVolumeM3 - sed.cumulativeScourVolumeM3,
-          maxScourDepthM: 0.15,
-          maxDepositionHeightM: 0.12,
-        },
-        gaugeHydrographs: {},
-      };
+      let currentSummary: RiverCfdSummary | null = summary;
+      if (!currentSummary) {
+        const nCells = mesh.cells.length;
+        let maxWaterDepthM = 0;
+        let maxVelocityMs = 0;
+        let maxWseM = -Infinity;
+        let velWetSum = 0;
+        let wetCount = 0;
+        let inundationAreaM2 = 0;
+        let totalWaterVolumeM3 = 0;
+        let criticalFroudeCellsCount = 0;
+        let maxScourDepthM = 0;
+        let maxDepositionHeightM = 0;
+
+        for (let c = 0; c < nCells; c++) {
+          const d = hydro.depth[c] || 0;
+          const v = hydro.velocityMag[c] || 0;
+          const w = hydro.wse[c];
+          const area = mesh.cells[c].areaM2 || 0;
+          if (d > maxWaterDepthM) maxWaterDepthM = d;
+          if (v > maxVelocityMs) maxVelocityMs = v;
+          if (Number.isFinite(w) && w > maxWseM) maxWseM = w;
+          totalWaterVolumeM3 += d * area;
+          if (d > 0.01) {
+            inundationAreaM2 += area;
+            velWetSum += v;
+            wetCount++;
+          }
+          if ((hydro.froude[c] || 0) >= 1.0) {
+            criticalFroudeCellsCount++;
+          }
+          const dz = sed.bedElevationChangeM[c] || 0;
+          if (dz < 0 && -dz > maxScourDepthM) maxScourDepthM = -dz;
+          if (dz > 0 && dz > maxDepositionHeightM) maxDepositionHeightM = dz;
+        }
+
+        if (!Number.isFinite(maxWseM)) maxWseM = 0;
+        const budget = liveMassBudgetRef.current;
+        const denom = Math.max(1e-6, budget.initialVolumeM3 + budget.inflowVol + Math.abs(budget.sourceVol));
+        const expectedVol = budget.initialVolumeM3 + budget.inflowVol - budget.outflowVol + budget.sourceVol;
+        const massErrPct =
+          hydro.stepCount === 0
+            ? 0
+            : budget.hasFluxAccounting
+            ? (Math.abs(totalWaterVolumeM3 - expectedVol) / denom) * 100
+            : 0;
+
+        currentSummary = {
+          converged: hydro.stepCount > 0 && Number.isFinite(maxWseM),
+          totalTimeSimulatedSec: hydro.timeSec,
+          totalSteps: hydro.stepCount,
+          backendUsed: activeBackendType,
+          maxWaterDepthM,
+          maxVelocityMs,
+          maxWseM,
+          meanVelocityMs: wetCount > 0 ? velWetSum / wetCount : 0,
+          totalInundationAreaHa: inundationAreaM2 / 10000,
+          totalWaterVolumeM3,
+          massConservationErrorPercent: massErrPct,
+          criticalFroudeCellsCount,
+          turbulenceSummary: {
+            model: turbParams.model,
+            maxNuT: liveTurbStats.maxNuT,
+            meanNuT: liveTurbStats.meanNuT,
+            maxK: liveTurbStats.maxK,
+          },
+          sedimentSummary: {
+            formula: sedParams.formula,
+            d50Mm: sedParams.d50Mm,
+            totalScourVolumeM3: sed.cumulativeScourVolumeM3,
+            totalDepositionVolumeM3: sed.cumulativeDepositionVolumeM3,
+            netBedVolumeChangeM3: sed.cumulativeDepositionVolumeM3 - sed.cumulativeScourVolumeM3,
+            maxScourDepthM,
+            maxDepositionHeightM,
+          },
+          gaugeHydrographs: {},
+        };
+      }
 
       const buffer = await createRiverExcelWorkbook({
         reach,
@@ -1075,7 +1202,7 @@ export const RiverAnalysisModelling: React.FC = () => {
     setStructures(updatedStructures);
     structuresRef.current = updatedStructures;
 
-    const newHydro = createInitialHydroState(newMesh, boundariesRef.current);
+    const newHydro = createInitialHydroState(newMesh, boundariesRef.current, updatedStructures);
     const newTurb = createInitialTurbulenceState(newMesh);
     const newSed = createInitialSedimentState(newMesh);
 
@@ -1099,12 +1226,12 @@ export const RiverAnalysisModelling: React.FC = () => {
     if (clamped < 100) {
       handleRegenerateMesh({
         shortenReachFraction: ratio,
-        streamwiseStretchRatio: ratio,
+        streamwiseStretchRatio: 1.0,
         streamwiseCellsCount: undefined,
       });
     } else if (clamped > 100) {
       handleRegenerateMesh({
-        shortenReachFraction: undefined,
+        shortenReachFraction: 1.0,
         streamwiseStretchRatio: ratio,
         streamwiseCellsCount: undefined,
       });
@@ -1554,7 +1681,7 @@ export const RiverAnalysisModelling: React.FC = () => {
     } else if (type === 'circle') {
       setCadNotification('⭕ Circle Mode: Click center, then click outer edge to set radius.');
     } else if (type === 'rectangle') {
-      setCadNotification('🔲 Rectangle Mode: Click 1st corner, then click opposite corner.');
+      setCadNotification('🔲 Rectangle Mode: Click Corner 1, Corner 2 (base edge), then Corner 3 (width) — or Complete after 2 points.');
     } else if (type === 'line') {
       setCadNotification('📏 Line Mode: Click start point, then click endpoint.');
     } else if (type === 'polygon' || type === 'obstacle') {
@@ -1587,6 +1714,7 @@ export const RiverAnalysisModelling: React.FC = () => {
               currentReach={reach}
               onSelectReach={handleSelectReach}
               onUpdateDischarge={(q) => setBoundaries((prev) => ({ ...prev, upstreamDischargeM3s: q }))}
+              liveDischargeM3s={boundaries.upstreamDischargeM3s}
             />
           </div>
 
@@ -1866,7 +1994,7 @@ export const RiverAnalysisModelling: React.FC = () => {
                 +
               </button>
               <span className="text-[10px] text-slate-400 font-mono hidden sm:inline">
-                {((reach.reachLengthM * reachSpanPct) / 100000).toFixed(2)}km
+                {(mesh.reachLengthM / 1000).toFixed(2)}km
               </span>
               {reachSpanPct !== 100 && (
                 <button
@@ -2399,18 +2527,6 @@ export const RiverAnalysisModelling: React.FC = () => {
             </div>
           </div>
         )}
-
-        {/* Thematic Color Legend */}
-        <div className="absolute top-4 right-4 z-[500] bg-slate-900/90 backdrop-blur border border-slate-800 rounded-lg p-2.5 shadow-lg text-[10px] space-y-1">
-          <div className="font-semibold text-slate-300 uppercase tracking-wider mb-1">
-            {thematicDisplay.toUpperCase()} SCALE
-          </div>
-          <div className="w-32 h-2.5 rounded bg-gradient-to-r from-cyan-400 via-amber-400 to-rose-500" />
-          <div className="flex justify-between text-slate-400">
-            <span>Low / Dry</span>
-            <span>Peak Flow</span>
-          </div>
-        </div>
       </div>
 
       {/* Cross-Section Geometry Editor Modal */}
@@ -2443,6 +2559,9 @@ export const RiverAnalysisModelling: React.FC = () => {
         onClose={() => setIsTurbulencePanelOpen(false)}
         parameters={turbParams}
         onUpdateParameters={(params) => setTurbParams(params)}
+        currentMaxNuT={liveTurbStats.maxNuT}
+        currentMeanNuT={liveTurbStats.meanNuT}
+        currentMaxK={liveTurbStats.maxK}
       />
 
       {/* Sediment Transport Configuration Panel */}
@@ -2451,6 +2570,8 @@ export const RiverAnalysisModelling: React.FC = () => {
         onClose={() => setIsSedimentPanelOpen(false)}
         parameters={sedParams}
         onUpdateParameters={(params) => setSedParams(params)}
+        cumulativeScourM3={sed.cumulativeScourVolumeM3}
+        cumulativeDepoM3={sed.cumulativeDepositionVolumeM3}
       />
 
       {/* NASA SWOT Calibration Panel */}
@@ -2460,6 +2581,7 @@ export const RiverAnalysisModelling: React.FC = () => {
         mesh={mesh}
         hydro={hydro}
         swotObs={swotObs}
+        onCalibrationResult={(res) => setCalibrationResult(res)}
         onApplyCalibratedManningN={(newN) => {
           setBoundaries((prev) => ({ ...prev, manningRoughnessDefault: newN }));
           const updatedReach: RiverReachDefinition = {
@@ -2468,7 +2590,13 @@ export const RiverAnalysisModelling: React.FC = () => {
             accuracyTier: 'Calibrated (SWOT)',
           };
           setReach(updatedReach);
-          const updatedMesh = generateRiverGridMesh(updatedReach);
+          const updatedMesh = generateRiverGridMesh(updatedReach, {
+            ...meshOptions,
+            originOffsetXM: meshShiftM.x,
+            originOffsetYM: meshShiftM.y,
+            rotationAngleDeg: meshShiftM.rot,
+            localRefinementStructures: structures,
+          });
           setMesh(updatedMesh);
         }}
       />
@@ -2483,6 +2611,7 @@ export const RiverAnalysisModelling: React.FC = () => {
         structures={structures}
         turbParams={turbParams}
         sedParams={sedParams}
+        calibrationResult={calibrationResult}
         onSimulationFinished={(finalHydro, finalTurb, finalSed, resSummary) => {
           setHydro({ ...finalHydro });
           setTurb({ ...finalTurb });
@@ -2508,10 +2637,54 @@ export const RiverAnalysisModelling: React.FC = () => {
         turbParams={turbParams}
         sedParams={sedParams}
         onLoadArchive={(archive) => {
-          handleSelectReach(archive.reach);
-          if (archive.structures) setStructures(archive.structures);
-          if (archive.turbParams) setTurbParams(archive.turbParams);
-          if (archive.sedParams) setSedParams(archive.sedParams);
+          isReinitializingSolverRef.current = true;
+          const loadedReach = archive.reach;
+          const loadedBoundaries = archive.boundaries || boundaries;
+          const loadedStructures = archive.structures || [];
+          const loadedTurb = archive.turbParams || turbParams;
+          const loadedSed = archive.sedParams || sedParams;
+          const loadedMesh =
+            archive.mesh && archive.mesh.cells?.length > 0
+              ? archive.mesh
+              : generateRiverGridMesh(loadedReach);
+
+          setReach(loadedReach);
+          setBoundaries(loadedBoundaries);
+          boundariesRef.current = loadedBoundaries;
+          setStructures(loadedStructures);
+          structuresRef.current = loadedStructures;
+          setTurbParams(loadedTurb);
+          turbParamsRef.current = loadedTurb;
+          setSedParams(loadedSed);
+          sedParamsRef.current = loadedSed;
+          setMesh(loadedMesh);
+          meshRef.current = loadedMesh;
+          setSwotObs(archive.swotObservation ?? RiverDataService.getSwotData(loadedReach.id));
+          setCalibrationResult(null);
+          setSummary(null);
+          setDetectedRiver(null);
+
+          const restoredHydro = createInitialHydroState(loadedMesh, loadedBoundaries, loadedStructures);
+          const restoredTurb = createInitialTurbulenceState(loadedMesh);
+          const restoredSed = createInitialSedimentState(loadedMesh);
+          hydroRef.current = restoredHydro;
+          turbRef.current = restoredTurb;
+          sedRef.current = restoredSed;
+          setHydro(restoredHydro);
+          setTurb(restoredTurb);
+          setSed(restoredSed);
+          isReinitializingSolverRef.current = false;
+
+          if (mapInstanceRef.current && loadedReach.bounds) {
+            const [minLat, minLng, maxLat, maxLng] = loadedReach.bounds;
+            mapInstanceRef.current.flyToBounds(
+              [
+                [minLat, minLng],
+                [maxLat, maxLng],
+              ],
+              { padding: [60, 60], duration: 1.2, maxZoom: 16 }
+            );
+          }
         }}
       />
 
@@ -2527,7 +2700,7 @@ export const RiverAnalysisModelling: React.FC = () => {
         structures={structures}
         boundaries={boundaries}
         isSimulating={isSimulating}
-        onToggleSimulation={() => setIsSimulating(!isSimulating)}
+        onToggleSimulation={handleToggleSimulating}
       />
 
       {/* High-Resolution LiDAR & Field Survey Terrain Studio Modal */}

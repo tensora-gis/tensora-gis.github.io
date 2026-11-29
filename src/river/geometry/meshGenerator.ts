@@ -327,7 +327,7 @@ export function generateRiverGridMesh(
 
   let effectiveReachLengthM = endStationM - startStationM;
   if (isElongated) {
-    effectiveReachLengthM = fullRiverLengthM * stretchRatio;
+    effectiveReachLengthM = (endStationM - startStationM) * stretchRatio;
   }
 
   const ny = Math.max(3, options.transverseCellsCount || 8);
@@ -419,11 +419,24 @@ export function generateRiverGridMesh(
         interpWidth = pA.raw.widthM;
       }
     } else {
-      // Extrapolate smoothly beyond downstream terminus along outlet vector
-      const excessDist = (sTarget - scaledTotalStation) / stationScale;
+      // Extrapolate smoothly beyond downstream terminus along outlet vector preserving downstream slope
+      const excessStationM = sTarget - scaledTotalStation;
+      const excessDist = excessStationM / stationScale;
       interpX = pEnd.x + termUx * excessDist;
       interpY = pEnd.y + termUy * excessDist;
-      interpBed = pEnd.raw.bedElevationM;
+      const segDs = Math.max(1.0, pEnd.station - pPrev.station);
+      const rawSlope =
+        pPrev.raw.bedElevationM !== undefined && pEnd.raw.bedElevationM !== undefined
+          ? (pPrev.raw.bedElevationM - pEnd.raw.bedElevationM) / segDs
+          : Math.max(
+              0.0,
+              ((metricRaw[0]?.raw.bedElevationM ?? 100.0) - (pEnd.raw.bedElevationM ?? 99.0)) /
+                Math.max(1.0, scaledTotalStation)
+            );
+      interpBed =
+        pEnd.raw.bedElevationM !== undefined
+          ? pEnd.raw.bedElevationM - excessStationM * Math.max(0.0, rawSlope)
+          : undefined;
       interpWidth = pEnd.raw.widthM;
     }
 
@@ -521,7 +534,8 @@ export function generateRiverGridMesh(
     tx /= tLen;
     ty /= tLen;
 
-    // Outward unit normal vector to the right
+    // Left-pointing normal unit vector relative to downstream tangent (tx, ty):
+    // j = 0 (-halfW) = geographic RIGHT bank looking downstream; j = ny (+halfW) = geographic LEFT bank.
     const normX = -ty;
     const normY = tx;
 
@@ -542,7 +556,7 @@ export function generateRiverGridMesh(
         if (sDist < structureDistM) {
           structureDistM = sDist;
           if (s.type === 'spurdike') {
-            targetEta = (s as any).bank === 'right' ? 0.65 : -0.65;
+            targetEta = (s as any).bank === 'right' ? -0.65 : 0.65;
           } else if (s.type === 'levee') {
             targetEta = -0.75;
           } else {
@@ -588,8 +602,10 @@ export function generateRiverGridMesh(
 
     const stationInvert = pt.bedElevationM ?? csA?.invertElevM ?? 100.0;
 
-    // Centerline curvature for authentic thalweg migration in bends
+    // Centerline curvature for bend thalweg migration & inner-bank anti-intersection limiting
     let bendShiftM = 0.0;
+    let leftHalfW = halfWidth;
+    let rightHalfW = halfWidth;
     if (i > 0 && i < nx) {
       const prevPt = centerline[i - 1];
       const nextPt = centerline[i + 1];
@@ -600,16 +616,29 @@ export function generateRiverGridMesh(
       const cross = d1x * d2y - d1y * d2x;
       const l1 = Math.max(1, Math.hypot(d1x, d1y));
       const l2 = Math.max(1, Math.hypot(d2x, d2y));
-      const kappa = cross / (l1 * l2);
-      bendShiftM = Math.max(-0.35, Math.min(0.35, kappa * 2.0)) * halfWidth;
+      const kappaVal = cross / (l1 * l2);
+      bendShiftM = Math.max(-0.35, Math.min(0.35, kappaVal * 2.0)) * halfWidth;
+
+      // With left normal (-ty, tx):
+      // kappaVal > 0 = left bend => LEFT side (+norm, lateral > 0) is INNER bank
+      // kappaVal < 0 = right bend => RIGHT side (-norm, lateral < 0) is INNER bank
+      if (Math.abs(kappaVal) > 1e-4) {
+        const rBend = (0.5 * (l1 + l2)) / Math.abs(kappaVal);
+        const maxInnerOffset = Math.max(2.0, rBend * 0.85);
+        if (kappaVal > 0) {
+          leftHalfW = Math.min(halfWidth, maxInnerOffset);
+        } else {
+          rightHalfW = Math.min(halfWidth, maxInnerOffset);
+        }
+      }
     }
 
     const rowNodes: MeshNode[] = [];
     for (let j = 0; j <= ny; j++) {
-      // Base lateral fraction from -1 (left bank) to +1 (right bank)
+      // Base lateral fraction from -1 (right bank looking downstream) to +1 (left bank)
       let eta = -1.0 + (2.0 * j) / ny;
 
-      // Apply asymmetric bank skew (-1.0 left heavy to +1.0 right heavy)
+      // Apply asymmetric bank skew (-1.0 right heavy to +1.0 left heavy)
       if (bankSkew !== 0.0) {
         eta = eta + bankSkew * (1.0 - eta * eta) * 0.45;
       }
@@ -620,57 +649,34 @@ export function generateRiverGridMesh(
         eta = Math.max(-1.0, Math.min(1.0, eta + dEta));
       }
 
-      let lateralDistM = eta * halfWidth;
-
-      // In sharp bends, limit inner-bank lateral offset to prevent self-intersection (R < W/2)
-      if (i > 0 && i < nx) {
-        const prevPt = centerline[i - 1];
-        const nextPt = centerline[i + 1];
-        const [pxX, pxY] = geoToLocalMeters(prevPt.lat, prevPt.lng, originLat, originLng);
-        const [nxX, nxY] = geoToLocalMeters(nextPt.lat, nextPt.lng, originLat, originLng);
-        const d1x = cx - pxX, d1y = cy - pxY;
-        const d2x = nxX - cx, d2y = nxY - cy;
-        const cross = d1x * d2y - d1y * d2x;
-        const l1 = Math.max(1, Math.hypot(d1x, d1y));
-        const l2 = Math.max(1, Math.hypot(d2x, d2y));
-        const kappaVal = cross / (l1 * l2);
-        if (Math.abs(kappaVal) > 1e-4) {
-          const rBend = (0.5 * (l1 + l2)) / Math.abs(kappaVal);
-          const maxInnerOffset = Math.max(2.0, rBend * 0.85);
-          if (kappaVal > 0 && lateralDistM < -maxInnerOffset) {
-            lateralDistM = -maxInnerOffset;
-          } else if (kappaVal < 0 && lateralDistM > maxInnerOffset) {
-            lateralDistM = maxInnerOffset;
-          }
-        }
-      }
+      // Smoothly distribute nodes along potentially limited inner bend half-width (zero collapsed quads)
+      const lateralDistM = eta >= 0 ? eta * leftHalfW : eta * rightHalfW;
 
       const nodeX = cx + lateralDistM * normX;
       const nodeY = cy + lateralDistM * normY;
       const [nodeLat, nodeLng] = localMetersToGeo(nodeX, nodeY, originLat, originLng);
 
-      // Bed elevation calculation across section & floodplain with authentic thalweg and bank benches
+      // Bed elevation calculation across section & floodplain
       let nodeBed = stationInvert;
+      const csScale = Math.max(0.1, widthMult * localTaper);
+      const shiftedLateralM = (lateralDistM - bendShiftM) / csScale;
       if (csA && csB && csA.points.length > 0 && csB.points.length > 0) {
-        const shiftedLateralM = lateralDistM - bendShiftM;
         const dzA = sampleCrossSectionElevation(csA.points, shiftedLateralM, csA.invertElevM) - csA.invertElevM;
         const dzB = sampleCrossSectionElevation(csB.points, shiftedLateralM, csB.invertElevM) - csB.invertElevM;
         const dz = (1.0 - blendT) * dzA + blendT * dzB;
         nodeBed = stationInvert + Math.max(0.0, dz);
       } else if (csA && csA.points.length > 0) {
-        const shiftedLateralM = lateralDistM - bendShiftM;
         const dz = sampleCrossSectionElevation(csA.points, shiftedLateralM, csA.invertElevM) - csA.invertElevM;
         nodeBed = stationInvert + Math.max(0.0, dz);
       } else {
         const channelHalfW = baseChannelWidth * 0.5;
         const depth = Math.max(1.0, baseChannelWidth * 0.06);
         const relX = lateralDistM - bendShiftM;
-        if (Math.abs(lateralDistM) <= channelHalfW) {
+        if (Math.abs(relX) <= channelHalfW) {
           const frac = relX / Math.max(1.0, channelHalfW);
           nodeBed = stationInvert + depth * Math.min(1.0, frac * frac);
         } else {
-          // Elevated floodplain terrace
-          const overbankDist = Math.abs(lateralDistM) - channelHalfW;
+          const overbankDist = Math.abs(relX) - channelHalfW;
           nodeBed = stationInvert + depth + 0.35 + overbankDist * 0.015;
         }
       }
@@ -714,20 +720,20 @@ export function generateRiverGridMesh(
       const avgBed = 0.25 * (n00.bedElevation + n10.bedElevation + n11.bedElevation + n01.bedElevation);
       const manningN = reach.defaultManningN || 0.035;
 
-      // Area of quad via shoelace formula
-      const areaM2 = Math.abs(
+      // Signed area of quad via shoelace formula
+      const signedArea =
         0.5 *
-          ((n00.x * n10.y - n10.x * n00.y) +
-            (n10.x * n11.y - n11.x * n10.y) +
-            (n11.x * n01.y - n01.x * n11.y) +
-            (n01.x * n00.y - n00.x * n01.y))
-      );
+        ((n00.x * n10.y - n10.x * n00.y) +
+          (n10.x * n11.y - n11.x * n10.y) +
+          (n11.x * n01.y - n01.x * n11.y) +
+          (n01.x * n00.y - n00.x * n01.y));
+      const areaM2 = Math.max(Math.abs(signedArea), 1e-3);
 
       // 4 Faces:
-      // Face 0: n00 -> n10 (Left bank / bottom side)
-      // Face 1: n10 -> n11 (Downstream side)
-      // Face 2: n11 -> n01 (Right bank / top side)
-      // Face 3: n01 -> n00 (Upstream side)
+      // Face 0: n00 -> n10 (j = 0 -> Right bank boundary looking downstream)
+      // Face 1: n10 -> n11 (Downstream outlet)
+      // Face 2: n11 -> n01 (j = ny -> Left bank boundary looking downstream)
+      // Face 3: n01 -> n00 (Upstream inlet)
       const faceSegments: [MeshNode, MeshNode][] = [
         [n00, n10],
         [n10, n11],
@@ -743,26 +749,30 @@ export function generateRiverGridMesh(
         const dy = pB.y - pA.y;
         const len = Math.max(1.0e-5, Math.hypot(dx, dy));
         faceLengths.push(len);
-        // Outward normal: (dy, -dx) / len
-        faceNormals.push([dy / len, -dx / len]);
+        let nxOut = dy / len;
+        let nyOut = -dx / len;
+        const midFx = 0.5 * (pA.x + pB.x) - centerX;
+        const midFy = 0.5 * (pA.y + pB.y) - centerY;
+        if (midFx * nxOut + midFy * nyOut < 0) {
+          nxOut = -nxOut;
+          nyOut = -nyOut;
+        }
+        faceNormals.push([nxOut, nyOut]);
       }
 
-      // Neighbor cell IDs:
-      // Index mapping: cellId = i * ny + j
-      // Face 0 (j-1): internal neighbor or -3 (left boundary)
+      // Neighbor cell IDs (cellId = i * ny + j):
+      // Face 0 (j-1): right bank (-3); Face 1 (i+1): downstream (-2)
+      // Face 2 (j+1): left bank (-4); Face 3 (i-1): upstream (-1)
       const nbr0 = j > 0 ? i * ny + (j - 1) : -3;
-      // Face 1 (i+1): internal neighbor or -2 (downstream boundary)
       const nbr1 = i < nx - 1 ? (i + 1) * ny + j : -2;
-      // Face 2 (j+1): internal neighbor or -4 (right boundary)
       const nbr2 = j < ny - 1 ? i * ny + (j + 1) : -4;
-      // Face 3 (i-1): internal neighbor or -1 (upstream boundary)
       const nbr3 = i > 0 ? (i - 1) * ny + j : -1;
 
       let isBoundary: RiverGridCell['isBoundary'] = undefined;
       if (i === 0) isBoundary = 'upstream';
       else if (i === nx - 1) isBoundary = 'downstream';
-      else if (j === 0) isBoundary = 'left_bank';
-      else if (j === ny - 1) isBoundary = 'right_bank';
+      else if (j === 0) isBoundary = 'right_bank';
+      else if (j === ny - 1) isBoundary = 'left_bank';
 
       cells.push({
         id: cellIdCounter++,
@@ -774,7 +784,7 @@ export function generateRiverGridMesh(
         centerY,
         bedElevation: avgBed,
         manningN,
-        areaM2: Math.max(areaM2, 1.0),
+        areaM2,
         corners,
         neighbors: [nbr0, nbr1, nbr2, nbr3],
         faceLengths,
@@ -804,7 +814,7 @@ export function generateRiverGridMesh(
     description: reach.description,
     source: reach.source,
     reachLengthM: effectiveReachLengthM,
-    meanWidthM: (reach.meanWidthM || 30.0) * widthMult + 2.0 * floodplainW,
+    meanWidthM: ((reach.meanWidthM || 30.0) * widthMult + 2.0 * floodplainW) * 0.5 * (1.0 + taperRatio),
     nx,
     ny,
     cells,
@@ -1038,15 +1048,14 @@ export function shiftMeshAlongThalweg(
   });
   if (stationShiftM === 0 && lateralShiftM === 0) return baseMesh;
 
-  // Approximate metric vector based on centerline tangent
+  // Exact metric tangent vector in local East/North meters
   const p0 = baseMesh.centerline[0];
   const p1 = baseMesh.centerline[baseMesh.centerline.length - 1];
-  const dLat = p1.lat - p0.lat;
-  const dLng = p1.lng - p0.lng;
-  const len = Math.hypot(dLat, dLng) || 1e-5;
+  const [dX, dY] = geoToLocalMeters(p1.lat, p1.lng, p0.lat, p0.lng);
+  const len = Math.hypot(dX, dY) || 1e-5;
 
-  const unitTx = dLng / len;
-  const unitTy = dLat / len;
+  const unitTx = dX / len;
+  const unitTy = dY / len;
   const unitNx = -unitTy;
   const unitNy = unitTx;
 

@@ -77,7 +77,10 @@ Locally, copy `.env.example` to `.env.local` and fill in the same two values.
 - An account already in the sheet has its Timestamp refreshed instead of
   getting a duplicate row (10-minute dedupe window); new accounts append.
 - The ID token is verified against Google before any row is written;
-  unverified/expired/mismatched tokens are rejected with 403.
+  unverified/expired/mismatched tokens are rejected with a JSON
+  `{ status: 'error', error: 'Verification failed.' }` response (Apps Script
+  `ContentService` always responds with HTTP 200), and writes are serialized via
+  `LockService.getScriptLock()`.
 - Returning users are stored in `localStorage` and skip the gate on repeat
   visits; clearing site data (or pressing **Sign out**) returns them to the
   sign-in screen.

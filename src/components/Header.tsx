@@ -23,6 +23,8 @@ interface HeaderProps {
   activeTab: ActiveModuleTab;
   /** Toggle the left corner menu */
   onToggleMenu: () => void;
+  /** Live DEM provider reported by active delineation */
+  elevationSource?: string | null;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -36,6 +38,7 @@ export const Header: React.FC<HeaderProps> = ({
   onSignOut,
   activeTab,
   onToggleMenu,
+  elevationSource,
 }) => {
   const userName = user ? user.name : '';
   const userAvatar = user?.picture;
@@ -94,7 +97,7 @@ export const Header: React.FC<HeaderProps> = ({
           <div className="text-[#4b5563]">/</div>
           <div className="flex items-center gap-1.5 text-[#737373]">
             <span className="text-[#737373]">Elevation:</span>
-            <span className="text-[#10b981]">Google Earth SRTM 30m</span>
+            <span className="text-[#10b981]">{elevationSource || 'DEM Pending (GLO-30 / SRTM)'}</span>
           </div>
         </div>
       )}

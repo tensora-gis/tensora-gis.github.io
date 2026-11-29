@@ -9,6 +9,7 @@ const EARTH_RADIUS_METERS = 6371000;
  * Example: 27.244844 -> 27°14'41.44"N
  */
 export function decimalToDMS(deg: number, isLatitude: boolean): string {
+  if (!isFinite(deg)) return '—';
   const absolute = Math.abs(deg);
   const direction = isLatitude ? (deg >= 0 ? 'N' : 'S') : deg >= 0 ? 'E' : 'W';
 
@@ -54,7 +55,7 @@ export function parseCoordinateInput(input: string): number | null {
   }
 
   const dmsRegex =
-    /([+-]?\d+(?:\.\d+)?)\s*[°d\s]\s*(\d+(?:\.\d+)?)\s*['m\s]\s*(\d+(?:\.\d+)?)\s*["s]?\s*([NSEWnsew])?/;
+    /^([+-]?\d+(?:\.\d+)?)\s*[°d\s]\s*(\d+(?:\.\d+)?)\s*['m\s]\s*(\d+(?:\.\d+)?)\s*["s]?\s*([NSEWnsew])?$/;
   const match = trimmed.match(dmsRegex);
   if (match) {
     const deg = Math.abs(parseFloat(match[1]));
@@ -92,12 +93,17 @@ export function isValidLng(lng: unknown): lng is number {
 export function haversineDistanceM(lat1: number, lon1: number, lat2: number, lon2: number): number {
   const dLat = ((lat2 - lat1) * Math.PI) / 180;
   const dLon = ((lon2 - lon1) * Math.PI) / 180;
-  const a =
-    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-    Math.cos((lat1 * Math.PI) / 180) *
-      Math.cos((lat2 * Math.PI) / 180) *
-      Math.sin(dLon / 2) *
-      Math.sin(dLon / 2);
+  const a = Math.min(
+    1,
+    Math.max(
+      0,
+      Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+        Math.cos((lat1 * Math.PI) / 180) *
+          Math.cos((lat2 * Math.PI) / 180) *
+          Math.sin(dLon / 2) *
+          Math.sin(dLon / 2)
+    )
+  );
   const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
   return EARTH_RADIUS_METERS * c;
 }
@@ -144,9 +150,14 @@ export function destinationPoint(
   const phi1 = (lat * Math.PI) / 180;
   const lambda1 = (lon * Math.PI) / 180;
 
-  const sinPhi2 =
-    Math.sin(phi1) * Math.cos(delta) +
-    Math.cos(phi1) * Math.sin(delta) * Math.cos(theta);
+  const sinPhi2 = Math.max(
+    -1,
+    Math.min(
+      1,
+      Math.sin(phi1) * Math.cos(delta) +
+        Math.cos(phi1) * Math.sin(delta) * Math.cos(theta)
+    )
+  );
   const phi2 = Math.asin(sinPhi2);
   const y = Math.sin(theta) * Math.sin(delta) * Math.cos(phi1);
   const x = Math.cos(delta) - Math.sin(phi1) * sinPhi2;

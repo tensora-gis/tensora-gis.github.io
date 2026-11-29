@@ -87,6 +87,18 @@ export interface HydrologyReport {
   analysisCellSizeM: number;
 
   elevationProfile?: { distanceM: number; elevationM: number; lat: number; lng: number }[];
+  /** DEM-measured catchment hypsometry bands over contributing natural ground cells. */
+  hypsometryBands?: {
+    label: string;
+    lowerElevM: number;
+    upperElevM: number;
+    areaKm2: number;
+    areaFraction: number;
+    cumulativeFraction: number;
+    cumulativeAreaKm2: number;
+  }[];
+  /** DEM-sampled cross-section perpendicular to corridor through target crossing. */
+  corridorCrossSection?: { offsetM: number; groundElevM: number }[];
   /** Hydraulic gradient of the watercourse, percent. Null when not computable. */
   streamSlopePercent?: number | null;
   /** Kirpich time of concentration, hours (IRC:SP:13). */

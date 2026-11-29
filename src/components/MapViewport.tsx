@@ -1,13 +1,19 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
 import { CorridorAlignment, HydrologyReport } from '../types/hydrology';
-import { decimalToDMS, formatChainageNumber, haversineDistanceM } from '../utils/geoUtils';
+import {
+  CatchmentHydrographResult,
+  simulateCatchmentHydrographAndCulvertRating,
+} from '../utils/delineationEngine';
+import { decimalToDMS, destinationPoint, formatChainageNumber, haversineDistanceM } from '../utils/geoUtils';
 import { Layers, Map as MapIcon, Crosshair, Focus, Maximize2 } from 'lucide-react';
 
 interface MapViewportProps {
   report: HydrologyReport | null;
   alignment: CorridorAlignment | null;
   onMapClickCoordinate?: (lat: number, lng: number) => void;
+  onSelectChainage?: (chainage: number) => void;
+  hydrographResult?: CatchmentHydrographResult | null;
 }
 
 const CORRIDOR_CONTEXT_M = 600;
@@ -20,6 +26,8 @@ export const MapViewport: React.FC<MapViewportProps> = ({
   report,
   alignment,
   onMapClickCoordinate,
+  onSelectChainage,
+  hydrographResult: propHydrographResult,
 }) => {
   const mapContainerRef = useRef<HTMLDivElement>(null);
   const mapInstanceRef = useRef<L.Map | null>(null);
@@ -44,6 +52,25 @@ export const MapViewport: React.FC<MapViewportProps> = ({
   useEffect(() => {
     clickHandlerRef.current = onMapClickCoordinate;
   }, [onMapClickCoordinate]);
+
+  const selectChainageRef = useRef(onSelectChainage);
+  useEffect(() => {
+    selectChainageRef.current = onSelectChainage;
+  }, [onSelectChainage]);
+
+  const activeHydrograph = useMemo(() => {
+    if (propHydrographResult) return propHydrographResult;
+    if (!report || !report.flowArrivesAtCrossing) return null;
+    try {
+      return simulateCatchmentHydrographAndCulvertRating(report, {
+        stormDurationHours: 2.0,
+        peakRainfallIntensityMmPerHour: 65.0,
+        soilTexture: 'Sandy Loam',
+      });
+    } catch {
+      return null;
+    }
+  }, [propHydrographResult, report]);
 
   const yellowPinIcon = useMemo(
     () =>
@@ -274,7 +301,11 @@ export const MapViewport: React.FC<MapViewportProps> = ({
         );
 
         marker.on('click', () => {
-          clickHandlerRef.current?.(ch.lat, ch.lng);
+          if (selectChainageRef.current) {
+            selectChainageRef.current(ch.chainage);
+          } else {
+            clickHandlerRef.current?.(ch.lat, ch.lng);
+          }
         });
       });
     }
@@ -314,61 +345,59 @@ export const MapViewport: React.FC<MapViewportProps> = ({
       );
     }
 
-    if (showPonding && report.streamCoordinates.length > 1) {
-      // 2D Diffusive Overland Ponding Depth Layer at the Embankment Toe
-      const streamLen = report.streamCoordinates.length;
-      const crossingCoord: [number, number] = [report.latitudeDD, report.longitudeDD];
+    if (showPonding && activeHydrograph && activeHydrograph.pondingCells.length > 0) {
+      // Authentic 2D Diffusive Overland Ponding Depth Layer from Green-Ampt + Bates Solver
+      for (const cell of activeHydrograph.pondingCells) {
+        const halfM = Math.max(4.0, cell.cellSizeM * 0.5);
+        const [nLat] = destinationPoint(cell.lat, cell.lng, halfM, 0);
+        const [sLat] = destinationPoint(cell.lat, cell.lng, halfM, 180);
+        const [, eLng] = destinationPoint(cell.lat, cell.lng, halfM, 90);
+        const [, wLng] = destinationPoint(cell.lat, cell.lng, halfM, 270);
 
-      // Lower channel sheet-flow inundation swath
-      const lowerChannel = report.streamCoordinates.slice(Math.max(0, streamLen - 8));
-      if (lowerChannel.length >= 2) {
-        L.polyline(lowerChannel, {
-          pane: 'pondingPane',
-          color: '#38bdf8',
-          weight: 12,
-          opacity: 0.45,
-          lineCap: 'round',
-          lineJoin: 'round',
-          bubblingMouseEvents: true,
-        })
+        const d = cell.depthM;
+        const fillColor =
+          d >= 0.8 ? '#1d4ed8' : d >= 0.35 ? '#0284c7' : d >= 0.12 ? '#06b6d4' : '#38bdf8';
+        const fillOpacity = Math.min(0.75, Math.max(0.22, 0.20 + d * 0.5));
+
+        L.rectangle(
+          [
+            [sLat, wLng],
+            [nLat, eLng],
+          ],
+          {
+            pane: 'pondingPane',
+            color: fillColor,
+            fillColor,
+            fillOpacity,
+            weight: 0.6,
+            bubblingMouseEvents: true,
+          }
+        )
           .addTo(pondingLayer)
           .bindTooltip(
-            `2D Overland Inundation Swath: Depth h ≈ 0.25 m · Upstream Sheet Flow`,
+            `2D Simulated Ponding Cell: Depth h = ${d.toFixed(3)} m · WSE = ${cell.wseM.toFixed(2)} m MSL · Bed = ${cell.bedElevM.toFixed(2)} m`,
             { sticky: true, className: TOOLTIP_CLASS }
           );
       }
 
-      // Outer toe backwater storage pool (h ~ 0.55m)
-      L.circle(crossingCoord, {
-        pane: 'pondingPane',
-        radius: 36,
-        color: '#06b6d4',
-        fillColor: '#06b6d4',
-        fillOpacity: 0.38,
-        weight: 1.5,
-        bubblingMouseEvents: true,
-      })
-        .addTo(pondingLayer)
-        .bindTooltip(
-          `2D Overland Toe Ponding Pool: Depth h ≈ 0.55 m · Headwater WSE = ${(report.levelStreamOriginM + 0.55).toFixed(2)} m MSL`,
-          { sticky: true, className: TOOLTIP_CLASS }
-        );
-
-      // Deep culvert inlet pool (h ~ 1.18m)
-      L.circle(crossingCoord, {
-        pane: 'pondingPane',
-        radius: 18,
-        color: '#0284c7',
-        fillColor: '#0284c7',
-        fillOpacity: 0.65,
-        weight: 2,
-        bubblingMouseEvents: true,
-      })
-        .addTo(pondingLayer)
-        .bindTooltip(
-          `Culvert Inlet Headwater Pool: Depth h = 1.18 m · Invert = ${report.levelStreamOriginM.toFixed(2)} m MSL · HW/D = 0.98 (Unsubmerged)`,
-          { sticky: true, className: TOOLTIP_CLASS }
-        );
+      if (activeHydrograph.maxPondingDepthM > 0.005) {
+        const crossingCoord: [number, number] = [report.latitudeDD, report.longitudeDD];
+        const hwState = activeHydrograph.maxHwdRatio >= 1.0 ? 'Submerged' : 'Unsubmerged';
+        L.circle(crossingCoord, {
+          pane: 'pondingPane',
+          radius: Math.max(8, Math.min(35, activeHydrograph.culvertDiameterM * 12)),
+          color: '#0284c7',
+          fillColor: '#0284c7',
+          fillOpacity: 0.55,
+          weight: 2,
+          bubblingMouseEvents: true,
+        })
+          .addTo(pondingLayer)
+          .bindTooltip(
+            `Culvert Inlet Headwater: Depth h = ${activeHydrograph.maxPondingDepthM.toFixed(2)} m · WSE = ${activeHydrograph.maxHeadwaterElevM.toFixed(2)} m MSL · HW/D = ${activeHydrograph.maxHwdRatio.toFixed(2)} (${hwState}, ${activeHydrograph.governingRegime})`,
+            { sticky: true, className: TOOLTIP_CLASS }
+          );
+      }
     }
 
     if (showFlowNetwork) {
@@ -484,7 +513,7 @@ export const MapViewport: React.FC<MapViewportProps> = ({
        </div>`,
       { maxWidth: 340 }
     );
-  }, [report, showCatchment, showStream, showPonding, showFlowNetwork, yellowPinIcon]);
+  }, [report, activeHydrograph, showCatchment, showStream, showPonding, showFlowNetwork, yellowPinIcon]);
 
   useEffect(() => {
     const map = mapInstanceRef.current;
@@ -527,8 +556,15 @@ export const MapViewport: React.FC<MapViewportProps> = ({
   const handleFocusCatchment = useCallback(() => {
     const map = mapInstanceRef.current;
     if (!map || !report) return;
-    const targetZoom = report.scopeAppliedM >= 1000 ? 15 : 16;
-    map.flyTo([report.latitudeDD, report.longitudeDD], targetZoom, { duration: 1.0 });
+    if (report.catchmentPolygon && report.catchmentPolygon.length >= 3) {
+      map.fitBounds(L.polygon(report.catchmentPolygon).getBounds(), {
+        padding: [50, 50],
+        maxZoom: 17,
+      });
+    } else {
+      const targetZoom = report.scopeAppliedM >= 1000 ? 15 : 16;
+      map.flyTo([report.latitudeDD, report.longitudeDD], targetZoom, { duration: 1.0 });
+    }
   }, [report]);
 
   const handleFitCorridor = useCallback(() => {
@@ -575,12 +611,12 @@ export const MapViewport: React.FC<MapViewportProps> = ({
 
         {(
           [
-            ['Catchment', showCatchment, setShowCatchment, 'bg-amber-400'],
+            ['Catchment', showCatchment, setShowCatchment, 'bg-[#22D3EE]'],
             ['Stream', showStream, setShowStream, 'bg-[#ef4444]'],
             ['2D Ponding depth', showPonding, setShowPonding, 'bg-[#0284c7]'],
             ['Contours & tributaries', showFlowNetwork, setShowFlowNetwork, 'bg-amber-400'],
             ['Station labels', showChainageLabels, setShowChainageLabels, 'bg-[#737373]'],
-            ['Corridor', showAlignment, setShowAlignment, 'bg-[#3B82F6]'],
+            ['Corridor', showAlignment, setShowAlignment, 'bg-[#ef4444]'],
           ] as const
         ).map(([label, active, setActive, swatch]) => (
           <button

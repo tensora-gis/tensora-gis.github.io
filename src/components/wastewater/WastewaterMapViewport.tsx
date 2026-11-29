@@ -6,6 +6,9 @@ import {
   WastewaterNetworkElement,
   WastewaterNetwork,
   WastewaterSimulationSummary,
+  WastewaterManhole,
+  WastewaterWetWell,
+  WastewaterOutfall,
 } from '../../types/wastewater';
 import { sampleWastewaterGroundElevation } from '../../utils/wastewaterTerrainService';
 import { Crosshair } from 'lucide-react';
@@ -16,8 +19,10 @@ interface WastewaterMapViewportProps {
   activeTool: ActiveWastewaterTool;
   thematicDisplay: WastewaterThematicDisplay;
   selectedElement: WastewaterNetworkElement | null;
+  fitBoundsTrigger?: number;
   onSelectElement: (elem: WastewaterNetworkElement | null) => void;
   onUpdateElement?: (updated: WastewaterNetworkElement) => void;
+  onUpdateElementsBatch?: (updates: WastewaterNetworkElement[]) => void;
   onAddManhole: (lat: number, lng: number) => void;
   onAddConduit: (startNodeId: string, endNodeId: string) => void;
   onAddWetWell: (lat: number, lng: number) => void;
@@ -29,14 +34,65 @@ interface WastewaterMapViewportProps {
   onProfileRouteSelected: (nodeIds: string[]) => void;
 }
 
+/** Shortest-path search over sewer links (preferring downstream direction, falling back to undirected) */
+function findShortestProfilePath(
+  network: WastewaterNetwork,
+  startId: string,
+  endId: string
+): string[] {
+  const directedAdj = new Map<string, string[]>();
+  const undirectedAdj = new Map<string, string[]>();
+
+  const pushEdge = (adj: Map<string, string[]>, u: string, v: string) => {
+    if (!adj.has(u)) adj.set(u, []);
+    adj.get(u)!.push(v);
+  };
+
+  [...network.conduits, ...network.forceMains, ...network.pumps].forEach((link) => {
+    pushEdge(directedAdj, link.startNodeId, link.endNodeId);
+    pushEdge(undirectedAdj, link.startNodeId, link.endNodeId);
+    pushEdge(undirectedAdj, link.endNodeId, link.startNodeId);
+  });
+
+  const bfs = (adj: Map<string, string[]>): string[] | null => {
+    const queue: string[] = [startId];
+    const visited = new Set<string>([startId]);
+    const parent = new Map<string, string>();
+    while (queue.length > 0) {
+      const curr = queue.shift()!;
+      if (curr === endId) {
+        const path: string[] = [endId];
+        let step = endId;
+        while (parent.has(step)) {
+          step = parent.get(step)!;
+          path.unshift(step);
+        }
+        return path;
+      }
+      for (const nxt of adj.get(curr) || []) {
+        if (!visited.has(nxt)) {
+          visited.add(nxt);
+          parent.set(nxt, curr);
+          queue.push(nxt);
+        }
+      }
+    }
+    return null;
+  };
+
+  return bfs(directedAdj) ?? bfs(undirectedAdj) ?? [startId, endId];
+}
+
 export const WastewaterMapViewport: React.FC<WastewaterMapViewportProps> = ({
   network,
   summary,
   activeTool,
   thematicDisplay,
   selectedElement,
+  fitBoundsTrigger,
   onSelectElement,
   onUpdateElement,
+  onUpdateElementsBatch,
   onAddManhole,
   onAddConduit,
   onAddWetWell,
@@ -54,6 +110,7 @@ export const WastewaterMapViewport: React.FC<WastewaterMapViewportProps> = ({
   const forceMainsLayerRef = useRef<L.LayerGroup | null>(null);
   const nodesLayerRef = useRef<L.LayerGroup | null>(null);
   const arrowsLayerRef = useRef<L.LayerGroup | null>(null);
+  const hasAutoFittedRef = useRef(false);
 
   // Connection state for two-click tools (Conduit, Pump, Force Main, Profile)
   const [pendingStartNode, setPendingStartNode] = useState<string | null>(null);
@@ -74,7 +131,7 @@ export const WastewaterMapViewport: React.FC<WastewaterMapViewportProps> = ({
     return () => observer.disconnect();
   }, []);
 
-  // Initialize Map
+  // Initialize Map with Offline CAD Canvas Grid Fallback
   useEffect(() => {
     if (!mapContainerRef.current || mapInstanceRef.current) return;
 
@@ -85,16 +142,53 @@ export const WastewaterMapViewport: React.FC<WastewaterMapViewportProps> = ({
       attributionControl: true,
     });
 
+    // Dark offline engineering grid layer underneath imagery
+    const OfflineGridLayer = L.GridLayer.extend({
+      createTile: function (coords: L.Coords) {
+        const tile = document.createElement('canvas');
+        const size = this.getTileSize();
+        tile.width = size.x;
+        tile.height = size.y;
+        const ctx = tile.getContext('2d');
+        if (ctx) {
+          ctx.fillStyle = '#0b0c10';
+          ctx.fillRect(0, 0, size.x, size.y);
+          ctx.strokeStyle = 'rgba(148, 163, 184, 0.08)';
+          ctx.lineWidth = 1;
+          for (let g = 0; g <= size.x; g += 64) {
+            ctx.beginPath();
+            ctx.moveTo(g, 0);
+            ctx.lineTo(g, size.y);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.moveTo(0, g);
+            ctx.lineTo(size.x, g);
+            ctx.stroke();
+          }
+          ctx.fillStyle = 'rgba(148, 163, 184, 0.18)';
+          ctx.font = '10px monospace';
+          ctx.fillText(`z${coords.z}/${coords.x}/${coords.y}`, 8, 16);
+        }
+        return tile;
+      },
+    });
+    new (OfflineGridLayer as unknown as new (opts?: L.GridLayerOptions) => L.GridLayer)({
+      zIndex: 0,
+    }).addTo(map);
+
+    const blankTile =
+      'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+
     // Base Imagery: Esri World Imagery (Satellite)
     L.tileLayer(
       'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
-      { maxZoom: 19, maxNativeZoom: 18, crossOrigin: 'anonymous' }
+      { maxZoom: 19, maxNativeZoom: 18, crossOrigin: 'anonymous', errorTileUrl: blankTile }
     ).addTo(map);
 
     // Place labels overlay
     L.tileLayer(
       'https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}',
-      { maxZoom: 19, opacity: 0.8, crossOrigin: 'anonymous' }
+      { maxZoom: 19, opacity: 0.8, crossOrigin: 'anonymous', errorTileUrl: blankTile }
     ).addTo(map);
 
     L.control.zoom({ position: 'topright' }).addTo(map);
@@ -116,6 +210,40 @@ export const WastewaterMapViewport: React.FC<WastewaterMapViewportProps> = ({
       mapInstanceRef.current = null;
     };
   }, []);
+
+  const handleZoomToFit = useCallback(() => {
+    const map = mapInstanceRef.current;
+    if (!map) return;
+
+    const allPts: [number, number][] = [
+      ...network.manholes.map((m): [number, number] => [m.lat, m.lng]),
+      ...network.wetWells.map((w): [number, number] => [w.lat, w.lng]),
+      ...network.outfalls.map((o): [number, number] => [o.lat, o.lng]),
+    ];
+
+    if (allPts.length > 0) {
+      const bounds = L.latLngBounds(allPts);
+      map.fitBounds(bounds, { padding: [45, 45], maxZoom: 17 });
+    }
+  }, [network.manholes, network.wetWells, network.outfalls]);
+
+  // Initial auto-fit & fit on explicit trigger (demo switch / SWMM INP import)
+  useEffect(() => {
+    const hasNodes =
+      network.manholes.length + network.wetWells.length + network.outfalls.length > 0;
+    if (!hasNodes) return;
+    if (!hasAutoFittedRef.current) {
+      hasAutoFittedRef.current = true;
+      handleZoomToFit();
+    }
+  }, [network.manholes.length, network.wetWells.length, network.outfalls.length, handleZoomToFit]);
+
+  useEffect(() => {
+    if (fitBoundsTrigger && fitBoundsTrigger > 0) {
+      handleZoomToFit();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fitBoundsTrigger]);
 
   // Map Click Handler for Adding Ground Elements
   useEffect(() => {
@@ -144,7 +272,7 @@ export const WastewaterMapViewport: React.FC<WastewaterMapViewportProps> = ({
     };
   }, [activeTool, onAddManhole, onAddWetWell, onAddOutfall, onAddPumpOnGround, onSelectElement, pendingStartNode]);
 
-  // Handle Node Clicks (connecting conduits, selecting, deleting)
+  // Handle Node Clicks (connecting conduits, shortest-path profile tracing, selecting, deleting)
   const handleNodeClick = useCallback(
     (nodeId: string, nodeType: WastewaterNetworkElement['type']) => {
       if (activeTool === 'delete') {
@@ -186,7 +314,8 @@ export const WastewaterMapViewport: React.FC<WastewaterMapViewportProps> = ({
         if (!pendingStartNode) {
           setPendingStartNode(nodeId);
         } else if (pendingStartNode !== nodeId) {
-          onProfileRouteSelected([pendingStartNode, nodeId]);
+          const route = findShortestProfilePath(network, pendingStartNode, nodeId);
+          onProfileRouteSelected(route);
           setPendingStartNode(null);
         }
         return;
@@ -237,11 +366,18 @@ export const WastewaterMapViewport: React.FC<WastewaterMapViewportProps> = ({
     arrowsLayer.clearLayers();
     nodesLayer.clearLayers();
 
-    // Map of all node coordinates
     const nodeCoords = new Map<string, [number, number]>();
     network.manholes.forEach((m) => nodeCoords.set(m.id, [m.lat, m.lng]));
     network.wetWells.forEach((w) => nodeCoords.set(w.id, [w.lat, w.lng]));
     network.outfalls.forEach((o) => nodeCoords.set(o.id, [o.lat, o.lng]));
+
+    const applyUpdates = (updates: WastewaterNetworkElement[]) => {
+      if (onUpdateElementsBatch) {
+        onUpdateElementsBatch(updates);
+      } else if (onUpdateElement) {
+        updates.forEach((u) => onUpdateElement(u));
+      }
+    };
 
     // 1. Draw Gravity Conduits
     network.conduits.forEach((c) => {
@@ -278,9 +414,9 @@ export const WastewaterMapViewport: React.FC<WastewaterMapViewportProps> = ({
         else color = '#10b981';
       } else if (thematicDisplay === 'sizing-status') {
         const opt = (summary?.constraintDesignResults || []).find((o) => o.conduitId === c.id);
-        if (opt?.designStatus === 'Upsize Required: Capacity Exceeded') color = '#ef4444';
-        else if (opt?.designStatus === 'Steepen Slope: Self-Cleansing Low Velocity') color = '#f59e0b';
-        else if (opt?.designStatus === 'Flatten Slope: Scour High Velocity') color = '#a855f7';
+        if (opt?.designStatus.includes('Upsize')) color = '#ef4444';
+        else if (opt?.designStatus.includes('Steepen')) color = '#f59e0b';
+        else if (opt?.designStatus.includes('Flatten') || opt?.designStatus.includes('Cover')) color = '#a855f7';
         else color = '#10b981';
       }
 
@@ -322,10 +458,11 @@ export const WastewaterMapViewport: React.FC<WastewaterMapViewportProps> = ({
         { sticky: true }
       );
 
-      // Flow direction arrow in middle of conduit
+      // Metric-scaled flow direction arrow in middle of conduit
       const midLat = (c1[0] + c2[0]) / 2;
       const midLng = (c1[1] + c2[1]) / 2;
-      const angle = (Math.atan2(c2[0] - c1[0], c2[1] - c1[1]) * 180) / Math.PI;
+      const cosLat = Math.max(0.1, Math.cos((midLat * Math.PI) / 180));
+      const angle = (Math.atan2(c2[0] - c1[0], (c2[1] - c1[1]) * cosLat) * 180) / Math.PI;
 
       const arrowIcon = L.divIcon({
         className: 'custom-flow-arrow',
@@ -370,16 +507,17 @@ export const WastewaterMapViewport: React.FC<WastewaterMapViewportProps> = ({
         `<div style="font-family: monospace; font-size: 11px;">
           <strong>Force Main: ${fm.label || fm.id}</strong><br/>
           Diameter: ${fm.diameterMm} mm (${fm.material})<br/>
-          Length: ${fm.lengthM.toFixed(1)} m<br/>
-          ${fm.velocityMs !== undefined ? `Velocity: <strong>${fm.velocityMs.toFixed(2)} m/s</strong>` : ''}
+          Length: ${fm.lengthM.toFixed(1)} m (C=${fm.cFactor})<br/>
+          ${fm.velocityMs !== undefined ? `Velocity: <strong>${fm.velocityMs.toFixed(2)} m/s</strong><br/>` : ''}
+          ${fm.frictionHeadlossM !== undefined ? `Friction Loss: <strong>${fm.frictionHeadlossM.toFixed(2)} m</strong>` : ''}
         </div>`,
         { sticky: true }
       );
 
-      // Flow direction arrow at t = 0.65 along force main (so it never overlaps pump at t = 0.25)
       const fmLat = c1[0] + (c2[0] - c1[0]) * 0.65;
       const fmLng = c1[1] + (c2[1] - c1[1]) * 0.65;
-      const angle = (Math.atan2(c2[0] - c1[0], c2[1] - c1[1]) * 180) / Math.PI;
+      const cosLat = Math.max(0.1, Math.cos((fmLat * Math.PI) / 180));
+      const angle = (Math.atan2(c2[0] - c1[0], (c2[1] - c1[1]) * cosLat) * 180) / Math.PI;
 
       const fmArrowIcon = L.divIcon({
         className: 'fm-flow-arrow',
@@ -403,7 +541,6 @@ export const WastewaterMapViewport: React.FC<WastewaterMapViewportProps> = ({
       const c2 = nodeCoords.get(pmp.endNodeId);
       if (!c1 || !c2) return;
 
-      // Position pump at t = 0.25 (closer to lift station/suction wet well) so it NEVER overlaps with force main arrow (t = 0.65) or midpoint
       const pumpLat = c1[0] + (c2[0] - c1[0]) * 0.25;
       const pumpLng = c1[1] + (c2[1] - c1[1]) * 0.25;
       const isSelected = selectedElement?.id === pmp.id;
@@ -457,15 +594,83 @@ export const WastewaterMapViewport: React.FC<WastewaterMapViewportProps> = ({
       }).addTo(nodesLayer);
 
       if (isDraggablePump) {
-        pumpMarker.on('dragend', (e) => {
+        pumpMarker.on('dragend', async (e) => {
           const newPos = (e.target as L.Marker).getLatLng();
           const dLat = newPos.lat - pumpLat;
           const dLng = newPos.lng - pumpLng;
-          const n1 = network.wetWells.find((w) => w.id === pmp.startNodeId) || network.manholes.find((m) => m.id === pmp.startNodeId);
-          const n2 = network.outfalls.find((o) => o.id === pmp.endNodeId) || network.manholes.find((m) => m.id === pmp.endNodeId);
-          if (n1 && n2 && onUpdateElement) {
-            onUpdateElement({ ...n1, lat: Math.round((n1.lat + dLat) * 1000000) / 1000000, lng: Math.round((n1.lng + dLng) * 1000000) / 1000000 });
-            onUpdateElement({ ...n2, lat: Math.round((n2.lat + dLat) * 1000000) / 1000000, lng: Math.round((n2.lng + dLng) * 1000000) / 1000000 });
+          const n1 =
+            network.wetWells.find((w) => w.id === pmp.startNodeId) ||
+            network.manholes.find((m) => m.id === pmp.startNodeId);
+          const n2 =
+            network.outfalls.find((o) => o.id === pmp.endNodeId) ||
+            network.manholes.find((m) => m.id === pmp.endNodeId) ||
+            network.wetWells.find((w) => w.id === pmp.endNodeId);
+
+          if (!n1 || !n2) return;
+          const n1Lat = Math.round((n1.lat + dLat) * 1000000) / 1000000;
+          const n1Lng = Math.round((n1.lng + dLng) * 1000000) / 1000000;
+          const n2Lat = Math.round((n2.lat + dLat) * 1000000) / 1000000;
+          const n2Lng = Math.round((n2.lng + dLng) * 1000000) / 1000000;
+
+          const shiftNodeWithElev = (
+            node: WastewaterManhole | WastewaterWetWell | WastewaterOutfall,
+            lat: number,
+            lng: number,
+            elev: number | null
+          ): WastewaterNetworkElement => {
+            if (elev === null) return { ...node, lat, lng };
+            const rounded = Math.round(elev * 10) / 10;
+            if (node.type === 'wet-well') {
+              const depth = node.rimElevation - node.floorElevation;
+              const minOff = node.minWaterLevelM - node.floorElevation;
+              const maxOff = node.maxWaterLevelM - node.floorElevation;
+              const alarmOff = node.alarmLevelM - node.floorElevation;
+              const floor = Math.round((rounded - depth) * 10) / 10;
+              return {
+                ...node,
+                lat,
+                lng,
+                rimElevation: rounded,
+                floorElevation: floor,
+                minWaterLevelM: Math.round((floor + minOff) * 10) / 10,
+                maxWaterLevelM: Math.round((floor + maxOff) * 10) / 10,
+                alarmLevelM: Math.round((floor + alarmOff) * 10) / 10,
+              };
+            }
+            if (node.type === 'manhole') {
+              return {
+                ...node,
+                lat,
+                lng,
+                rimElevation: rounded,
+                invertElevation: Math.round((rounded - node.depth) * 10) / 10,
+              };
+            }
+            const twlOff = node.receivingWaterElevation - node.invertElevation;
+            const newInv = Math.round((rounded - 1.0) * 10) / 10;
+            return {
+              ...node,
+              lat,
+              lng,
+              invertElevation: newInv,
+              receivingWaterElevation: Math.round((newInv + twlOff) * 10) / 10,
+            };
+          };
+
+          applyUpdates([
+            { ...n1, lat: n1Lat, lng: n1Lng },
+            { ...n2, lat: n2Lat, lng: n2Lng },
+          ]);
+
+          const [e1, e2] = await Promise.all([
+            sampleWastewaterGroundElevation(n1Lat, n1Lng),
+            sampleWastewaterGroundElevation(n2Lat, n2Lng),
+          ]);
+          if (e1 !== null || e2 !== null) {
+            applyUpdates([
+              shiftNodeWithElev(n1, n1Lat, n1Lng, e1),
+              shiftNodeWithElev(n2, n2Lat, n2Lng, e2),
+            ]);
           }
         });
       }
@@ -476,12 +681,15 @@ export const WastewaterMapViewport: React.FC<WastewaterMapViewportProps> = ({
         else onSelectElement(pmp);
       });
 
+      const opQ = isRunning ? (pmp.operatingFlowLs ?? pmp.ratedDischargeLs) : 0;
+      const opH = isRunning ? (pmp.operatingHeadM ?? pmp.dynamicHeadM) : 0;
+
       pumpMarker.bindTooltip(
         `<div style="font-family: monospace; font-size: 11px;">
           <strong>Pump: ${pmp.label || pmp.id}</strong><br/>
           Status: <strong style="color: ${isRunning ? '#10b981' : '#ef4444'};">${isRunning ? 'RUNNING (ONLINE)' : 'STOPPED (OFFLINE)'}</strong><br/>
-          Rated Flow: <strong>${pmp.ratedDischargeLs} L/s</strong><br/>
-          Dynamic Head: <strong>${pmp.dynamicHeadM} m</strong><br/>
+          Operating Q: <strong>${opQ.toFixed(1)} L/s</strong> (Rated ${pmp.ratedDischargeLs})<br/>
+          Operating Head: <strong>${opH.toFixed(1)} m</strong> (Rated ${pmp.dynamicHeadM})<br/>
           Power: ${pmp.powerKw ?? 0} kW
         </div>`,
         { sticky: true }
@@ -529,12 +737,19 @@ export const WastewaterMapViewport: React.FC<WastewaterMapViewportProps> = ({
             if (newElev !== null) {
               const roundedRim = Math.round(newElev * 10) / 10;
               const depth = Math.max(2, w.rimElevation - w.floorElevation);
+              const minOff = w.minWaterLevelM - w.floorElevation;
+              const maxOff = w.maxWaterLevelM - w.floorElevation;
+              const alarmOff = w.alarmLevelM - w.floorElevation;
+              const floor = Math.round((roundedRim - depth) * 10) / 10;
               onUpdateElement({
                 ...w,
                 lat: newLat,
                 lng: newLng,
                 rimElevation: roundedRim,
-                floorElevation: Math.round((roundedRim - depth) * 10) / 10,
+                floorElevation: floor,
+                minWaterLevelM: Math.round((floor + minOff) * 10) / 10,
+                maxWaterLevelM: Math.round((floor + maxOff) * 10) / 10,
+                alarmLevelM: Math.round((floor + alarmOff) * 10) / 10,
               });
             }
           }
@@ -596,13 +811,14 @@ export const WastewaterMapViewport: React.FC<WastewaterMapViewportProps> = ({
             onUpdateElement({ ...o, lat: newLat, lng: newLng });
             const newElev = await sampleWastewaterGroundElevation(newLat, newLng);
             if (newElev !== null) {
+              const twlOffset = o.receivingWaterElevation - o.invertElevation;
               const inv = Math.round((newElev - 1.0) * 10) / 10;
               onUpdateElement({
                 ...o,
                 lat: newLat,
                 lng: newLng,
                 invertElevation: inv,
-                receivingWaterElevation: Math.round((inv + 0.5) * 10) / 10,
+                receivingWaterElevation: Math.round((inv + twlOffset) * 10) / 10,
               });
             }
           }
@@ -633,17 +849,15 @@ export const WastewaterMapViewport: React.FC<WastewaterMapViewportProps> = ({
 
       const isGeyserRisk = m.geyserRisk === 'Critical' || m.geyserRisk === 'Severe';
 
-      let nodeColor = '#3b82f6';
+      let nodeColor = '#f59e0b';
       if (isGeyserRisk) {
-        nodeColor = '#ec4899'; // Hot fuchsia / magenta for two-phase dropshaft geyser hazard
+        nodeColor = '#ec4899';
       } else if (m.isFlooding) {
-        nodeColor = '#ef4444'; // Red for surface overflow
+        nodeColor = '#ef4444';
       } else if (m.isSurcharged) {
-        nodeColor = '#f97316'; // Orange for Preissmann slot pressurized surcharge
+        nodeColor = '#f97316';
       } else if (thematicDisplay === 'depth') {
         nodeColor = m.depth > 5.0 ? '#8b5cf6' : m.depth > 3.0 ? '#3b82f6' : '#10b981';
-      } else {
-        nodeColor = '#f59e0b';
       }
 
       const size = isSelected || isPending ? 18 : isGeyserRisk ? 17 : 14;
@@ -709,11 +923,16 @@ export const WastewaterMapViewport: React.FC<WastewaterMapViewportProps> = ({
         handleNodeClick(m.id, 'manhole');
       });
 
+      const airPressHtml =
+        typeof m.peakAirPressureKPa === 'number'
+          ? ` · P_air = ${m.peakAirPressureKPa.toFixed(1)} kPa`
+          : '';
+
       marker.bindTooltip(
         `<div style="font-family: monospace; font-size: 11px;">
           <strong>Manhole: ${m.label || m.id}</strong><br/>
-          ${isGeyserRisk ? `<span style="color:#ec4899; font-weight: bold;">💥 TWO-PHASE AIR GEYSER RISK (${(m.geyserRisk || 'severe').toUpperCase()}) · P_air = ${m.peakAirPressureKPa ? m.peakAirPressureKPa.toFixed(1) : '108.5'} kPa</span><br/>` : ''}
-          ${m.isSurcharged && !m.isFlooding ? '<span style="color:#f97316; font-weight: bold;">⚡ PREISSMANN SLOT PRESSURIZED SURCHARGE</span><br/>' : ''}
+          ${isGeyserRisk ? `<span style="color:#ec4899; font-weight: bold;">TWO-PHASE AIR GEYSER RISK (${(m.geyserRisk || 'severe').toUpperCase()})${airPressHtml}</span><br/>` : ''}
+          ${m.isSurcharged && !m.isFlooding ? '<span style="color:#f97316; font-weight: bold;">PRESSURIZED SURCHARGE (d &gt; D)</span><br/>' : ''}
           Rim Elev: <strong>${m.rimElevation.toFixed(2)} m MSL</strong><br/>
           Invert Elev: <strong>${m.invertElevation.toFixed(2)} m MSL</strong><br/>
           Depth: ${m.depth.toFixed(2)} m<br/>
@@ -727,6 +946,7 @@ export const WastewaterMapViewport: React.FC<WastewaterMapViewportProps> = ({
     });
   }, [
     network,
+    summary,
     thematicDisplay,
     selectedElement,
     pendingStartNode,
@@ -735,35 +955,17 @@ export const WastewaterMapViewport: React.FC<WastewaterMapViewportProps> = ({
     onDeleteElement,
     onSelectElement,
     onUpdateElement,
+    onUpdateElementsBatch,
   ]);
-
-  // Center on network elements if any exist
-  const handleZoomToFit = () => {
-    const map = mapInstanceRef.current;
-    if (!map) return;
-
-    const allPts: [number, number][] = [
-      ...network.manholes.map((m): [number, number] => [m.lat, m.lng]),
-      ...network.wetWells.map((w): [number, number] => [w.lat, w.lng]),
-      ...network.outfalls.map((o): [number, number] => [o.lat, o.lng]),
-    ];
-
-    if (allPts.length > 0) {
-      const bounds = L.latLngBounds(allPts);
-      map.fitBounds(bounds, { padding: [40, 40] });
-    }
-  };
 
   return (
     <div className="flex-1 h-full relative overflow-hidden bg-[#0a0a0a]">
-      {/* Leaflet container - strictly static className so Leaflet classes are never stripped */}
       <div ref={mapContainerRef} className="w-full h-full" />
 
-      {/* Mode / Pending Action Overlay Banner - identical to Water Distribution */}
       {activeTool === 'add-pump' && !pendingStartNode && (
         <div className="absolute top-3 left-1/2 -translate-x-1/2 z-30 bg-[#171717] border border-amber-500/60 px-4 py-1.5 rounded-full shadow-2xl flex items-center gap-2 text-xs font-mono text-white backdrop-blur">
           <span className="w-2 h-2 rounded-full bg-amber-400" />
-          <span>Pump Tool Active: Click wet well then outfall, or click ground to place pump station.</span>
+          <span>Pump Tool Active: Click wet well then discharge node, or click ground to place lift station.</span>
         </div>
       )}
 
@@ -771,18 +973,19 @@ export const WastewaterMapViewport: React.FC<WastewaterMapViewportProps> = ({
         <div className="absolute top-3 left-1/2 -translate-x-1/2 z-30 bg-[#171717] border border-amber-500/60 px-4 py-1.5 rounded-full shadow-2xl flex items-center gap-2 text-xs font-mono text-white backdrop-blur">
           <span className="w-2 h-2 rounded-full bg-amber-400" />
           <span>
-            Connecting from <strong>{pendingStartNode}</strong>: click target node to finish
+            {activeTool === 'profile-select' ? 'Profile Route' : 'Connecting'} from{' '}
+            <strong>{pendingStartNode}</strong>: click target node to finish
           </span>
           <button
             onClick={() => setPendingStartNode(null)}
-            className="ml-2 text-xs text-[#737373] hover:text-white"
+            className="ml-2 text-xs text-[#737373] hover:text-white cursor-pointer"
           >
             Cancel
           </button>
         </div>
       )}
 
-      {/* Map Controls Float: Zoom to Extents & Coords - identical to Water Distribution */}
+      {/* Map Controls Float */}
       <div className="absolute bottom-4 right-4 z-20 flex flex-col items-end gap-2">
         <button
           onClick={handleZoomToFit}
@@ -799,28 +1002,16 @@ export const WastewaterMapViewport: React.FC<WastewaterMapViewportProps> = ({
         )}
       </div>
 
-      {/* Legend for Thematic Visualization - identical to Water Distribution */}
+      {/* Thematic Legends */}
       {thematicDisplay === 'capacity' && (
         <div className="absolute bottom-4 left-4 z-20 bg-[#111]/95 border border-[#222] rounded-lg p-2.5 text-[11px] font-mono shadow-xl backdrop-blur flex flex-col gap-1">
           <span className="text-[10px] uppercase font-tech text-[#737373] font-bold">
             Fullness Legend (d/D)
           </span>
-          <div className="flex items-center gap-1.5 text-xs">
-            <span className="w-4 h-1 bg-[#10b981]" />
-            <span>&lt; 0.50 (Low)</span>
-          </div>
-          <div className="flex items-center gap-1.5 text-xs">
-            <span className="w-4 h-1 bg-[#84cc16]" />
-            <span>0.50 – 0.75 (Optimal)</span>
-          </div>
-          <div className="flex items-center gap-1.5 text-xs">
-            <span className="w-4 h-1 bg-[#f59e0b]" />
-            <span>0.75 – 1.00 (High)</span>
-          </div>
-          <div className="flex items-center gap-1.5 text-xs">
-            <span className="w-4 h-1 bg-[#ef4444]" />
-            <span>&gt; 1.00 (Surcharged)</span>
-          </div>
+          <div className="flex items-center gap-1.5 text-xs"><span className="w-4 h-1 bg-[#10b981]" /><span>&lt; 0.50 (Low)</span></div>
+          <div className="flex items-center gap-1.5 text-xs"><span className="w-4 h-1 bg-[#84cc16]" /><span>0.50 – 0.75 (Optimal)</span></div>
+          <div className="flex items-center gap-1.5 text-xs"><span className="w-4 h-1 bg-[#f59e0b]" /><span>0.75 – 1.00 (High)</span></div>
+          <div className="flex items-center gap-1.5 text-xs"><span className="w-4 h-1 bg-[#ef4444]" /><span>&gt; 1.00 (Surcharged)</span></div>
         </div>
       )}
 
@@ -829,18 +1020,43 @@ export const WastewaterMapViewport: React.FC<WastewaterMapViewportProps> = ({
           <span className="text-[10px] uppercase font-tech text-[#737373] font-bold">
             Velocity Legend (m/s)
           </span>
-          <div className="flex items-center gap-1.5 text-xs">
-            <span className="w-4 h-1 bg-[#f59e0b]" />
-            <span>&lt; 0.6 m/s (Sub-cleansing)</span>
-          </div>
-          <div className="flex items-center gap-1.5 text-xs">
-            <span className="w-4 h-1 bg-[#10b981]" />
-            <span>0.6 – 3.0 m/s (Optimal)</span>
-          </div>
-          <div className="flex items-center gap-1.5 text-xs">
-            <span className="w-4 h-1 bg-[#ef4444]" />
-            <span>&gt; 3.0 m/s (High Scour)</span>
-          </div>
+          <div className="flex items-center gap-1.5 text-xs"><span className="w-4 h-1 bg-[#f59e0b]" /><span>&lt; 0.6 m/s (Sub-cleansing)</span></div>
+          <div className="flex items-center gap-1.5 text-xs"><span className="w-4 h-1 bg-[#10b981]" /><span>0.6 – 3.0 m/s (Optimal)</span></div>
+          <div className="flex items-center gap-1.5 text-xs"><span className="w-4 h-1 bg-[#ef4444]" /><span>&gt; 3.0 m/s (High Scour)</span></div>
+        </div>
+      )}
+
+      {thematicDisplay === 'depth' && (
+        <div className="absolute bottom-4 left-4 z-20 bg-[#111]/95 border border-[#222] rounded-lg p-2.5 text-[11px] font-mono shadow-xl backdrop-blur flex flex-col gap-1">
+          <span className="text-[10px] uppercase font-tech text-[#737373] font-bold">
+            Manhole Depth Legend (m)
+          </span>
+          <div className="flex items-center gap-1.5 text-xs"><span className="w-3 h-3 rounded-full bg-[#10b981] inline-block" /><span>&le; 3.0 m (Shallow)</span></div>
+          <div className="flex items-center gap-1.5 text-xs"><span className="w-3 h-3 rounded-full bg-[#3b82f6] inline-block" /><span>3.0 – 5.0 m (Medium)</span></div>
+          <div className="flex items-center gap-1.5 text-xs"><span className="w-3 h-3 rounded-full bg-[#8b5cf6] inline-block" /><span>&gt; 5.0 m (Deep Excavation)</span></div>
+        </div>
+      )}
+
+      {thematicDisplay === 'slope' && (
+        <div className="absolute bottom-4 left-4 z-20 bg-[#111]/95 border border-[#222] rounded-lg p-2.5 text-[11px] font-mono shadow-xl backdrop-blur flex flex-col gap-1">
+          <span className="text-[10px] uppercase font-tech text-[#737373] font-bold">
+            Conduit Slope Legend (%)
+          </span>
+          <div className="flex items-center gap-1.5 text-xs"><span className="w-4 h-1 bg-[#10b981]" /><span>&ge; 0.20% (Adequate)</span></div>
+          <div className="flex items-center gap-1.5 text-xs"><span className="w-4 h-1 bg-[#f59e0b]" /><span>0 – 0.20% (Mild / Flat)</span></div>
+          <div className="flex items-center gap-1.5 text-xs"><span className="w-4 h-1 bg-[#ef4444]" /><span>&le; 0% (Reverse Slope)</span></div>
+        </div>
+      )}
+
+      {thematicDisplay === 'surcharge' && (
+        <div className="absolute bottom-4 left-4 z-20 bg-[#111]/95 border border-[#222] rounded-lg p-2.5 text-[11px] font-mono shadow-xl backdrop-blur flex flex-col gap-1">
+          <span className="text-[10px] uppercase font-tech text-[#737373] font-bold">
+            Surcharge &amp; Flooding Legend
+          </span>
+          <div className="flex items-center gap-1.5 text-xs"><span className="w-4 h-1 bg-[#10b981]" /><span>Free-Flow Gravity Pipe</span></div>
+          <div className="flex items-center gap-1.5 text-xs"><span className="w-4 h-1 bg-[#ef4444]" /><span>Surcharged Pipe / Flooded Node</span></div>
+          <div className="flex items-center gap-1.5 text-xs"><span className="w-3 h-3 rounded-full bg-[#f97316] inline-block" /><span>Surcharged Manhole</span></div>
+          <div className="flex items-center gap-1.5 text-xs"><span className="w-3 h-3 rounded-full bg-[#ec4899] inline-block" /><span>Geyser Air Risk</span></div>
         </div>
       )}
 
@@ -849,18 +1065,9 @@ export const WastewaterMapViewport: React.FC<WastewaterMapViewportProps> = ({
           <span className="text-[10px] uppercase font-tech text-[#737373] font-bold">
             H2S Corrosion Risk Legend (Pomeroy Z)
           </span>
-          <div className="flex items-center gap-1.5 text-xs">
-            <span className="w-4 h-1 bg-[#10b981]" />
-            <span>Z &lt; 5000 (Low Risk)</span>
-          </div>
-          <div className="flex items-center gap-1.5 text-xs">
-            <span className="w-4 h-1 bg-[#f59e0b]" />
-            <span>5000 - 10000 (Moderate Risk)</span>
-          </div>
-          <div className="flex items-center gap-1.5 text-xs">
-            <span className="w-4 h-1 bg-[#ef4444]" />
-            <span>Z &gt; 10000 (Severe Corrosion)</span>
-          </div>
+          <div className="flex items-center gap-1.5 text-xs"><span className="w-4 h-1 bg-[#10b981]" /><span>Z &lt; 5000 (Low Risk)</span></div>
+          <div className="flex items-center gap-1.5 text-xs"><span className="w-4 h-1 bg-[#f59e0b]" /><span>5000 - 10000 (Moderate Risk)</span></div>
+          <div className="flex items-center gap-1.5 text-xs"><span className="w-4 h-1 bg-[#ef4444]" /><span>Z &gt; 10000 (Severe Corrosion)</span></div>
         </div>
       )}
 
@@ -869,22 +1076,10 @@ export const WastewaterMapViewport: React.FC<WastewaterMapViewportProps> = ({
           <span className="text-[10px] uppercase font-tech text-[#737373] font-bold">
             Sizing Optimization Legend
           </span>
-          <div className="flex items-center gap-1.5 text-xs">
-            <span className="w-4 h-1 bg-[#10b981]" />
-            <span>Optimal (Capacity &amp; Velocity OK)</span>
-          </div>
-          <div className="flex items-center gap-1.5 text-xs">
-            <span className="w-4 h-1 bg-[#ef4444]" />
-            <span>Upsize Required (d/D &gt; 0.80)</span>
-          </div>
-          <div className="flex items-center gap-1.5 text-xs">
-            <span className="w-4 h-1 bg-[#f59e0b]" />
-            <span>Steepen Slope (V &lt; 0.60 m/s)</span>
-          </div>
-          <div className="flex items-center gap-1.5 text-xs">
-            <span className="w-4 h-1 bg-[#a855f7]" />
-            <span>Flatten Slope (V &gt; 3.0 m/s)</span>
-          </div>
+          <div className="flex items-center gap-1.5 text-xs"><span className="w-4 h-1 bg-[#10b981]" /><span>Optimal (Capacity &amp; Velocity OK)</span></div>
+          <div className="flex items-center gap-1.5 text-xs"><span className="w-4 h-1 bg-[#ef4444]" /><span>Upsize Required (d/D Exceeded)</span></div>
+          <div className="flex items-center gap-1.5 text-xs"><span className="w-4 h-1 bg-[#f59e0b]" /><span>Steepen Slope (V &lt; 0.60 m/s)</span></div>
+          <div className="flex items-center gap-1.5 text-xs"><span className="w-4 h-1 bg-[#a855f7]" /><span>Flatten Slope / Cover Check</span></div>
         </div>
       )}
     </div>

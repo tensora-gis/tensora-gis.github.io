@@ -1,10 +1,11 @@
-import React from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   WastewaterNetworkElement,
   WastewaterManhole,
   WastewaterConduit,
   WastewaterWetWell,
   WastewaterPump,
+  WastewaterForceMain,
   WastewaterOutfall,
   WastewaterSimulationSummary,
 } from '../../types/wastewater';
@@ -18,13 +19,7 @@ import {
   Database,
   ArrowRightCircle,
 } from 'lucide-react';
-
-const PumpInspectorIcon: React.FC<{ className?: string }> = ({ className }) => (
-  <svg viewBox="0 0 24 24" className={className} fill="none" stroke="currentColor" strokeWidth="2">
-    <circle cx="12" cy="12" r="8" />
-    <polygon points="9,8 16,12 9,16" fill="currentColor" stroke="none" />
-  </svg>
-);
+import { PumpToolIcon } from '../common/PumpIcon';
 
 interface WastewaterPropertyInspectorProps {
   element: WastewaterNetworkElement | null;
@@ -32,6 +27,64 @@ interface WastewaterPropertyInspectorProps {
   onClose: () => void;
   onUpdateElement: (updated: WastewaterNetworkElement) => void;
   onDeleteElement: (id: string, type: WastewaterNetworkElement['type']) => void;
+}
+
+function NumInput({
+  value,
+  step = 'any',
+  min,
+  max,
+  integer = false,
+  onCommit,
+}: {
+  value: number;
+  step?: string | number;
+  min?: number;
+  max?: number;
+  integer?: boolean;
+  onCommit: (v: number) => void;
+}) {
+  const [text, setText] = useState(String(value));
+  const [focused, setFocused] = useState(false);
+
+  useEffect(() => {
+    if (!focused) setText(String(value));
+  }, [value, focused]);
+
+  const commit = (raw: string) => {
+    const parsed = integer ? parseInt(raw, 10) : parseFloat(raw);
+    if (!Number.isFinite(parsed)) {
+      setText(String(value));
+      return;
+    }
+    let val = parsed;
+    if (min !== undefined) val = Math.max(min, val);
+    if (max !== undefined) val = Math.min(max, val);
+    onCommit(val);
+    setText(String(val));
+  };
+
+  return (
+    <input
+      type="number"
+      step={step}
+      min={min}
+      max={max}
+      value={text}
+      onFocus={() => setFocused(true)}
+      onChange={(e) => setText(e.target.value)}
+      onBlur={() => {
+        setFocused(false);
+        commit(text);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') {
+          (e.target as HTMLInputElement).blur();
+        }
+      }}
+      className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2.5 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
+    />
+  );
 }
 
 export const WastewaterPropertyInspector: React.FC<WastewaterPropertyInspectorProps> = ({
@@ -57,18 +110,27 @@ export const WastewaterPropertyInspector: React.FC<WastewaterPropertyInspectorPr
           });
         } else if (element.type === 'wet-well') {
           const w = element as WastewaterWetWell;
+          const depth = Math.max(2.0, w.rimElevation - w.floorElevation);
+          const minOff = w.minWaterLevelM - w.floorElevation;
+          const maxOff = w.maxWaterLevelM - w.floorElevation;
+          const alarmOff = w.alarmLevelM - w.floorElevation;
+          const newFloor = Math.round((roundedRim - depth) * 10) / 10;
           onUpdateElement({
             ...w,
             rimElevation: roundedRim,
-            floorElevation: Math.round((roundedRim - 6.0) * 10) / 10,
+            floorElevation: newFloor,
+            minWaterLevelM: Math.round((newFloor + minOff) * 10) / 10,
+            maxWaterLevelM: Math.round((newFloor + maxOff) * 10) / 10,
+            alarmLevelM: Math.round((newFloor + alarmOff) * 10) / 10,
           });
         } else if (element.type === 'outfall') {
           const o = element as WastewaterOutfall;
+          const twlOff = o.receivingWaterElevation - o.invertElevation;
           const inv = Math.round((roundedRim - 1.0) * 10) / 10;
           onUpdateElement({
             ...o,
             invertElevation: inv,
-            receivingWaterElevation: Math.round((inv + 0.5) * 10) / 10,
+            receivingWaterElevation: Math.round((inv + twlOff) * 10) / 10,
           });
         }
       }
@@ -84,7 +146,7 @@ export const WastewaterPropertyInspector: React.FC<WastewaterPropertyInspectorPr
             {element.type === 'manhole' && <CircleDot className="w-3.5 h-3.5" />}
             {element.type === 'conduit' && <GitCommit className="w-3.5 h-3.5" />}
             {element.type === 'wet-well' && <Database className="w-3.5 h-3.5" />}
-            {element.type === 'pump' && <PumpInspectorIcon className="w-3.5 h-3.5" />}
+            {element.type === 'pump' && <PumpToolIcon className="w-3.5 h-3.5" />}
             {element.type === 'force-main' && <ArrowRightCircle className="w-3.5 h-3.5" />}
             {element.type === 'outfall' && <Waves className="w-3.5 h-3.5" />}
           </div>
@@ -97,7 +159,7 @@ export const WastewaterPropertyInspector: React.FC<WastewaterPropertyInspectorPr
         </div>
         <button
           onClick={onClose}
-          className="p-1 rounded hover:bg-[#222] text-[#737373] hover:text-white transition-colors"
+          className="p-1 rounded hover:bg-[#222] text-[#737373] hover:text-white transition-colors cursor-pointer"
           title="Close Inspector"
         >
           <X className="w-4 h-4" />
@@ -106,7 +168,6 @@ export const WastewaterPropertyInspector: React.FC<WastewaterPropertyInspectorPr
 
       {/* Property Fields */}
       <div className="p-4 space-y-3.5 text-xs">
-        {/* Label */}
         <div>
           <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
             Element Label / Tag
@@ -130,26 +191,23 @@ export const WastewaterPropertyInspector: React.FC<WastewaterPropertyInspectorPr
                 <button
                   type="button"
                   onClick={handleSampleDem}
-                  className="text-[10px] text-amber-400 hover:text-amber-300 flex items-center gap-1 font-tech"
+                  className="text-[10px] text-amber-400 hover:text-amber-300 flex items-center gap-1 font-tech cursor-pointer"
                 >
                   <Mountain className="w-3 h-3" />
                   <span>Sample DEM</span>
                 </button>
               </div>
-              <input
-                type="number"
-                step="0.1"
+              <NumInput
                 value={(element as WastewaterManhole).rimElevation}
-                onChange={(e) => {
-                  const rim = parseFloat(e.target.value) || 0;
+                step="0.1"
+                onCommit={(rim) => {
                   const m = element as WastewaterManhole;
                   onUpdateElement({
                     ...m,
                     rimElevation: rim,
-                    invertElevation: Math.round((rim - m.depth) * 10) / 10,
+                    invertElevation: Math.round((rim - m.depth) * 100) / 100,
                   });
                 }}
-                className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2.5 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
               />
             </div>
 
@@ -158,41 +216,35 @@ export const WastewaterPropertyInspector: React.FC<WastewaterPropertyInspectorPr
                 <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
                   Depth (m)
                 </label>
-                <input
-                  type="number"
-                  step="0.1"
-                  min="0.5"
+                <NumInput
                   value={(element as WastewaterManhole).depth}
-                  onChange={(e) => {
-                    const depth = parseFloat(e.target.value) || 1.5;
+                  step="0.1"
+                  min={0.5}
+                  onCommit={(depth) => {
                     const m = element as WastewaterManhole;
                     onUpdateElement({
                       ...m,
                       depth,
-                      invertElevation: Math.round((m.rimElevation - depth) * 10) / 10,
+                      invertElevation: Math.round((m.rimElevation - depth) * 100) / 100,
                     });
                   }}
-                  className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2.5 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
                 />
               </div>
               <div>
                 <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
                   Invert (m MSL)
                 </label>
-                <input
-                  type="number"
-                  step="0.1"
+                <NumInput
                   value={(element as WastewaterManhole).invertElevation}
-                  onChange={(e) => {
-                    const inv = parseFloat(e.target.value) || 0;
+                  step="0.1"
+                  onCommit={(inv) => {
                     const m = element as WastewaterManhole;
                     onUpdateElement({
                       ...m,
                       invertElevation: inv,
-                      depth: Math.round((m.rimElevation - inv) * 10) / 10,
+                      depth: Math.max(0.5, Math.round((m.rimElevation - inv) * 100) / 100),
                     });
                   }}
-                  className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2.5 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
                 />
               </div>
             </div>
@@ -202,60 +254,114 @@ export const WastewaterPropertyInspector: React.FC<WastewaterPropertyInspectorPr
                 <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
                   Diameter (mm)
                 </label>
-                <input
-                  type="number"
-                  step="100"
+                <NumInput
                   value={(element as WastewaterManhole).diameterMm}
-                  onChange={(e) =>
-                    onUpdateElement({
-                      ...element,
-                      diameterMm: parseInt(e.target.value) || 1000,
-                    })
+                  step="100"
+                  min={300}
+                  integer
+                  onCommit={(diameterMm) =>
+                    onUpdateElement({ ...(element as WastewaterManhole), diameterMm })
                   }
-                  className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2.5 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
                 />
               </div>
               <div>
                 <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
                   Population (Cap)
                 </label>
-                <input
-                  type="number"
-                  step="50"
+                <NumInput
                   value={(element as WastewaterManhole).population}
-                  onChange={(e) =>
-                    onUpdateElement({
-                      ...element,
-                      population: parseInt(e.target.value) || 0,
-                    })
+                  step="50"
+                  min={0}
+                  integer
+                  onCommit={(population) =>
+                    onUpdateElement({ ...(element as WastewaterManhole), population })
                   }
-                  className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2.5 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
                 />
               </div>
             </div>
 
-            <div>
-              <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
-                Peaking Formula
-              </label>
-              <select
-                value={(element as WastewaterManhole).peakingFormula}
-                onChange={(e) =>
-                  onUpdateElement({
-                    ...element,
-                    peakingFormula: e.target.value as any,
-                  })
-                }
-                className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2.5 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
-              >
-                <option value="harmon">Harmon</option>
-                <option value="babbitt">Babbitt</option>
-                <option value="ten-states">Ten-States</option>
-                <option value="constant">Constant</option>
-              </select>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
+                  Per Capita (LPCD)
+                </label>
+                <NumInput
+                  value={(element as WastewaterManhole).unitLoadingLpcd}
+                  step="5"
+                  min={0}
+                  onCommit={(unitLoadingLpcd) =>
+                    onUpdateElement({ ...(element as WastewaterManhole), unitLoadingLpcd })
+                  }
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
+                  I&amp;I Flow (L/s)
+                </label>
+                <NumInput
+                  value={(element as WastewaterManhole).inflowInfiltrationLs}
+                  step="0.1"
+                  min={0}
+                  onCommit={(inflowInfiltrationLs) =>
+                    onUpdateElement({ ...(element as WastewaterManhole), inflowInfiltrationLs })
+                  }
+                />
+              </div>
             </div>
 
-            {/* Computed Results */}
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
+                  Base ADWF Override (L/s)
+                </label>
+                <NumInput
+                  value={(element as WastewaterManhole).baseDryWeatherFlowLs}
+                  step="0.1"
+                  min={0}
+                  onCommit={(baseDryWeatherFlowLs) =>
+                    onUpdateElement({ ...(element as WastewaterManhole), baseDryWeatherFlowLs })
+                  }
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
+                  Peaking Formula
+                </label>
+                <select
+                  value={(element as WastewaterManhole).peakingFormula}
+                  onChange={(e) =>
+                    onUpdateElement({
+                      ...(element as WastewaterManhole),
+                      peakingFormula: e.target.value as WastewaterManhole['peakingFormula'],
+                    })
+                  }
+                  className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
+                >
+                  <option value="harmon">Harmon</option>
+                  <option value="babbitt">Babbitt</option>
+                  <option value="ten-states">Ten-States</option>
+                  <option value="constant">Constant</option>
+                </select>
+              </div>
+            </div>
+
+            {(element as WastewaterManhole).peakingFormula === 'constant' && (
+              <div>
+                <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
+                  Custom Peaking Factor
+                </label>
+                <NumInput
+                  value={(element as WastewaterManhole).customPeakingFactor ?? 2.5}
+                  step="0.1"
+                  min={1.0}
+                  max={6.0}
+                  onCommit={(customPeakingFactor) =>
+                    onUpdateElement({ ...(element as WastewaterManhole), customPeakingFactor })
+                  }
+                />
+              </div>
+            )}
+
             {(element as WastewaterManhole).peakSanitaryFlowLs !== undefined && (
               <div className="mt-4 p-3 rounded-lg bg-[#0a0a0a] border border-[#222] space-y-1.5">
                 <span className="text-[10px] font-tech font-bold uppercase tracking-wider text-amber-400">
@@ -329,17 +435,14 @@ export const WastewaterPropertyInspector: React.FC<WastewaterPropertyInspectorPr
                 <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
                   Diameter (mm)
                 </label>
-                <input
-                  type="number"
-                  step="25"
+                <NumInput
                   value={(element as WastewaterConduit).diameterMm}
-                  onChange={(e) =>
-                    onUpdateElement({
-                      ...element,
-                      diameterMm: parseInt(e.target.value) || 250,
-                    })
+                  step="25"
+                  min={100}
+                  integer
+                  onCommit={(diameterMm) =>
+                    onUpdateElement({ ...(element as WastewaterConduit), diameterMm })
                   }
-                  className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2.5 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
                 />
               </div>
               <div>
@@ -349,10 +452,10 @@ export const WastewaterPropertyInspector: React.FC<WastewaterPropertyInspectorPr
                 <select
                   value={(element as WastewaterConduit).material}
                   onChange={(e) => {
-                    const mat = e.target.value as any;
+                    const mat = e.target.value as WastewaterConduit['material'];
                     const n = mat === 'PVC' || mat === 'HDPE' ? 0.010 : 0.013;
                     onUpdateElement({
-                      ...element,
+                      ...(element as WastewaterConduit),
                       material: mat,
                       manningN: n,
                     });
@@ -373,34 +476,29 @@ export const WastewaterPropertyInspector: React.FC<WastewaterPropertyInspectorPr
                 <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
                   Length (m)
                 </label>
-                <input
-                  type="number"
-                  step="1"
+                <NumInput
                   value={(element as WastewaterConduit).lengthM}
-                  onChange={(e) => {
-                    const len = parseFloat(e.target.value) || 10;
+                  step="1"
+                  min={1}
+                  onCommit={(len) => {
                     const c = element as WastewaterConduit;
                     const slope = (c.upstreamInvertM - c.downstreamInvertM) / Math.max(1, len);
                     onUpdateElement({ ...c, lengthM: len, slopeMPerM: slope });
                   }}
-                  className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2.5 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
                 />
               </div>
               <div>
                 <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
-                  Manning's n
+                  Manning&apos;s n
                 </label>
-                <input
-                  type="number"
-                  step="0.001"
+                <NumInput
                   value={(element as WastewaterConduit).manningN}
-                  onChange={(e) =>
-                    onUpdateElement({
-                      ...element,
-                      manningN: parseFloat(e.target.value) || 0.01,
-                    })
+                  step="0.001"
+                  min={0.005}
+                  max={0.05}
+                  onCommit={(manningN) =>
+                    onUpdateElement({ ...(element as WastewaterConduit), manningN })
                   }
-                  className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2.5 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
                 />
               </div>
             </div>
@@ -410,39 +508,32 @@ export const WastewaterPropertyInspector: React.FC<WastewaterPropertyInspectorPr
                 <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
                   Up Invert (m)
                 </label>
-                <input
-                  type="number"
-                  step="0.1"
+                <NumInput
                   value={(element as WastewaterConduit).upstreamInvertM}
-                  onChange={(e) => {
-                    const up = parseFloat(e.target.value) || 0;
+                  step="0.1"
+                  onCommit={(up) => {
                     const c = element as WastewaterConduit;
                     const slope = (up - c.downstreamInvertM) / Math.max(1, c.lengthM);
                     onUpdateElement({ ...c, upstreamInvertM: up, slopeMPerM: slope });
                   }}
-                  className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2.5 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
                 />
               </div>
               <div>
                 <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
                   Dn Invert (m)
                 </label>
-                <input
-                  type="number"
-                  step="0.1"
+                <NumInput
                   value={(element as WastewaterConduit).downstreamInvertM}
-                  onChange={(e) => {
-                    const dn = parseFloat(e.target.value) || 0;
+                  step="0.1"
+                  onCommit={(dn) => {
                     const c = element as WastewaterConduit;
                     const slope = (c.upstreamInvertM - dn) / Math.max(1, c.lengthM);
                     onUpdateElement({ ...c, downstreamInvertM: dn, slopeMPerM: slope });
                   }}
-                  className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2.5 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
                 />
               </div>
             </div>
 
-            {/* Computed Results */}
             {(element as WastewaterConduit).designFlowLs !== undefined && (
               <div className="mt-4 p-3 rounded-lg bg-[#0a0a0a] border border-[#222] space-y-1.5">
                 <span className="text-[10px] font-tech font-bold uppercase tracking-wider text-amber-400">
@@ -499,7 +590,6 @@ export const WastewaterPropertyInspector: React.FC<WastewaterPropertyInspectorPr
                   </div>
                 )}
 
-                {/* Advanced Diagnostics: H2S & Sizing */}
                 {(() => {
                   const h2s = (summary?.h2sCorrosionResults || []).find((h) => h.conduitId === element.id);
                   const opt = (summary?.constraintDesignResults || []).find((o) => o.conduitId === element.id);
@@ -552,23 +642,18 @@ export const WastewaterPropertyInspector: React.FC<WastewaterPropertyInspectorPr
                 <button
                   type="button"
                   onClick={handleSampleDem}
-                  className="text-[10px] text-amber-400 hover:text-amber-300 flex items-center gap-1 font-tech"
+                  className="text-[10px] text-amber-400 hover:text-amber-300 flex items-center gap-1 font-tech cursor-pointer"
                 >
                   <Mountain className="w-3 h-3" />
                   <span>Sample DEM</span>
                 </button>
               </div>
-              <input
-                type="number"
-                step="0.1"
+              <NumInput
                 value={(element as WastewaterWetWell).rimElevation}
-                onChange={(e) =>
-                  onUpdateElement({
-                    ...element,
-                    rimElevation: parseFloat(e.target.value) || 0,
-                  })
+                step="0.1"
+                onCommit={(rimElevation) =>
+                  onUpdateElement({ ...(element as WastewaterWetWell), rimElevation })
                 }
-                className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2.5 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
               />
             </div>
 
@@ -577,34 +662,80 @@ export const WastewaterPropertyInspector: React.FC<WastewaterPropertyInspectorPr
                 <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
                   Floor Elev (m)
                 </label>
-                <input
-                  type="number"
-                  step="0.1"
+                <NumInput
                   value={(element as WastewaterWetWell).floorElevation}
-                  onChange={(e) =>
-                    onUpdateElement({
-                      ...element,
-                      floorElevation: parseFloat(e.target.value) || 0,
-                    })
+                  step="0.1"
+                  onCommit={(floorElevation) =>
+                    onUpdateElement({ ...(element as WastewaterWetWell), floorElevation })
                   }
-                  className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2.5 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
+                  Diameter (m)
+                </label>
+                <NumInput
+                  value={(element as WastewaterWetWell).diameterM}
+                  step="0.5"
+                  min={1.0}
+                  onCommit={(diameterM) =>
+                    onUpdateElement({ ...(element as WastewaterWetWell), diameterM })
+                  }
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
+                  Min Level (m)
+                </label>
+                <NumInput
+                  value={(element as WastewaterWetWell).minWaterLevelM}
+                  step="0.1"
+                  onCommit={(minWaterLevelM) =>
+                    onUpdateElement({ ...(element as WastewaterWetWell), minWaterLevelM })
+                  }
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
+                  Duty Start Level (m)
+                </label>
+                <NumInput
+                  value={(element as WastewaterWetWell).maxWaterLevelM}
+                  step="0.1"
+                  onCommit={(maxWaterLevelM) =>
+                    onUpdateElement({ ...(element as WastewaterWetWell), maxWaterLevelM })
+                  }
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
+                  Alarm Level (m)
+                </label>
+                <NumInput
+                  value={(element as WastewaterWetWell).alarmLevelM}
+                  step="0.1"
+                  onCommit={(alarmLevelM) =>
+                    onUpdateElement({ ...(element as WastewaterWetWell), alarmLevelM })
+                  }
                 />
               </div>
               <div>
                 <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
                   Volume (m³)
                 </label>
-                <input
-                  type="number"
-                  step="5"
+                <NumInput
                   value={(element as WastewaterWetWell).storageVolumeM3}
-                  onChange={(e) =>
-                    onUpdateElement({
-                      ...element,
-                      storageVolumeM3: parseFloat(e.target.value) || 20,
-                    })
+                  step="5"
+                  min={1}
+                  onCommit={(storageVolumeM3) =>
+                    onUpdateElement({ ...(element as WastewaterWetWell), storageVolumeM3 })
                   }
-                  className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2.5 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
                 />
               </div>
             </div>
@@ -614,7 +745,6 @@ export const WastewaterPropertyInspector: React.FC<WastewaterPropertyInspectorPr
         {/* --- PUMP --- */}
         {element.type === 'pump' && (
           <>
-            {/* Prominent Operational Switch */}
             <div>
               <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1.5">
                 Pump Operational Switch
@@ -656,56 +786,214 @@ export const WastewaterPropertyInspector: React.FC<WastewaterPropertyInspectorPr
                 <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
                   Rated Q (L/s)
                 </label>
-                <input
-                  type="number"
-                  step="5"
+                <NumInput
                   value={(element as WastewaterPump).ratedDischargeLs}
-                  onChange={(e) =>
-                    onUpdateElement({
-                      ...element,
-                      ratedDischargeLs: parseFloat(e.target.value) || 30,
-                    })
+                  step="5"
+                  min={0}
+                  onCommit={(ratedDischargeLs) =>
+                    onUpdateElement({ ...(element as WastewaterPump), ratedDischargeLs })
                   }
-                  className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2.5 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
                 />
               </div>
               <div>
                 <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
                   Head TDH (m)
                 </label>
-                <input
-                  type="number"
-                  step="1"
+                <NumInput
                   value={(element as WastewaterPump).dynamicHeadM}
-                  onChange={(e) =>
-                    onUpdateElement({
-                      ...element,
-                      dynamicHeadM: parseFloat(e.target.value) || 20,
-                    })
+                  step="1"
+                  min={0}
+                  onCommit={(dynamicHeadM) =>
+                    onUpdateElement({ ...(element as WastewaterPump), dynamicHeadM })
                   }
-                  className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2.5 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
                 />
               </div>
             </div>
 
-            <div className="p-3 rounded-lg bg-[#0a0a0a] border border-[#222] space-y-1.5 text-xs text-[#a3a3a3]">
-              <div className="flex justify-between">
-                <span>Motor Power:</span>
-                <span className="text-amber-400 font-bold">{(element as WastewaterPump).powerKw ?? 0} kW</span>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
+                  Efficiency (%)
+                </label>
+                <NumInput
+                  value={(element as WastewaterPump).efficiencyPercent}
+                  step="1"
+                  min={10}
+                  max={98}
+                  onCommit={(efficiencyPercent) =>
+                    onUpdateElement({ ...(element as WastewaterPump), efficiencyPercent })
+                  }
+                />
               </div>
-              <div className="flex justify-between">
-                <span>Operating Duty Flow:</span>
-                <span className="text-emerald-400 font-bold font-mono">
-                  {(element as WastewaterPump).operatingFlowLs ?? (element as WastewaterPump).ratedDischargeLs} L/s
-                </span>
-              </div>
-              <div className="flex justify-between">
-                <span>Operating Duty Head:</span>
-                <span className="text-emerald-400 font-bold font-mono">
-                  {(element as WastewaterPump).operatingHeadM ?? (element as WastewaterPump).dynamicHeadM} m
-                </span>
+              <div>
+                <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
+                  VFD Speed Ratio
+                </label>
+                <NumInput
+                  value={(element as WastewaterPump).vfdSpeedRatio ?? 1.0}
+                  step="0.05"
+                  min={0.5}
+                  max={1.2}
+                  onCommit={(vfdSpeedRatio) =>
+                    onUpdateElement({ ...(element as WastewaterPump), vfdSpeedRatio })
+                  }
+                />
               </div>
             </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
+                  Shutoff Head (m)
+                </label>
+                <NumInput
+                  value={
+                    (element as WastewaterPump).shutoffHeadM ??
+                    Math.round((element as WastewaterPump).dynamicHeadM * 1.33 * 10) / 10
+                  }
+                  step="1"
+                  min={0}
+                  onCommit={(shutoffHeadM) =>
+                    onUpdateElement({ ...(element as WastewaterPump), shutoffHeadM })
+                  }
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
+                  Runout Qmax (L/s)
+                </label>
+                <NumInput
+                  value={
+                    (element as WastewaterPump).maxFlowLs ??
+                    Math.round((element as WastewaterPump).ratedDischargeLs * 1.8 * 10) / 10
+                  }
+                  step="5"
+                  min={0}
+                  onCommit={(maxFlowLs) =>
+                    onUpdateElement({ ...(element as WastewaterPump), maxFlowLs })
+                  }
+                />
+              </div>
+            </div>
+
+            {(() => {
+              const p = element as WastewaterPump;
+              const isOn = p.status === 'ON';
+              const opQ = isOn ? (p.operatingFlowLs ?? p.ratedDischargeLs) : 0;
+              const opH = isOn ? (p.operatingHeadM ?? p.dynamicHeadM) : 0;
+              const kw = isOn ? (p.powerKw ?? 0) : 0;
+              return (
+                <div className="p-3 rounded-lg bg-[#0a0a0a] border border-[#222] space-y-1.5 text-xs text-[#a3a3a3]">
+                  <div className="flex justify-between">
+                    <span>Motor Power:</span>
+                    <span className="text-amber-400 font-bold">{kw.toFixed(2)} kW</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>Operating Duty Flow:</span>
+                    <span className={`font-bold font-mono ${isOn ? 'text-emerald-400' : 'text-[#666]'}`}>
+                      {opQ.toFixed(1)} L/s
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>Operating Duty Head:</span>
+                    <span className={`font-bold font-mono ${isOn ? 'text-emerald-400' : 'text-[#666]'}`}>
+                      {opH.toFixed(1)} m
+                    </span>
+                  </div>
+                </div>
+              );
+            })()}
+          </>
+        )}
+
+        {/* --- FORCE MAIN --- */}
+        {element.type === 'force-main' && (
+          <>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
+                  Diameter (mm)
+                </label>
+                <NumInput
+                  value={(element as WastewaterForceMain).diameterMm}
+                  step="25"
+                  min={50}
+                  integer
+                  onCommit={(diameterMm) =>
+                    onUpdateElement({ ...(element as WastewaterForceMain), diameterMm })
+                  }
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
+                  Material
+                </label>
+                <select
+                  value={(element as WastewaterForceMain).material}
+                  onChange={(e) =>
+                    onUpdateElement({
+                      ...(element as WastewaterForceMain),
+                      material: e.target.value as WastewaterForceMain['material'],
+                    })
+                  }
+                  className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2.5 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
+                >
+                  <option value="DI">DI</option>
+                  <option value="HDPE">HDPE</option>
+                  <option value="PVC">PVC</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
+                  Length (m)
+                </label>
+                <NumInput
+                  value={(element as WastewaterForceMain).lengthM}
+                  step="5"
+                  min={1}
+                  onCommit={(lengthM) =>
+                    onUpdateElement({ ...(element as WastewaterForceMain), lengthM })
+                  }
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
+                  Hazen-Williams C
+                </label>
+                <NumInput
+                  value={(element as WastewaterForceMain).cFactor}
+                  step="5"
+                  min={50}
+                  integer
+                  onCommit={(cFactor) =>
+                    onUpdateElement({ ...(element as WastewaterForceMain), cFactor })
+                  }
+                />
+              </div>
+            </div>
+
+            {(element as WastewaterForceMain).velocityMs !== undefined && (
+              <div className="p-3 rounded-lg bg-[#0a0a0a] border border-[#222] space-y-1.5 text-xs text-[#a3a3a3]">
+                <span className="text-[10px] font-tech font-bold uppercase tracking-wider text-purple-400">
+                  Pressurized Hydraulics
+                </span>
+                <div className="flex justify-between">
+                  <span>Velocity:</span>
+                  <span className="text-white font-bold">
+                    {(element as WastewaterForceMain).velocityMs?.toFixed(2)} m/s
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span>Friction Headloss:</span>
+                  <span className="text-amber-400 font-bold">
+                    {(element as WastewaterForceMain).frictionHeadlossM?.toFixed(2)} m
+                  </span>
+                </div>
+              </div>
+            )}
           </>
         )}
 
@@ -720,46 +1008,35 @@ export const WastewaterPropertyInspector: React.FC<WastewaterPropertyInspectorPr
                 <button
                   type="button"
                   onClick={handleSampleDem}
-                  className="text-[10px] text-amber-400 hover:text-amber-300 flex items-center gap-1 font-tech"
+                  className="text-[10px] text-amber-400 hover:text-amber-300 flex items-center gap-1 font-tech cursor-pointer"
                 >
                   <Mountain className="w-3 h-3" />
                   <span>Sample DEM</span>
                 </button>
               </div>
-              <input
-                type="number"
-                step="0.1"
+              <NumInput
                 value={(element as WastewaterOutfall).invertElevation}
-                onChange={(e) =>
-                  onUpdateElement({
-                    ...element,
-                    invertElevation: parseFloat(e.target.value) || 0,
-                  })
+                step="0.1"
+                onCommit={(invertElevation) =>
+                  onUpdateElement({ ...(element as WastewaterOutfall), invertElevation })
                 }
-                className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2.5 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
               />
             </div>
             <div>
               <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
                 Receiving Water (m MSL)
               </label>
-              <input
-                type="number"
-                step="0.1"
+              <NumInput
                 value={(element as WastewaterOutfall).receivingWaterElevation}
-                onChange={(e) =>
-                  onUpdateElement({
-                    ...element,
-                    receivingWaterElevation: parseFloat(e.target.value) || 0,
-                  })
+                step="0.1"
+                onCommit={(receivingWaterElevation) =>
+                  onUpdateElement({ ...(element as WastewaterOutfall), receivingWaterElevation })
                 }
-                className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2.5 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
               />
             </div>
           </>
         )}
 
-        {/* Delete button (identical placement and styling to WaterPropertyInspector) */}
         <div className="pt-4 border-t border-[#222]">
           <button
             type="button"

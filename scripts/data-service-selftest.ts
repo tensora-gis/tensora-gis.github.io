@@ -26,10 +26,16 @@ if (rhineWidth !== 200) {
   throw new Error(`Expected GRWL width 200m, got ${rhineWidth}`);
 }
 
-// 4. Test SWOT observation lookup
-const swotObs = RiverDataService.getSwotData('reach-benchmark-500m');
-if (!swotObs) throw new Error('SWOT observation for benchmark reach not found');
-console.log(`✓ SWOT Altimetry: Pass date = ${swotObs.satellitePassDate}, Observed WSE = ${swotObs.observedWseM} m MSL`);
+// 4. Test real SWOT observation lookup & analytical benchmark separation
+const swotObs = RiverDataService.getSwotData('reach-rhine-basel');
+if (!swotObs) throw new Error('SWOT observation for reach-rhine-basel not found');
+if (RiverDataService.getSwotData('reach-benchmark-500m') !== null) {
+  throw new Error('Synthetic benchmark should not impersonate a real SWOT observation');
+}
+const benchRef = RiverDataService.getBenchmarkData('reach-benchmark-500m');
+if (!benchRef) throw new Error('Benchmark target reference not found');
+console.log(`✓ SWOT Altimetry (Rhine): Pass date = ${swotObs.satellitePassDate}, Observed WSE = ${swotObs.observedWseM} m MSL`);
+console.log(`✓ Synthetic Benchmark Ref: Target WSE = ${benchRef.observedWseM} m MSL`);
 
 // 5. Test Mesh Generation
 const mesh = RiverDataService.buildMesh(benchmark, 20.0, 6);

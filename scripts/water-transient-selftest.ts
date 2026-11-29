@@ -246,9 +246,14 @@ async function runTests() {
   assert(parsedEpanet.pumps[0].powerKw === (initialNetwork.pumps[0].powerKw || 15), 'parseEpanetInp recovers pump powerKw from POWER token');
 
   // Test 9: PRV Pressure Reducing Valve Modeling & Regulation
+  // Isolate Zone 2 from parallel bypass P-2 and downstream tank back-feed P-10 so PRV-1 actively throttles J-2 -> J-3 to 20.0 m
   console.log('\n--- 9. PRV Pressure Reducing Valve Modeling & Regulation ---');
+  const baseForPrv = createHighlandMunicipalNetwork();
   const netWithPrv = {
-    ...createHighlandMunicipalNetwork(),
+    ...baseForPrv,
+    pipes: baseForPrv.pipes.map((p) =>
+      p.id === 'P-2' || p.id === 'P-10' ? { ...p, status: 'CLOSED' as const } : p
+    ),
     valves: [
       {
         id: 'PRV-1',
@@ -267,11 +272,15 @@ async function runTests() {
   const prv = prvSolved.valves?.find((v) => v.id === 'PRV-1');
   const downJ = prvSolved.junctions.find((j) => j.id === 'J-3');
   assert(Boolean(prv), 'PRV valve exists in solved network');
-  assert(prv!.status === 'ACTIVE' || prv!.status === 'OPEN', `PRV status is valid: ${prv?.status}`);
-  if (prv!.status === 'ACTIVE') {
-    assert(Math.abs((downJ?.pressure ?? 0) - 20.0) < 0.2, `Downstream junction J-3 pressure regulated to 20m (got ${downJ?.pressure}m)`);
-    assert((prv!.headloss ?? 0) >= 0, `PRV headloss is positive (${prv?.headloss}m)`);
-  }
+  assert(prv!.status === 'ACTIVE', `PRV actively throttles downstream pressure (status: ${prv?.status})`);
+  assert(Math.abs((downJ?.pressure ?? 0) - 20.0) < 0.2, `Downstream junction J-3 pressure regulated to 20m (got ${downJ?.pressure}m)`);
+  assert((prv!.headloss ?? 0) > 0, `PRV headloss is strictly positive (${prv?.headloss}m)`);
+
+  // Also verify built-in Highland VLV-1 (setting 25m) actively regulates J-8 without closing P-2/P-10
+  const basePrv = updatedNetwork.valves?.find((v) => v.id === 'VLV-1');
+  const j8 = updatedNetwork.junctions.find((j) => j.id === 'J-8');
+  assert(basePrv?.status === 'ACTIVE', `Built-in Highland VLV-1 status is ACTIVE (got ${basePrv?.status})`);
+  assert(Math.abs((j8?.pressure ?? 0) - 25.0) < 0.2, `Built-in VLV-1 regulates J-8 to 25.0m (got ${j8?.pressure}m)`);
 
   console.log('\n===============================================================');
   console.log('🎉 ALL WATER DISTRIBUTION & HAMMER SELF-TESTS PASSED (100%)');

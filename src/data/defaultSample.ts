@@ -8,9 +8,9 @@ import { decimalToDMS, destinationPoint, formatRailwayStationLabel } from '../ut
  * uploading a file, exactly as the specification asks. It is DEMO INPUT only.
  *
  * It deliberately carries no hydrology results: the alignment is geometry, and
- * every elevation and catchment figure still has to come from a real DEM run.
- * Elevations are left unset here and filled from the terrain model by
- * `enrichChainagesWithElevation`.
+ * every catchment delineation still comes from a live DEM run.
+ * Demo station ground levels are pre-seeded with Copernicus GLO-30 values
+ * and refreshed on load by `enrichChainagesWithElevation`.
  */
 
 /** Reference corridor location, published in the specification as the demo point. */

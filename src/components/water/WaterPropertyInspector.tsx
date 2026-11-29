@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   NetworkElement,
   WaterJunction,
@@ -10,6 +10,7 @@ import {
   ValveType,
 } from '../../types/waterDistribution';
 import { sampleGroundElevation } from '../../utils/waterTerrainService';
+import { PumpToolIcon } from '../common/PumpIcon';
 import {
   X,
   Mountain,
@@ -27,12 +28,58 @@ import {
   Clock,
 } from 'lucide-react';
 
-const PumpInspectorIcon: React.FC<{ className?: string }> = ({ className }) => (
-  <svg viewBox="0 0 24 24" className={className} fill="none" stroke="currentColor" strokeWidth="2">
-    <circle cx="12" cy="12" r="8" />
-    <polygon points="9,8 16,12 9,16" fill="currentColor" stroke="none" />
-  </svg>
-);
+interface NumInputProps {
+  value: number;
+  step?: string;
+  min?: number;
+  max?: number;
+  onCommit: (val: number) => void;
+  className?: string;
+}
+
+const NumInput: React.FC<NumInputProps> = ({ value, step = '1', min, max, onCommit, className }) => {
+  const [draft, setDraft] = useState(String(value));
+  const [focused, setFocused] = useState(false);
+
+  useEffect(() => {
+    if (!focused) setDraft(String(value));
+  }, [value, focused]);
+
+  return (
+    <input
+      type="number"
+      step={step}
+      min={min}
+      max={max}
+      value={draft}
+      onFocus={() => setFocused(true)}
+      onBlur={() => {
+        setFocused(false);
+        const parsed = parseFloat(draft);
+        if (Number.isFinite(parsed)) {
+          let clamped = parsed;
+          if (min !== undefined) clamped = Math.max(min, clamped);
+          if (max !== undefined) clamped = Math.min(max, clamped);
+          onCommit(clamped);
+          setDraft(String(clamped));
+        } else {
+          setDraft(String(value));
+        }
+      }}
+      onChange={(e) => {
+        const txt = e.target.value;
+        setDraft(txt);
+        const parsed = parseFloat(txt);
+        if (Number.isFinite(parsed)) {
+          if (min !== undefined && parsed < min) return;
+          if (max !== undefined && parsed > max) return;
+          onCommit(parsed);
+        }
+      }}
+      className={className}
+    />
+  );
+};
 
 interface WaterPropertyInspectorProps {
   element: NetworkElement | null;
@@ -68,7 +115,7 @@ export const WaterPropertyInspector: React.FC<WaterPropertyInspectorProps> = ({
             {element.type === 'pipe' && <GitCommit className="w-3.5 h-3.5" />}
             {element.type === 'reservoir' && <Waves className="w-3.5 h-3.5" />}
             {element.type === 'tank' && <Database className="w-3.5 h-3.5" />}
-            {element.type === 'pump' && <PumpInspectorIcon className="w-3.5 h-3.5" />}
+            {element.type === 'pump' && <PumpToolIcon className="w-3.5 h-3.5" />}
             {element.type === 'valve' && <SlidersHorizontal className="w-3.5 h-3.5 text-cyan-400" />}
           </div>
           <div className="flex flex-col">
@@ -119,36 +166,41 @@ export const WaterPropertyInspector: React.FC<WaterPropertyInspectorProps> = ({
                   <span>Sample DEM</span>
                 </button>
               </div>
-              <input
-                type="number"
+              <NumInput
                 step="0.1"
                 value={(element as WaterJunction).elevation}
-                onChange={(e) =>
-                  onUpdateElement({
-                    ...element,
-                    elevation: parseFloat(e.target.value) || 0,
-                  })
-                }
+                onCommit={(val) => onUpdateElement({ ...element, elevation: val })}
                 className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2.5 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
               />
             </div>
 
-            <div>
-              <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
-                Base Demand (L/s)
-              </label>
-              <input
-                type="number"
-                step="0.5"
-                value={(element as WaterJunction).baseDemand}
-                onChange={(e) =>
-                  onUpdateElement({
-                    ...element,
-                    baseDemand: parseFloat(e.target.value) || 0,
-                  })
-                }
-                className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2.5 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
-              />
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
+                  Base Demand (L/s)
+                </label>
+                <NumInput
+                  step="0.5"
+                  min={0}
+                  value={(element as WaterJunction).baseDemand}
+                  onCommit={(val) => onUpdateElement({ ...element, baseDemand: val })}
+                  className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2.5 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
+                  Diurnal Pattern ID
+                </label>
+                <input
+                  type="text"
+                  placeholder="Default"
+                  value={(element as WaterJunction).patternId || ''}
+                  onChange={(e) =>
+                    onUpdateElement({ ...element, patternId: e.target.value || undefined })
+                  }
+                  className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2.5 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
+                />
+              </div>
             </div>
 
             {/* Simulation Results (if computed) */}
@@ -164,14 +216,14 @@ export const WaterPropertyInspector: React.FC<WaterPropertyInspectorProps> = ({
                 <div className="flex justify-between text-xs text-[#a3a3a3]">
                   <span>Service Pressure:</span>
                   <span
-                    className={`font-mono font-bold ${(element as WaterJunction).pressure! < 0 ? 'text-red-400' : (element as WaterJunction).pressure! < 15 ? 'text-amber-400' : 'text-emerald-400'}`}
+                    className={`font-mono font-bold ${(element as WaterJunction).pressure! < 0 ? 'text-red-400' : (element as WaterJunction).pressure! < 15 ? 'text-amber-400' : (element as WaterJunction).pressure! > 75 ? 'text-purple-400' : 'text-emerald-400'}`}
                   >
                     {(element as WaterJunction).pressure} m H2O
                   </span>
                 </div>
                 <div className="flex justify-between text-xs text-[#737373] font-mono">
                   <span>In PSI:</span>
-                  <span>{((element as WaterJunction).pressure! * 1.42).toFixed(1)} psi</span>
+                  <span>{((element as WaterJunction).pressure! * 1.42233).toFixed(1)} psi</span>
                 </div>
 
                 {/* Fire Flow */}
@@ -243,16 +295,11 @@ export const WaterPropertyInspector: React.FC<WaterPropertyInspectorProps> = ({
               <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
                 Length (meters)
               </label>
-              <input
-                type="number"
+              <NumInput
                 step="1"
+                min={1}
                 value={(element as WaterPipe).length}
-                onChange={(e) =>
-                  onUpdateElement({
-                    ...element,
-                    length: parseFloat(e.target.value) || 1,
-                  })
-                }
+                onCommit={(val) => onUpdateElement({ ...element, length: val })}
                 className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2.5 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
               />
             </div>
@@ -261,42 +308,69 @@ export const WaterPropertyInspector: React.FC<WaterPropertyInspectorProps> = ({
               <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
                 Diameter (mm)
               </label>
-              <select
-                value={(element as WaterPipe).diameter}
-                onChange={(e) =>
-                  onUpdateElement({
-                    ...element,
-                    diameter: parseInt(e.target.value, 10) || 150,
-                  })
-                }
-                className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2.5 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
-              >
-                {[50, 75, 100, 150, 200, 250, 300, 350, 400, 450, 500, 600, 750, 900, 1000].map(
-                  (d) => (
-                    <option key={d} value={d}>
-                      {d} mm (DN{d})
-                    </option>
-                  )
-                )}
-              </select>
+              <div className="flex gap-1.5">
+                <select
+                  value={
+                    [50, 75, 100, 125, 150, 200, 225, 250, 300, 350, 400, 450, 500, 600, 750, 900, 1000, 1200].includes(
+                      (element as WaterPipe).diameter
+                    )
+                      ? (element as WaterPipe).diameter
+                      : 'custom'
+                  }
+                  onChange={(e) => {
+                    if (e.target.value !== 'custom') {
+                      onUpdateElement({
+                        ...element,
+                        diameter: parseInt(e.target.value, 10) || 150,
+                      });
+                    }
+                  }}
+                  className="flex-1 bg-[#0a0a0a] border border-[#222] rounded px-2.5 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
+                >
+                  {[50, 75, 100, 125, 150, 200, 225, 250, 300, 350, 400, 450, 500, 600, 750, 900, 1000, 1200].map(
+                    (d) => (
+                      <option key={d} value={d}>
+                        {d} mm (DN{d})
+                      </option>
+                    )
+                  )}
+                  <option value="custom">Custom DN...</option>
+                </select>
+                <NumInput
+                  step="5"
+                  min={10}
+                  value={(element as WaterPipe).diameter}
+                  onCommit={(val) => onUpdateElement({ ...element, diameter: Math.round(val) })}
+                  className="w-20 bg-[#0a0a0a] border border-[#222] rounded px-2 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
+                />
+              </div>
             </div>
 
-            <div>
-              <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
-                Hazen-Williams Roughness (C)
-              </label>
-              <input
-                type="number"
-                step="5"
-                value={(element as WaterPipe).roughness}
-                onChange={(e) =>
-                  onUpdateElement({
-                    ...element,
-                    roughness: parseFloat(e.target.value) || 130,
-                  })
-                }
-                className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2.5 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
-              />
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
+                  Roughness (C / mm / n)
+                </label>
+                <NumInput
+                  step="1"
+                  min={0.001}
+                  value={(element as WaterPipe).roughness}
+                  onCommit={(val) => onUpdateElement({ ...element, roughness: val })}
+                  className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2.5 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
+                  Minor Loss (K)
+                </label>
+                <NumInput
+                  step="0.1"
+                  min={0}
+                  value={(element as WaterPipe).minorLossCoeff ?? 0}
+                  onCommit={(val) => onUpdateElement({ ...element, minorLossCoeff: val })}
+                  className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2.5 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
+                />
+              </div>
             </div>
 
             <div>
@@ -553,38 +627,94 @@ export const WaterPropertyInspector: React.FC<WaterPropertyInspectorProps> = ({
 
             <div>
               <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
-                Design Flow (L/s)
+                Head-Flow Curve Formulation
               </label>
-              <input
-                type="number"
-                step="1"
-                value={(element as WaterPump).designFlow}
+              <select
+                value={(element as WaterPump).curveType || '1-POINT'}
                 onChange={(e) =>
                   onUpdateElement({
                     ...element,
-                    designFlow: parseFloat(e.target.value) || 1,
+                    curveType: e.target.value as WaterPump['curveType'],
                   })
                 }
                 className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2.5 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
-              />
+              >
+                <option value="1-POINT">EPANET 1-Point Standard Curve</option>
+                <option value="3-POINT">3-Point Characteristic Curve</option>
+                <option value="POWER">Constant Hydraulic Power</option>
+              </select>
             </div>
 
-            <div>
-              <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
-                Design Head (m)
-              </label>
-              <input
-                type="number"
-                step="1"
-                value={(element as WaterPump).designHead}
-                onChange={(e) =>
-                  onUpdateElement({
-                    ...element,
-                    designHead: parseFloat(e.target.value) || 1,
-                  })
-                }
-                className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2.5 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
-              />
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
+                  Design Flow (L/s)
+                </label>
+                <NumInput
+                  step="1"
+                  min={0.5}
+                  value={(element as WaterPump).designFlow}
+                  onCommit={(val) => onUpdateElement({ ...element, designFlow: val })}
+                  className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2.5 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
+                  Design Head (m)
+                </label>
+                <NumInput
+                  step="1"
+                  min={1}
+                  value={(element as WaterPump).designHead}
+                  onCommit={(val) => {
+                    const pmp = element as WaterPump;
+                    const shutoff = pmp.shutoffHead && pmp.shutoffHead <= val ? Math.round((val * 1.33) * 10) / 10 : pmp.shutoffHead;
+                    onUpdateElement({ ...pmp, designHead: val, shutoffHead: shutoff });
+                  }}
+                  className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2.5 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2">
+              <div>
+                <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
+                  Shutoff H (m)
+                </label>
+                <NumInput
+                  step="1"
+                  min={(element as WaterPump).designHead + 0.5}
+                  value={(element as WaterPump).shutoffHead ?? Math.round((element as WaterPump).designHead * 1.33 * 10) / 10}
+                  onCommit={(val) => onUpdateElement({ ...element, shutoffHead: val })}
+                  className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
+                  Max Q (L/s)
+                </label>
+                <NumInput
+                  step="5"
+                  min={(element as WaterPump).designFlow + 1}
+                  value={(element as WaterPump).maxFlow ?? Math.round((element as WaterPump).designFlow * 2)}
+                  onCommit={(val) => onUpdateElement({ ...element, maxFlow: val })}
+                  className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
+                  Speed Ratio
+                </label>
+                <NumInput
+                  step="0.05"
+                  min={0.1}
+                  max={2.0}
+                  value={(element as WaterPump).speed ?? 1.0}
+                  onCommit={(val) => onUpdateElement({ ...element, speed: val })}
+                  className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
+                />
+              </div>
             </div>
 
             {/* Computed Results */}
@@ -603,7 +733,9 @@ export const WaterPropertyInspector: React.FC<WaterPropertyInspectorProps> = ({
                 </div>
                 <div className="flex justify-between text-xs text-[#a3a3a3]">
                   <span>Power Consumed:</span>
-                  <span className="font-mono text-amber-400 font-bold">{(element as WaterPump).powerKw} kW</span>
+                  <span className="font-mono text-amber-400 font-bold">
+                    {(element as WaterPump).operatingPowerKw ?? (element as WaterPump).powerKw ?? 0} kW
+                  </span>
                 </div>
               </div>
             )}
@@ -627,16 +759,10 @@ export const WaterPropertyInspector: React.FC<WaterPropertyInspectorProps> = ({
                   <span>Sample DEM</span>
                 </button>
               </div>
-              <input
-                type="number"
+              <NumInput
                 step="0.1"
                 value={(element as WaterReservoir).elevation}
-                onChange={(e) =>
-                  onUpdateElement({
-                    ...element,
-                    elevation: parseFloat(e.target.value) || 0,
-                  })
-                }
+                onCommit={(val) => onUpdateElement({ ...element, elevation: val })}
                 className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2.5 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
               />
             </div>
@@ -645,16 +771,10 @@ export const WaterPropertyInspector: React.FC<WaterPropertyInspectorProps> = ({
               <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
                 Total Water Surface Head (m MSL)
               </label>
-              <input
-                type="number"
+              <NumInput
                 step="0.5"
                 value={(element as WaterReservoir).totalHead}
-                onChange={(e) =>
-                  onUpdateElement({
-                    ...element,
-                    totalHead: parseFloat(e.target.value) || 0,
-                  })
-                }
+                onCommit={(val) => onUpdateElement({ ...element, totalHead: val })}
                 className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2.5 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
               />
             </div>
@@ -676,56 +796,72 @@ export const WaterPropertyInspector: React.FC<WaterPropertyInspectorProps> = ({
         {element.type === 'tank' && (
           <>
             <div>
-              <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
-                Tank Base Elevation (m MSL)
-              </label>
-              <input
-                type="number"
+              <div className="flex items-center justify-between mb-1">
+                <label className="text-[10px] uppercase font-tech text-[#737373]">
+                  Tank Base Elevation (m MSL)
+                </label>
+                <button
+                  type="button"
+                  onClick={handleSampleDem}
+                  className="text-[10px] text-amber-400 hover:text-amber-300 flex items-center gap-1 font-tech"
+                >
+                  <Mountain className="w-3 h-3" />
+                  <span>Sample DEM</span>
+                </button>
+              </div>
+              <NumInput
                 step="0.1"
                 value={(element as WaterTank).elevation}
-                onChange={(e) =>
-                  onUpdateElement({
-                    ...element,
-                    elevation: parseFloat(e.target.value) || 0,
-                  })
-                }
+                onCommit={(val) => onUpdateElement({ ...element, elevation: val })}
                 className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2.5 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
               />
             </div>
 
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-3 gap-2">
               <div>
                 <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
-                  Initial Lvl (m)
+                  Min Lvl (m)
                 </label>
-                <input
-                  type="number"
+                <NumInput
                   step="0.5"
+                  min={0}
+                  max={(element as WaterTank).maxLevel}
+                  value={(element as WaterTank).minLevel}
+                  onCommit={(val) => {
+                    const tk = element as WaterTank;
+                    const init = Math.max(val, tk.initialLevel);
+                    onUpdateElement({ ...tk, minLevel: val, initialLevel: init });
+                  }}
+                  className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2 py-1.5 text-white font-mono text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
+                  Init Lvl (m)
+                </label>
+                <NumInput
+                  step="0.5"
+                  min={(element as WaterTank).minLevel}
+                  max={(element as WaterTank).maxLevel}
                   value={(element as WaterTank).initialLevel}
-                  onChange={(e) =>
-                    onUpdateElement({
-                      ...element,
-                      initialLevel: parseFloat(e.target.value) || 0,
-                    })
-                  }
-                  className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2.5 py-1.5 text-white font-mono text-xs"
+                  onCommit={(val) => onUpdateElement({ ...element, initialLevel: val })}
+                  className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2 py-1.5 text-white font-mono text-xs"
                 />
               </div>
               <div>
                 <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
                   Max Lvl (m)
                 </label>
-                <input
-                  type="number"
+                <NumInput
                   step="0.5"
+                  min={(element as WaterTank).minLevel}
                   value={(element as WaterTank).maxLevel}
-                  onChange={(e) =>
-                    onUpdateElement({
-                      ...element,
-                      maxLevel: parseFloat(e.target.value) || 0,
-                    })
-                  }
-                  className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2.5 py-1.5 text-white font-mono text-xs"
+                  onCommit={(val) => {
+                    const tk = element as WaterTank;
+                    const init = Math.min(val, tk.initialLevel);
+                    onUpdateElement({ ...tk, maxLevel: val, initialLevel: init });
+                  }}
+                  className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2 py-1.5 text-white font-mono text-xs"
                 />
               </div>
             </div>
@@ -734,16 +870,11 @@ export const WaterPropertyInspector: React.FC<WaterPropertyInspectorProps> = ({
               <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
                 Diameter (m)
               </label>
-              <input
-                type="number"
+              <NumInput
                 step="1"
+                min={0.5}
                 value={(element as WaterTank).diameter}
-                onChange={(e) =>
-                  onUpdateElement({
-                    ...element,
-                    diameter: parseFloat(e.target.value) || 1,
-                  })
-                }
+                onCommit={(val) => onUpdateElement({ ...element, diameter: val })}
                 className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2.5 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
               />
             </div>
@@ -772,6 +903,7 @@ export const WaterPropertyInspector: React.FC<WaterPropertyInspectorProps> = ({
                 <option value="PBV">PBV (Pressure Breaker Valve)</option>
                 <option value="FCV">FCV (Flow Control Valve)</option>
                 <option value="TCV">TCV (Throttle Control Valve)</option>
+                <option value="GPV">GPV (General Purpose Valve)</option>
               </select>
             </div>
 
@@ -781,18 +913,15 @@ export const WaterPropertyInspector: React.FC<WaterPropertyInspectorProps> = ({
                   ? 'Target Flow Rate (L/s)'
                   : (element as WaterValve).valveType === 'TCV'
                   ? 'Minor Loss Coeff (K)'
+                  : (element as WaterValve).valveType === 'GPV'
+                  ? 'Headloss Multiplier / Curve Ref'
                   : 'Pressure Setting (m H2O)'}
               </label>
-              <input
-                type="number"
+              <NumInput
                 step="0.5"
+                min={0}
                 value={(element as WaterValve).setting}
-                onChange={(e) =>
-                  onUpdateElement({
-                    ...element,
-                    setting: parseFloat(e.target.value) || 0,
-                  })
-                }
+                onCommit={(val) => onUpdateElement({ ...element, setting: val })}
                 className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2.5 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-cyan-500"
               />
             </div>
@@ -801,16 +930,11 @@ export const WaterPropertyInspector: React.FC<WaterPropertyInspectorProps> = ({
               <label className="block text-[10px] uppercase font-tech text-[#737373] mb-1">
                 Valve Diameter (mm)
               </label>
-              <input
-                type="number"
+              <NumInput
                 step="25"
+                min={15}
                 value={(element as WaterValve).diameter || 150}
-                onChange={(e) =>
-                  onUpdateElement({
-                    ...element,
-                    diameter: parseFloat(e.target.value) || 150,
-                  })
-                }
+                onCommit={(val) => onUpdateElement({ ...element, diameter: val })}
                 className="w-full bg-[#0a0a0a] border border-[#222] rounded px-2.5 py-1.5 text-white font-mono text-xs focus:outline-none focus:border-cyan-500"
               />
             </div>

@@ -7,9 +7,11 @@ export function getNextId(prefix: string, existingIds: string[]): string {
   for (const id of existingIds) {
     if (id.startsWith(prefix)) {
       const numStr = id.slice(prefix.length);
-      const n = parseInt(numStr, 10);
-      if (!isNaN(n) && n > maxNum) {
-        maxNum = n;
+      if (/^\d+$/.test(numStr)) {
+        const n = Number(numStr);
+        if (n > maxNum) {
+          maxNum = n;
+        }
       }
     }
   }

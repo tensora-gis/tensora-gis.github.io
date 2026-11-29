@@ -50,6 +50,7 @@ export interface IRiverSolver {
   getBackendType(): 'webgpu' | 'webgl2' | 'cpu';
   getGpuDeviceName(): string;
   readback?(): Promise<void>;
+  getLastStepFluxes?(): { inflowVolM3: number; outflowVolM3: number; sourceVolM3: number };
   dispose(): void;
 }
 
@@ -129,6 +130,14 @@ export class CpuRiverSolverAdapter implements IRiverSolver {
 
   public async readback(): Promise<void> {
     return Promise.resolve();
+  }
+
+  public getLastStepFluxes(): { inflowVolM3: number; outflowVolM3: number; sourceVolM3: number } {
+    return {
+      inflowVolM3: this.ctx?.lastStepInflowVolM3 ?? 0.0,
+      outflowVolM3: this.ctx?.lastStepOutflowVolM3 ?? 0.0,
+      sourceVolM3: this.ctx?.lastStepSourceVolM3 ?? 0.0,
+    };
   }
 
   public dispose(): void {

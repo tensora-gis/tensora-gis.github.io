@@ -13,7 +13,7 @@ import { WaterDistributionNetwork } from '../types/waterDistribution';
 export interface TerrainPoint {
   lat: number;
   lng: number;
-  elevation: number;
+  elevation: number | null;
   distanceFromStartM: number;
 }
 
@@ -28,10 +28,11 @@ export async function fetchRealEarthElevations(
   }
 
   const result = await fetchBulkElevations(points);
+  const validProviders = result.providers.filter((p) => p && p !== 'none');
   const provider =
-    result.providers.length > 0
-      ? `Copernicus GLO-30 / SRTM (${result.providers.join(', ')})`
-      : 'Copernicus GLO-30 / SRTM';
+    validProviders.length > 0
+      ? `Copernicus GLO-30 / SRTM (${validProviders.join(', ')})`
+      : 'Unavailable';
 
   return {
     elevations: result.elevations.map((e) => (e !== null ? Math.round(e * 10) / 10 : null)),
@@ -146,7 +147,7 @@ export async function sampleTerrainAlongSegment(
     lat: p.lat,
     lng: p.lng,
     distanceFromStartM: Math.round(p.dist * 10) / 10,
-    elevation: result.elevations[idx] ?? 0,
+    elevation: result.elevations[idx],
   }));
 }
 

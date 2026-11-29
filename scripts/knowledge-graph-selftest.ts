@@ -10,6 +10,7 @@
  */
 
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import { generateKnowledgeGraphCoverageReport, formatCoverageMarkdown } from '../data-pipeline/validate/knowledgeGraphReport';
 import { assembleGlobalReach } from '../data-pipeline/fuse/reachAssembler';
@@ -31,11 +32,19 @@ async function main() {
     throw new Error('Too few reaches in knowledge graph');
   }
 
-  // 2. Generate and write COVERAGE.md
+  // 2. Verify Knowledge Graph markdown report generation (only write tracked COVERAGE.md if --write-coverage)
   const markdown = formatCoverageMarkdown(report);
-  const coveragePath = path.resolve(process.cwd(), 'COVERAGE.md');
-  fs.writeFileSync(coveragePath, markdown, 'utf-8');
-  console.log(`✓ Published COVERAGE.md (${(markdown.length / 1024).toFixed(1)} KB)`);
+  if (!markdown.includes(`${report.totalBundledReaches} curated world river reaches`)) {
+    throw new Error('Coverage markdown must state exact bundled reach count honestly');
+  }
+  const verifyPath = process.argv.includes('--write-coverage')
+    ? path.resolve(process.cwd(), 'COVERAGE.md')
+    : path.join(os.tmpdir(), 'tensora-gis-coverage-check.md');
+  fs.writeFileSync(verifyPath, markdown, 'utf-8');
+  if (!process.argv.includes('--write-coverage')) {
+    fs.unlinkSync(verifyPath);
+  }
+  console.log(`✓ Verified Knowledge Graph report markdown (${(markdown.length / 1024).toFixed(1)} KB) without mutating tracked COVERAGE.md`);
 
   // 3. Test Reach Assembler with 4 Accuracy Tiers
   const sampleReach = assembleGlobalReach({

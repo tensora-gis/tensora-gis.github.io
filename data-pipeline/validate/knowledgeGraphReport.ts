@@ -81,58 +81,59 @@ export function generateKnowledgeGraphCoverageReport(): CoverageReport {
 }
 
 export function formatCoverageMarkdown(report: CoverageReport): string {
-  return `# Global River Knowledge Graph — 8.5M Reach Census & Provenance Report
+  const bundledSwotPct =
+    report.totalBundledReaches > 0
+      ? ((report.swotAltimetryReaches / report.totalBundledReaches) * 100).toFixed(1)
+      : '0.0';
+  return `# Global River Knowledge Graph — Bundled Inventory & Target Architecture Report
 
 **Generated**: ${report.timestamp}
 **Target**: Tensora GIS Client-Side Digital Twin
-**Version**: Knowledge Graph v4.0 (Draft v4.0 Specification)
+**Version**: Knowledge Graph v4.0 (Schema & Ingest Pipeline)
 
 ---
 
-## 1. Executive Summary: The Global River Census
+## 1. Bundled Catalog vs. Target External Census
 
-Tensora GIS integrates an indexed, pre-loaded Global River Knowledge Graph designed to simulate **any river or tributary on Earth (~8.5 million reaches)** with instant 2D shallow-water hydrodynamics, depth-averaged RANS turbulence ($k-\\varepsilon$, $k-\\omega$ SST), and coupled sediment transport (Exner bed evolution).
+The repository currently bundles **${report.totalBundledReaches} curated world river reaches** across 6 continents (\`${report.swotAltimetryReaches}\` with bundled NASA SWOT benchmark WSE records, ${bundledSwotPct}%), paired with a TypeScript ingest/sharding pipeline and a procedural Strahler reach synthesizer backed by live Copernicus GLO-30 / SRTM DEM elevation queries. Pre-computed external global datasets (\`~8.5M\` HydroRIVERS reaches across \`~14,200\` 1°×1° land shards) are **target external ingest schemas**, not committed binary tiles inside this repository.
 
-| Dataset | Entity Count | Role in Knowledge Graph | Spatial Resolution | License |
+| Dataset (Target Schema) | External Census Size | Role in Pipeline | Spatial Resolution | License |
 |:---|:---|:---|:---|:---|
-| **HydroRIVERS / HydroSHEDS** | **~8,500,000 reaches** | Primary topological skeleton (catchment $\\ge 10\\text{ km}^2$, $Q \\ge 0.1\\text{ m}^3/\\text{s}$) | Vector reaches | CC-BY-4.0 |
-| **SWORD v16** | **~248,000 reaches** | High-resolution reach overlay (rivers $>30\\text{ m}$ width) | $\\sim 10\\text{ km}$ segments | Open (NASA/CNES) |
-| **SWOT-River-Volume** | **~240,000 reaches** | Active channel bathymetry & prior cross-section geometry | Reach-averaged | Open (Zenodo) |
-| **GRADES-hydroDL** | **~2,940,000 reaches** | Daily discharge time series (1979–2019) + 10-yr/100-yr flood flows | Daily | CC BY-NC 4.0 |
-| **GRDC-Caravan** | **~6,000 gauges** | Curated reference discharge observations & WMO calibration | Station | CC-BY-4.0 |
-| **GRWL** | **Global ($>30\\text{ m}$)** | Satellite-derived water body width from Landsat | Sub-pixel | CC BY 4.0 |
-| **Copernicus GLO-30 DEM** | **Global (100% land)** | Digital Elevation Model for floodplain topography & carving | $30\\text{ m}$ | Free / Open |
+| **HydroRIVERS / HydroSHEDS** | ~8,500,000 reaches (external) | Topological skeleton ($Q \\ge 0.1\\text{ m}^3/\\text{s}$) | Vector reaches | CC-BY-4.0 |
+| **SWORD v16** | ~248,000 reaches (external) | High-resolution centerline overlay (width $>30\\text{ m}$) | $\\sim 10\\text{ km}$ segments | Open (NASA/CNES) |
+| **SWOT-River-Volume** | ~126,674–240,000 reaches (external) | Prior cross-section geometry schema | Reach-averaged | Open (Zenodo) |
+| **GRADES-hydroDL** | ~2,940,000 reaches (external) | Daily discharge schema (1979–2019) | Daily | CC BY-NC 4.0 |
+| **GRDC-Caravan** | ~6,000 gauges (external) | Observed gauge discharge ingest | Station | CC-BY-4.0 |
+| **GRWL** | Global $>30\\text{ m}$ (external) | Landsat river width ingest | Sub-pixel | CC BY 4.0 |
+| **Copernicus GLO-30 DEM** | Live HTTP tile queries | Real-time floodplain & channel elevation sampling | $30\\text{ m}$ | Free / Open |
 
 ---
 
 ## 2. Four Accuracy Tiers
 
-Every river reach and simulation in Tensora GIS carries a strict confidence tier:
+Every river reach in Tensora GIS carries a provenance tier:
 
 | Accuracy Tier | Geometry & Hydrology Source | Confidence Badge |
 |:---|:---|:---|
-| **Estimated (Global)** | HydroRIVERS topology + empirical Leopold-Maddock hydraulic geometry ($h \\propto Q^{0.4}$) | 🌍 \`Estimated (Global)\` |
-| **Estimated (SWOT)** | SWOT-River-Volume bathymetry overlay (~240k reaches) | 📡 \`Estimated (SWOT)\` |
-| **Calibrated (SWOT)** | Calibrated against NASA SWOT KaRIn radar altimetry (RiverSP WSE & slope) | 🛰️ \`Calibrated (SWOT)\` |
-| **Surveyed (Validated)** | Survey-grade soundings or user-drawn cross-sections | 📐 \`Surveyed (Validated)\` |
+| **Estimated (Global)** | Empirical Leopold-Maddock hydraulic geometry ($h \\propto Q^{0.39}$) | 🌍 \`Estimated (Global)\` |
+| **Estimated (SWOT)** | SWOT-River-Volume bathymetry schema (\`swotVolume\` present) | 📡 \`Estimated (SWOT)\` |
+| **Calibrated (SWOT)** | Evaluated/calibrated against SWOT altimetry pass (\`swotSp\` present) | 🛰️ \`Calibrated (SWOT)\` |
+| **Surveyed (Validated)** | Survey-grade soundings, LiDAR point cloud, or user-drawn cross-sections | 📐 \`Surveyed (Validated)\` |
 
 ---
 
-## 3. Spatial Sharding Architecture
+## 3. Spatial Sharding & Procedural Architecture
 
-To serve ~8.5 million reaches without requiring gigabytes of downloads or backend servers:
-- **1° × 1° Spatial Tiles**: Reaches are partitioned into ~14,200 land shards (\`<5 MB\` compressed per shard).
-- **Client-Side Lazy Loading**: Shards are requested on-demand as the user pans or zooms in Leaflet.
-- **IndexedDB Tier**: Downloaded and simulated reaches are persisted locally with TTL expiration.
-- **Procedural Topological Synthesis**: For any point clicked on Earth outside pre-cached reaches, the deterministic procedural synthesizer generates the local reach and upstream tributary confluences using Strahler scaling and DEM slope.
+- **1° × 1° Spatial Tiles (\`reachShards.ts\`)**: Format specification supporting ~14,200 land shards (\`<5 MB\` per shard when populated from external HydroRIVERS/SWORD exports).
+- **Client-Side Loader & IndexedDB (\`reachShardLoader.ts\`, \`indexedDbCache.ts\`)**: Reads local shard payloads when present and caches active reaches/projects in browser IndexedDB.
+- **Procedural Strahler Synthesizer**: For map coordinates outside the **${report.totalBundledReaches} bundled world rivers**, queries Copernicus 30m DEM elevations and synthesizes channel reach geometry plus tributary confluences.
 
 ---
 
-## 4. Multi-Branch Tributary Confluence Handling
+## 4. Bundled Dataset Breakdown (${report.totalBundledReaches} Reaches)
 
-When simulating a river reach:
-- Contributing tributaries within the $2\\text{–}5\\text{ km}$ buffer radius are detected from the topological skeleton.
-- Upstream tributary discharges ($Q_{trib}$) are aggregated into composite boundary conditions and lateral cell inflows.
-- Multi-branch momentum and mass conservation are preserved across all confluence angles.
+${Object.entries(report.byContinent)
+  .map(([cont, count]) => `- **${cont}**: ${count} reaches`)
+  .join('\n')}
 `;
 }

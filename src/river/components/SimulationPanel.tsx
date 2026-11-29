@@ -18,6 +18,7 @@ import {
   createRiverExcelWorkbook,
   exportRiverToGeoJson,
   exportRiverToAsciiGrid,
+  exportRiverToCsv,
   triggerFileDownload,
 } from '../export/riverExport';
 import { SwotCalibrationResult } from '../calibration/swotCalibration';
@@ -164,6 +165,17 @@ export const SimulationPanel: React.FC<SimulationPanelProps> = ({
       triggerFileDownload(blob, `${reach.id}_Depth_Grid.asc`);
     } catch (err: any) {
       setErrorMessage(`Failed to export ASCII Grid: ${err?.message || String(err)}`);
+    }
+  };
+
+  const handleExportCsv = () => {
+    if (!lastState) return;
+    try {
+      const csvStr = exportRiverToCsv(mesh, lastState.hydro, lastState.turb, lastState.sed);
+      const blob = new Blob([csvStr], { type: 'text/csv;charset=utf-8' });
+      triggerFileDownload(blob, `${reach.id}_2D_Mesh_Results.csv`);
+    } catch (err: any) {
+      setErrorMessage(`Failed to export CSV: ${err?.message || String(err)}`);
     }
   };
 
@@ -326,15 +338,15 @@ export const SimulationPanel: React.FC<SimulationPanelProps> = ({
         )}
 
         {/* Action Controls */}
-        <div className="flex items-center justify-between pt-2 border-t border-slate-800">
-          <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800">
+          <div className="flex flex-wrap items-center gap-2">
             {completedSummary && (
               <>
                 <button
                   onClick={handleExportExcel}
                   disabled={isExportingExcel}
                   className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded text-xs font-semibold transition shadow"
-                  title="Export 6-Sheet Professional Engineering Excel Report"
+                  title="Export 8-Sheet DPR Engineering Excel Report"
                 >
                   <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
@@ -358,6 +370,15 @@ export const SimulationPanel: React.FC<SimulationPanelProps> = ({
                   className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-300 border border-slate-700 rounded text-xs transition"
                 >
                   ASCII Grid
+                </button>
+
+                <button
+                  onClick={handleExportCsv}
+                  disabled={isRunning || isExportingExcel}
+                  aria-label="Export CSV mesh results"
+                  className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-300 border border-slate-700 rounded text-xs transition"
+                >
+                  CSV
                 </button>
               </>
             )}

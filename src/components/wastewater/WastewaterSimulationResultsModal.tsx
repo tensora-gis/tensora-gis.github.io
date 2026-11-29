@@ -21,6 +21,7 @@ import {
   Database,
   TrendingUp,
   Droplets,
+  Waves,
 } from 'lucide-react';
 
 interface WastewaterSimulationResultsModalProps {
@@ -37,6 +38,8 @@ type ReportTab =
   | 'conduits'
   | 'manholes'
   | 'liftstations'
+  | 'forcemains'
+  | 'dynamicwave'
   | 'autodesign'
   | 'h2s'
   | 'rdii'
@@ -54,11 +57,20 @@ export const WastewaterSimulationResultsModal: React.FC<WastewaterSimulationResu
 
   if (!summary || typeof document === 'undefined') return null;
 
+  const dw = summary.dynamicWaveSimulationResult;
+  const geyserNodes = dw?.criticalGeyserManholes ?? [];
   const hasWarnings =
     summary.surchargedConduitIds.length > 0 ||
     summary.subCleansingConduitIds.length > 0 ||
+    summary.scourWarningConduitIds.length > 0 ||
     summary.reverseSlopeConduitIds.length > 0 ||
-    summary.floodedManholeIds.length > 0;
+    summary.floodedManholeIds.length > 0 ||
+    geyserNodes.length > 0;
+
+  const routingMethod = summary.routingMethod ?? network.routingMethod ?? 'STEADY';
+  const designStandard = summary.designStandard ?? network.designStandard ?? 'CPHEEO';
+  const demSourceText = summary.demSource || 'User / Existing Model Elevations';
+  const hasDemSync = Boolean(summary.demSource && summary.demSource.includes('DEM'));
 
   const handlePrint = () => {
     window.print();
@@ -67,22 +79,24 @@ export const WastewaterSimulationResultsModal: React.FC<WastewaterSimulationResu
   const tabs: { id: ReportTab; label: string; icon: React.FC<{ className?: string }>; count?: number }[] = [
     { id: 'summary', label: 'Executive Summary', icon: Activity },
     { id: 'conduits', label: 'Gravity Conduits', icon: TrendingUp, count: network.conduits.length },
-    { id: 'manholes', label: 'Manhole Schedule', icon: Users, count: network.manholes.length },
+    { id: 'manholes', label: 'Manholes', icon: Users, count: network.manholes.length },
     { id: 'liftstations', label: 'Lift Stations & Pumps', icon: Database, count: network.wetWells.length + network.pumps.length },
+    { id: 'forcemains', label: 'Force Mains & Outfalls', icon: Droplets, count: network.forceMains.length + network.outfalls.length },
+    { id: 'dynamicwave', label: 'Dynamic Wave & Geyser', icon: Waves, count: geyserNodes.length },
     {
       id: 'autodesign',
-      label: 'Auto-Design Sizing',
+      label: 'Auto-Design',
       icon: Wrench,
       count: (summary.constraintDesignResults || []).filter((s) => s.designStatus !== 'Optimal').length,
     },
     {
       id: 'h2s',
-      label: 'H2S & Corrosion',
+      label: 'H2S Risk',
       icon: Flame,
       count: (summary.h2sCorrosionResults || []).filter((h) => h.corrosionPotential === 'Severe').length,
     },
-    { id: 'rdii', label: 'I&I / RDII Hydrology', icon: Droplets },
-    { id: 'eps', label: '24-Hr Diurnal EPS', icon: Clock },
+    { id: 'rdii', label: 'I&I / RDII', icon: Droplets },
+    { id: 'eps', label: '24-Hr EPS', icon: Clock },
   ];
 
   return createPortal(
@@ -97,14 +111,17 @@ export const WastewaterSimulationResultsModal: React.FC<WastewaterSimulationResu
             <div>
               <div className="flex items-center gap-2">
                 <span className="text-sm font-bold text-white font-tech uppercase tracking-wider">
-                  Detailed Wastewater Hydraulic Calculation & SWMM Report
+                  Detailed Wastewater Hydraulic Calculation Report
                 </span>
                 <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-amber-500/10 border border-amber-500/30 text-amber-300">
-                  {summary.routingMethod || 'DYNAMICWAVE'}
+                  {routingMethod}
+                </span>
+                <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-sky-500/10 border border-sky-500/30 text-sky-300">
+                  {designStandard}
                 </span>
               </div>
               <span className="text-[11px] text-[#737373] font-mono">
-                Model: {network.name} | Datum: Copernicus GLO-30 DEM | Timestamp: {summary.runTimestamp}
+                Model: {network.name} | Elevations: {demSourceText} | Timestamp: {summary.runTimestamp}
               </span>
             </div>
           </div>
@@ -136,7 +153,7 @@ export const WastewaterSimulationResultsModal: React.FC<WastewaterSimulationResu
               <button
                 key={tab.id}
                 onClick={() => setActiveTab(tab.id)}
-                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-tech tracking-wide transition-all cursor-pointer whitespace-nowrap ${
+                className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-tech tracking-wide transition-all cursor-pointer whitespace-nowrap ${
                   isActive
                     ? 'bg-amber-500 text-[#0a0a0a] font-bold shadow-xs'
                     : 'text-[#888] hover:text-white hover:bg-[#1c1c1f]'
@@ -163,7 +180,6 @@ export const WastewaterSimulationResultsModal: React.FC<WastewaterSimulationResu
           {/* TAB 1: SUMMARY */}
           {activeTab === 'summary' && (
             <div className="space-y-4">
-              {/* Convergence Alert Banner */}
               <div
                 className={`p-3.5 rounded-lg border flex items-start gap-3 ${
                   summary.converged
@@ -187,17 +203,17 @@ export const WastewaterSimulationResultsModal: React.FC<WastewaterSimulationResu
                     {summary.converged
                       ? hasWarnings
                         ? 'Hydraulic Solver Converged with Design Warnings'
-                        : 'SWMM Manning Hydraulic Simulation Satisfactory'
+                        : 'Sewer Network Hydraulic Simulation Satisfactory'
                       : 'Hydraulic Solution Did Not Converge'}
                   </p>
                   <p className="text-[11px] opacity-80 mt-0.5 leading-relaxed">
-                    St. Venant open-channel Manning equations solved. Max pipe capacity utilization is{' '}
-                    {(summary.maxCapacityUtilizationRatio * 100).toFixed(0)}% (d/D={summary.maxCapacityUtilizationRatio.toFixed(2)}) at conduit {summary.criticalConduitId}. Effluent outfall discharge: {summary.totalOutfallDischargeLs} L/s.
+                    Solver mode: {routingMethod}. Max conduit fullness ratio is{' '}
+                    {(summary.maxCapacityUtilizationRatio * 100).toFixed(0)}% (d/D={summary.maxCapacityUtilizationRatio.toFixed(2)}) at conduit {summary.criticalConduitId || 'N/A'}. Effluent outfall discharge: {summary.totalOutfallDischargeLs} L/s.
+                    {dw ? ` 1D Saint-Venant continuity error: ${dw.continuityErrorPercent.toFixed(3)}% (${dw.iterationsCount} Newton iters).` : ''}
                   </p>
                 </div>
               </div>
 
-              {/* Grid Cards */}
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                 {/* 1. Flow Balance */}
                 <div className="p-3.5 rounded-lg bg-[#141416] border border-[#222] space-y-2.5">
@@ -219,7 +235,7 @@ export const WastewaterSimulationResultsModal: React.FC<WastewaterSimulationResu
                       <span className="text-amber-400 font-bold">{summary.totalPeakSanitaryFlowLs} L/s</span>
                     </div>
                     <div className="flex justify-between">
-                      <span className="text-[#888]">Rainfall & Infiltration (I&I):</span>
+                      <span className="text-[#888]">Rainfall &amp; Infiltration (I&amp;I):</span>
                       <span className="text-[#888] font-bold">{summary.totalInflowInfiltrationLs} L/s</span>
                     </div>
                     <div className="flex justify-between pt-1 border-t border-[#222]">
@@ -251,7 +267,7 @@ export const WastewaterSimulationResultsModal: React.FC<WastewaterSimulationResu
                             : 'text-emerald-400'
                         }`}
                       >
-                        {summary.maxCapacityUtilizationRatio.toFixed(2)} ({summary.criticalConduitId})
+                        {summary.maxCapacityUtilizationRatio.toFixed(2)} ({summary.criticalConduitId || 'N/A'})
                       </span>
                     </div>
                     <div className="flex justify-between">
@@ -261,13 +277,13 @@ export const WastewaterSimulationResultsModal: React.FC<WastewaterSimulationResu
                           summary.minVelocityMs < 0.6 ? 'text-amber-400' : 'text-emerald-400'
                         }`}
                       >
-                        {summary.minVelocityMs} m/s ({summary.minVelocityConduitId})
+                        {summary.minVelocityMs} m/s ({summary.minVelocityConduitId || 'N/A'})
                       </span>
                     </div>
                     <div className="flex justify-between">
                       <span className="text-[#888]">Max Flow Velocity:</span>
                       <span className="text-white font-bold">
-                        {summary.maxVelocityMs} m/s ({summary.maxVelocityConduitId})
+                        {summary.maxVelocityMs} m/s ({summary.maxVelocityConduitId || 'N/A'})
                       </span>
                     </div>
                     <div className="flex justify-between">
@@ -291,7 +307,7 @@ export const WastewaterSimulationResultsModal: React.FC<WastewaterSimulationResu
                 <div className="p-3.5 rounded-lg bg-[#141416] border border-[#222] space-y-2.5">
                   <span className="text-[10px] font-tech uppercase font-bold text-amber-400 flex items-center gap-1.5">
                     <Database className="w-3.5 h-3.5" />
-                    <span>Station Energy & Costing</span>
+                    <span>Station Energy &amp; Costing</span>
                   </span>
                   <div className="space-y-1.5 text-[11px]">
                     <div className="flex justify-between">
@@ -299,7 +315,7 @@ export const WastewaterSimulationResultsModal: React.FC<WastewaterSimulationResu
                       <span className="text-white font-bold">{network.pumps.length} units</span>
                     </div>
                     <div className="flex justify-between">
-                      <span className="text-[#888]">Total Power Connected:</span>
+                      <span className="text-[#888]">Active Lifting Power:</span>
                       <span className="text-amber-400 font-bold">{summary.totalPumpingPowerKw} kW</span>
                     </div>
                     <div className="flex justify-between">
@@ -320,21 +336,25 @@ export const WastewaterSimulationResultsModal: React.FC<WastewaterSimulationResu
                 </div>
               </div>
 
-              {/* DEM Elevation Reference Card */}
+              {/* Honest Elevation Provenance Card */}
               <div className="p-3.5 rounded-lg bg-[#141416] border border-[#222] flex items-center justify-between">
                 <div className="flex items-center gap-2.5">
-                  <Mountain className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <Mountain className={`w-4 h-4 shrink-0 ${hasDemSync ? 'text-emerald-400' : 'text-amber-400'}`} />
                   <div>
                     <span className="text-[11px] font-bold text-white font-tech uppercase tracking-wide block">
-                      True Earth DEM Elevation Reference Datum
+                      Elevation Reference Datum
                     </span>
-                    <span className="text-[10px] text-[#888]">
-                      Global Copernicus GLO-30 / SRTM 30m terrain elevations sampled via Open-Meteo elevation service.
-                    </span>
+                    <span className="text-[10px] text-[#888]">{demSourceText}</span>
                   </div>
                 </div>
-                <span className="text-[10px] text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 px-2.5 py-1 rounded font-mono">
-                  GLO-30 Synchronized
+                <span
+                  className={`text-[10px] px-2.5 py-1 rounded font-mono border ${
+                    hasDemSync
+                      ? 'text-emerald-400 bg-emerald-500/10 border-emerald-500/20'
+                      : 'text-[#aaa] bg-[#1b1b1e] border-[#2e2e32]'
+                  }`}
+                >
+                  {hasDemSync ? 'DEM Synchronized' : 'Model Input Datum'}
                 </span>
               </div>
 
@@ -343,37 +363,43 @@ export const WastewaterSimulationResultsModal: React.FC<WastewaterSimulationResu
                 <div className="p-3.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-200 space-y-1.5">
                   <span className="font-bold flex items-center gap-1.5 text-xs text-amber-400 font-tech uppercase tracking-wider">
                     <AlertTriangle className="w-4 h-4" />
-                    <span>Hydraulic & Structural Warnings</span>
+                    <span>Hydraulic &amp; Structural Warnings</span>
                   </span>
                   <ul className="text-[11px] list-disc list-inside space-y-1 opacity-90">
                     {summary.surchargedConduitIds.length > 0 && (
                       <li>
                         <strong>Surcharged Conduits ({summary.surchargedConduitIds.length}):</strong>{' '}
-                        {summary.surchargedConduitIds.join(', ')} exceed full-pipe gravity capacity (d/D &gt; 1.0). Upsizing required.
+                        {summary.surchargedConduitIds.join(', ')} exceed full-pipe gravity capacity (d/D &gt; 1.0).
                       </li>
                     )}
                     {summary.subCleansingConduitIds.length > 0 && (
                       <li>
                         <strong>Sub-Cleansing Velocity ({summary.subCleansingConduitIds.length}):</strong>{' '}
-                        {summary.subCleansingConduitIds.join(', ')} operate below 0.60 m/s minimum self-cleansing threshold. Silt deposition risk.
+                        {summary.subCleansingConduitIds.join(', ')} operate below 0.60 m/s minimum self-cleansing threshold.
                       </li>
                     )}
                     {summary.scourWarningConduitIds.length > 0 && (
                       <li>
                         <strong>High Scour Velocity ({summary.scourWarningConduitIds.length}):</strong>{' '}
-                        {summary.scourWarningConduitIds.join(', ')} exceed 3.0 m/s velocity limit. Install drop manholes or flatten slopes.
+                        {summary.scourWarningConduitIds.join(', ')} exceed 3.0 m/s velocity limit.
                       </li>
                     )}
                     {summary.reverseSlopeConduitIds.length > 0 && (
                       <li>
                         <strong>Reverse Slope Conduits ({summary.reverseSlopeConduitIds.length}):</strong>{' '}
-                        {summary.reverseSlopeConduitIds.join(', ')} have adverse or zero invert grades. Correct upstream/downstream inverts.
+                        {summary.reverseSlopeConduitIds.join(', ')} have adverse or zero invert grades.
                       </li>
                     )}
                     {summary.floodedManholeIds.length > 0 && (
                       <li>
                         <strong>Surface Flooding ({summary.floodedManholeIds.length}):</strong>{' '}
-                        {summary.floodedManholeIds.join(', ')} experience water elevation exceeding ground surface rim.
+                        {summary.floodedManholeIds.join(', ')} exceed ground surface rim elevation.
+                      </li>
+                    )}
+                    {geyserNodes.length > 0 && (
+                      <li>
+                        <strong>Dropshaft Two-Phase Air Geyser Risk ({geyserNodes.length}):</strong>{' '}
+                        {geyserNodes.join(', ')} exhibit elevated compressed air pockets during surcharge.
                       </li>
                     )}
                   </ul>
@@ -389,7 +415,7 @@ export const WastewaterSimulationResultsModal: React.FC<WastewaterSimulationResu
                 <span className="font-tech text-white uppercase font-bold tracking-wider">
                   Gravity Conduit Manning Hydraulic Schedule ({network.conduits.length} pipes)
                 </span>
-                <span className="text-[#888]">Manning Manning-Colebrook Open Channel Flow</span>
+                <span className="text-[#888]">Manning Open-Channel Hydraulics</span>
               </div>
               <div className="overflow-x-auto border border-[#222] rounded-lg">
                 <table className="w-full text-left border-collapse text-[11px]">
@@ -480,9 +506,9 @@ export const WastewaterSimulationResultsModal: React.FC<WastewaterSimulationResu
             <div className="space-y-3">
               <div className="flex items-center justify-between text-xs">
                 <span className="font-tech text-white uppercase font-bold tracking-wider">
-                  Manhole Chamber & Inflow Schedule ({network.manholes.length} structures)
+                  Manhole Chamber &amp; Inflow Schedule ({network.manholes.length} structures)
                 </span>
-                <span className="text-[#888]">Real Earth DEM Ground Elevations</span>
+                <span className="text-[#888]">Datum: {demSourceText}</span>
               </div>
               <div className="overflow-x-auto border border-[#222] rounded-lg">
                 <table className="w-full text-left border-collapse text-[11px]">
@@ -549,13 +575,12 @@ export const WastewaterSimulationResultsModal: React.FC<WastewaterSimulationResu
           {activeTab === 'liftstations' && (
             <div className="space-y-4">
               <span className="font-tech text-white uppercase font-bold tracking-wider text-xs block">
-                Lift Stations, Wet Wells & Sewage Pumps
+                Lift Stations, Wet Wells &amp; Sewage Pumps
               </span>
 
-              {/* Wet Wells */}
               <div className="border border-[#222] rounded-lg overflow-hidden">
                 <div className="p-2.5 bg-[#141416] border-b border-[#222] text-amber-400 font-tech font-bold uppercase text-[11px]">
-                  Wet Well Sump Inflow & Cycling Schedule
+                  Wet Well Sump Inflow &amp; Cycling Schedule
                 </div>
                 <table className="w-full text-left border-collapse text-[11px]">
                   <thead>
@@ -582,15 +607,23 @@ export const WastewaterSimulationResultsModal: React.FC<WastewaterSimulationResu
                           <td className="p-2 text-white font-mono">{w.diameterM}m</td>
                           <td className="p-2 text-sky-400 font-mono">{w.storageVolumeM3} m³</td>
                           <td className="p-2 text-amber-400 font-bold font-mono">{w.inflowLs?.toFixed(2) ?? '-'}</td>
-                          <td className="p-2 text-white font-mono">{cyc?.cycleTimeMinutes ?? '-'} min</td>
-                          <td className="p-2 font-bold text-white font-mono">{cyc?.startsPerHour ?? '-'}</td>
+                          <td className="p-2 text-white font-mono">
+                            {cyc ? `${cyc.cycleTimeMinutes.toFixed(1)} min` : '—'}
+                          </td>
+                          <td className="p-2 font-bold text-white font-mono">
+                            {cyc ? cyc.startsPerHour.toFixed(1) : '—'}
+                          </td>
                           <td className="p-2">
-                            {cyc && cyc.isCyclingAcceptable ? (
+                            {!cyc ? (
+                              <span className="text-[9px] px-1.5 py-0.5 rounded bg-[#222] text-[#888]">
+                                NO ACTIVE PUMP
+                              </span>
+                            ) : cyc.isCyclingAcceptable ? (
                               <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-bold">
                                 COMPLIANT (&le;10/hr)
                               </span>
                             ) : (
-                              <span className="text-[9px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300">
+                              <span className="text-[9px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 font-bold">
                                 RAPID CYCLING
                               </span>
                             )}
@@ -602,10 +635,9 @@ export const WastewaterSimulationResultsModal: React.FC<WastewaterSimulationResu
                 </table>
               </div>
 
-              {/* Pumps */}
               <div className="border border-[#222] rounded-lg overflow-hidden">
                 <div className="p-2.5 bg-[#141416] border-b border-[#222] text-amber-400 font-tech font-bold uppercase text-[11px]">
-                  Sewage Pump Head-Capacity & Operating Duty Points
+                  Sewage Pump Head-Capacity &amp; Operating Duty Points
                 </div>
                 <table className="w-full text-left border-collapse text-[11px]">
                   <thead>
@@ -623,44 +655,214 @@ export const WastewaterSimulationResultsModal: React.FC<WastewaterSimulationResu
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#1e1e20]">
-                    {network.pumps.map((p) => (
-                      <tr key={p.id} className="hover:bg-[#151518]">
-                        <td className="p-2 font-bold text-white">{p.id}</td>
-                        <td className="p-2 text-[#aaa]">{p.startNodeId}</td>
-                        <td className="p-2 text-[#aaa]">{p.endNodeId}</td>
-                        <td className="p-2">
-                          <span
-                            className={`text-[9px] px-1.5 py-0.5 rounded font-bold ${
-                              p.status === 'ON' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-red-500/20 text-red-400'
-                            }`}
-                          >
-                            {p.status === 'ON' ? 'RUNNING' : 'STANDBY'}
-                          </span>
-                        </td>
-                        <td className="p-2 text-white font-mono">{p.ratedDischargeLs}</td>
-                        <td className="p-2 text-white font-mono">{p.dynamicHeadM}m</td>
-                        <td className="p-2 text-emerald-400 font-bold font-mono">{p.operatingFlowLs ?? p.ratedDischargeLs}</td>
-                        <td className="p-2 text-emerald-400 font-bold font-mono">{p.operatingHeadM ?? p.dynamicHeadM}m</td>
-                        <td className="p-2 text-[#aaa] font-mono">{p.efficiencyPercent}%</td>
-                        <td className="p-2 text-amber-400 font-bold font-mono">{p.powerKw ?? '-'} kW</td>
-                      </tr>
-                    ))}
+                    {network.pumps.map((p) => {
+                      const isOn = p.status === 'ON';
+                      const opQ = isOn ? (p.operatingFlowLs ?? p.ratedDischargeLs) : 0;
+                      const opH = isOn ? (p.operatingHeadM ?? p.dynamicHeadM) : 0;
+                      return (
+                        <tr key={p.id} className="hover:bg-[#151518]">
+                          <td className="p-2 font-bold text-white">{p.id}</td>
+                          <td className="p-2 text-[#aaa]">{p.startNodeId}</td>
+                          <td className="p-2 text-[#aaa]">{p.endNodeId}</td>
+                          <td className="p-2">
+                            <span
+                              className={`text-[9px] px-1.5 py-0.5 rounded font-bold ${
+                                isOn ? 'bg-emerald-500/20 text-emerald-400' : 'bg-red-500/20 text-red-400'
+                              }`}
+                            >
+                              {isOn ? 'RUNNING' : 'STANDBY'}
+                            </span>
+                          </td>
+                          <td className="p-2 text-white font-mono">{p.ratedDischargeLs}</td>
+                          <td className="p-2 text-white font-mono">{p.dynamicHeadM}m</td>
+                          <td className={`p-2 font-bold font-mono ${isOn ? 'text-emerald-400' : 'text-[#666]'}`}>
+                            {opQ.toFixed(1)}
+                          </td>
+                          <td className={`p-2 font-bold font-mono ${isOn ? 'text-emerald-400' : 'text-[#666]'}`}>
+                            {opH.toFixed(1)}m
+                          </td>
+                          <td className="p-2 text-[#aaa] font-mono">{p.efficiencyPercent}%</td>
+                          <td className="p-2 text-amber-400 font-bold font-mono">
+                            {(isOn ? p.powerKw ?? 0 : 0).toFixed(2)} kW
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
             </div>
           )}
 
-          {/* TAB 5: AUTO-DESIGN SIZING */}
+          {/* TAB 5: FORCE MAINS & OUTFALLS */}
+          {activeTab === 'forcemains' && (
+            <div className="space-y-4">
+              <div className="border border-[#222] rounded-lg overflow-hidden">
+                <div className="p-2.5 bg-[#141416] border-b border-[#222] text-purple-400 font-tech font-bold uppercase text-[11px]">
+                  Pressurized Force Mains ({network.forceMains.length} mains)
+                </div>
+                <table className="w-full text-left border-collapse text-[11px]">
+                  <thead>
+                    <tr className="bg-[#101012] text-[#888] font-tech uppercase text-[10px] border-b border-[#222]">
+                      <th className="p-2">Force Main ID</th>
+                      <th className="p-2">From → To</th>
+                      <th className="p-2">Dia (mm)</th>
+                      <th className="p-2">Material</th>
+                      <th className="p-2">Length (m)</th>
+                      <th className="p-2">C-Factor</th>
+                      <th className="p-2">Velocity (m/s)</th>
+                      <th className="p-2">Friction Loss (m)</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#1e1e20]">
+                    {network.forceMains.map((fm) => (
+                      <tr key={fm.id} className="hover:bg-[#151518]">
+                        <td className="p-2 font-bold text-white">{fm.id}</td>
+                        <td className="p-2 text-[#aaa]">{fm.startNodeId} → {fm.endNodeId}</td>
+                        <td className="p-2 font-mono text-white">{fm.diameterMm}</td>
+                        <td className="p-2 text-[#aaa]">{fm.material}</td>
+                        <td className="p-2 font-mono text-[#aaa]">{fm.lengthM.toFixed(1)}</td>
+                        <td className="p-2 font-mono text-[#aaa]">{fm.cFactor}</td>
+                        <td className="p-2 font-mono font-bold text-emerald-400">{(fm.velocityMs ?? 0).toFixed(2)}</td>
+                        <td className="p-2 font-mono text-amber-400">{(fm.frictionHeadlossM ?? 0).toFixed(2)} m</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="border border-[#222] rounded-lg overflow-hidden">
+                <div className="p-2.5 bg-[#141416] border-b border-[#222] text-emerald-400 font-tech font-bold uppercase text-[11px]">
+                  Terminal Outfalls ({network.outfalls.length} outfalls)
+                </div>
+                <table className="w-full text-left border-collapse text-[11px]">
+                  <thead>
+                    <tr className="bg-[#101012] text-[#888] font-tech uppercase text-[10px] border-b border-[#222]">
+                      <th className="p-2">Outfall ID</th>
+                      <th className="p-2">Label</th>
+                      <th className="p-2">Invert Elev (m MSL)</th>
+                      <th className="p-2">Receiving TWL (m MSL)</th>
+                      <th className="p-2">Condition</th>
+                      <th className="p-2">Total Effluent Q (L/s)</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#1e1e20]">
+                    {network.outfalls.map((o) => {
+                      const free = o.invertElevation >= o.receivingWaterElevation;
+                      return (
+                        <tr key={o.id} className="hover:bg-[#151518]">
+                          <td className="p-2 font-bold text-white">{o.id}</td>
+                          <td className="p-2 text-[#aaa]">{o.label}</td>
+                          <td className="p-2 font-mono text-amber-400">{o.invertElevation.toFixed(2)}</td>
+                          <td className="p-2 font-mono text-sky-400">{o.receivingWaterElevation.toFixed(2)}</td>
+                          <td className="p-2">
+                            <span
+                              className={`text-[9px] px-1.5 py-0.5 rounded font-bold ${
+                                free ? 'bg-emerald-500/20 text-emerald-300' : 'bg-amber-500/20 text-amber-300'
+                              }`}
+                            >
+                              {free ? 'FREE OUTFALL' : 'SUBMERGED TAILWATER'}
+                            </span>
+                          </td>
+                          <td className="p-2 font-mono font-bold text-emerald-400">
+                            {(o.totalDischargeLs ?? 0).toFixed(2)} L/s
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* TAB 6: DYNAMIC WAVE & GEYSER RESULTS */}
+          {activeTab === 'dynamicwave' && (
+            <div className="space-y-4">
+              {!dw ? (
+                <div className="p-4 rounded-lg bg-[#141416] border border-[#222] text-[#aaa]">
+                  1D Saint-Venant Dynamic Wave results are not available for routing mode{' '}
+                  <strong className="text-white">{routingMethod}</strong>. Select{' '}
+                  <strong className="text-sky-300">Dynamic Wave (1D St-Venant)</strong> on the toolbar and click Compute Hydraulics.
+                </div>
+              ) : (
+                <>
+                  <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                    <div className="p-3 rounded-lg bg-[#141416] border border-[#222]">
+                      <div className="text-[10px] text-[#737373] uppercase">Solver Convergence</div>
+                      <div className={`text-sm font-bold ${dw.converged ? 'text-emerald-400' : 'text-red-400'}`}>
+                        {dw.converged ? 'CONVERGED' : 'DIVERGED'}
+                      </div>
+                      <div className="text-[10px] text-[#888]">{dw.iterationsCount} Newton iterations</div>
+                    </div>
+                    <div className="p-3 rounded-lg bg-[#141416] border border-[#222]">
+                      <div className="text-[10px] text-[#737373] uppercase">Continuity Error</div>
+                      <div className={`text-sm font-bold ${dw.continuityErrorPercent > 2 ? 'text-amber-400' : 'text-emerald-400'}`}>
+                        {dw.continuityErrorPercent.toFixed(4)} %
+                      </div>
+                      <div className="text-[10px] text-[#888]">Unclamped volumetric mass balance</div>
+                    </div>
+                    <div className="p-3 rounded-lg bg-[#141416] border border-[#222]">
+                      <div className="text-[10px] text-[#737373] uppercase">Duration / dt</div>
+                      <div className="text-sm font-bold text-white">{dw.durationSec}s / {dw.dtSec}s</div>
+                      <div className="text-[10px] text-[#888]">{dw.timeSeries.length} logged time points</div>
+                    </div>
+                    <div className="p-3 rounded-lg bg-[#141416] border border-[#222]">
+                      <div className="text-[10px] text-[#737373] uppercase">Geyser Risk Nodes</div>
+                      <div className={`text-sm font-bold ${dw.criticalGeyserManholes.length > 0 ? 'text-pink-400' : 'text-emerald-400'}`}>
+                        {dw.criticalGeyserManholes.length} nodes
+                      </div>
+                      <div className="text-[10px] text-[#888]">
+                        {dw.criticalGeyserManholes.length > 0 ? dw.criticalGeyserManholes.join(', ') : 'None'}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="overflow-x-auto border border-[#222] rounded-lg">
+                    <table className="w-full text-left border-collapse text-[11px]">
+                      <thead>
+                        <tr className="bg-[#141416] text-[#888] font-tech uppercase text-[10px] border-b border-[#222]">
+                          <th className="p-2">Manhole ID</th>
+                          <th className="p-2">Peak HGL (m)</th>
+                          <th className="p-2">Max Depth (m)</th>
+                          <th className="p-2">Surcharged</th>
+                          <th className="p-2">Flooded Vol (m³)</th>
+                          <th className="p-2">Peak Air Press (kPa)</th>
+                          <th className="p-2">Air Entrainment (L/s)</th>
+                          <th className="p-2">Geyser Risk</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#1e1e20]">
+                        {Array.from(dw.manholeResults.values()).map((mr) => (
+                          <tr key={mr.manholeId} className="hover:bg-[#151518]">
+                            <td className="p-2 font-bold text-white">{mr.manholeId}</td>
+                            <td className="p-2 font-mono text-sky-400">{mr.peakHglM.toFixed(3)}</td>
+                            <td className="p-2 font-mono text-white">{mr.maxDepthM.toFixed(3)}</td>
+                            <td className="p-2">{mr.isSurcharged ? 'YES' : 'NO'}</td>
+                            <td className="p-2 font-mono text-red-400">{mr.floodedVolumeM3.toFixed(2)}</td>
+                            <td className="p-2 font-mono text-amber-400">{mr.peakAirPressureKPa.toFixed(2)}</td>
+                            <td className="p-2 font-mono text-[#aaa]">{mr.maxDropshaftAirEntrainmentLs.toFixed(2)}</td>
+                            <td className="p-2 font-bold">{mr.geyserRisk}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+
+          {/* TAB 7: AUTO-DESIGN SIZING */}
           {activeTab === 'autodesign' && (
             <div className="space-y-4">
               <div className="flex items-center justify-between">
                 <div>
                   <span className="font-tech text-white uppercase font-bold tracking-wider text-xs block">
-                    Automated Constraint-Based Gravity Sewer Sizing & Grade Optimization
+                    Automated Constraint-Based Gravity Sewer Sizing &amp; Grade Optimization
                   </span>
                   <span className="text-[11px] text-[#888]">
-                    Standard sizing criteria: Capacity d/D &le; 0.80, Self-cleansing V &ge; 0.60 m/s, Scour V &le; 3.00 m/s, Cover &ge; 1.20m.
+                    Criteria ({designStandard}): {designStandard === 'CPHEEO' ? 'd/D <= 0.67/0.75/0.80' : 'd/D <= 0.80'}, Self-cleansing V &ge; 0.60 m/s, Scour V &le; 3.00 m/s, Cover &ge; 1.20m.
                   </span>
                 </div>
                 {onApplyAutoDesign && (
@@ -723,12 +925,12 @@ export const WastewaterSimulationResultsModal: React.FC<WastewaterSimulationResu
             </div>
           )}
 
-          {/* TAB 6: H2S & CORROSION */}
+          {/* TAB 8: H2S & CORROSION */}
           {activeTab === 'h2s' && (
             <div className="space-y-4">
               <div>
                 <span className="font-tech text-white uppercase font-bold tracking-wider text-xs block">
-                  Pomeroy-Parkhurst Hydrogen Sulfide (H2S) & Concrete Crown Corrosion
+                  Pomeroy-Parkhurst Hydrogen Sulfide (H2S) &amp; Concrete Crown Corrosion
                 </span>
                 <span className="text-[11px] text-[#888]">
                   Predicts dissolved sulfide generation, odor potential, Pomeroy Z-index, and annual concrete crown loss rate (mm/yr).
@@ -780,12 +982,12 @@ export const WastewaterSimulationResultsModal: React.FC<WastewaterSimulationResu
             </div>
           )}
 
-          {/* TAB 7: INFLOW & INFILTRATION */}
+          {/* TAB 9: INFLOW & INFILTRATION */}
           {activeTab === 'rdii' && (
             <div className="space-y-4">
               <div>
                 <span className="font-tech text-white uppercase font-bold tracking-wider text-xs block">
-                  Inflow & Infiltration (I&I) & Groundwater Infiltration (GWI) Analysis
+                  Inflow &amp; Infiltration (I&amp;I) &amp; Groundwater Infiltration (GWI) Analysis
                 </span>
                 <span className="text-[11px] text-[#888]">
                   Separates dry-weather sanitary flow from structural groundwater infiltration and rainfall-derived inflow (RDII).
@@ -835,7 +1037,7 @@ export const WastewaterSimulationResultsModal: React.FC<WastewaterSimulationResu
             </div>
           )}
 
-          {/* TAB 8: 24-HR DIURNAL EPS */}
+          {/* TAB 10: 24-HR DIURNAL EPS */}
           {activeTab === 'eps' && (
             <div className="space-y-4">
               <div>
@@ -843,7 +1045,7 @@ export const WastewaterSimulationResultsModal: React.FC<WastewaterSimulationResu
                   Extended Period Simulation (EPS) 24-Hour Diurnal Dynamic Routing
                 </span>
                 <span className="text-[11px] text-[#888]">
-                  Hour-by-hour dynamic diurnal wastewater generation, conduit capacity utilization, and lift station cycling.
+                  Hour-by-hour diurnal wastewater generation, conduit capacity utilization, and wet well storage balance.
                 </span>
               </div>
 
@@ -915,7 +1117,7 @@ export const WastewaterSimulationResultsModal: React.FC<WastewaterSimulationResu
               <button
                 onClick={onExportInp}
                 className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1c1c1f] hover:bg-[#252528] border border-[#333] text-amber-400 hover:text-amber-300 text-xs font-semibold transition-colors cursor-pointer"
-                title="Export EPA SWMM 5.2 input file (.inp)"
+                title="Export EPA SWMM input file (.inp)"
               >
                 <Download className="w-3.5 h-3.5" />
                 <span>Export SWMM (.inp)</span>

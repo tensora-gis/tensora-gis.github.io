@@ -31,6 +31,11 @@ export const WaterFlexTables: React.FC<WaterFlexTablesProps> = ({
   const [filterText, setFilterText] = useState('');
 
   const filter = filterText.toLowerCase();
+  const csvEsc = (v: unknown) => {
+    const s = String(v ?? '');
+    return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  const valveUnit = (vt: string) => (vt === 'FCV' ? 'L/s' : vt === 'TCV' ? 'K' : vt === 'GPV' ? 'curve' : 'm');
 
   // CSV Exporter for current table
   const handleExportCsv = () => {
@@ -38,45 +43,35 @@ export const WaterFlexTables: React.FC<WaterFlexTablesProps> = ({
     if (activeTab === 'junctions') {
       csv = 'ID,Label,Latitude,Longitude,Elevation(m),BaseDemand(L/s),Head(m),Pressure(m)\n';
       network.junctions.forEach((j) => {
-        csv += `${j.id},${j.label},${j.lat},${j.lng},${j.elevation},${j.baseDemand},${j.head ?? ''},${j.pressure ?? ''}\n`;
+        csv += [j.id, j.label, j.lat, j.lng, j.elevation, j.baseDemand, j.head ?? '', j.pressure ?? ''].map(csvEsc).join(',') + '\n';
       });
     } else if (activeTab === 'pipes') {
-      csv = 'ID,Label,FromNode,ToNode,Length(m),Diameter(mm),Roughness(C),Status,Flow(L/s),Velocity(m/s),Headloss(m/km)\n';
+      csv = 'ID,Label,FromNode,ToNode,Length(m),Diameter(mm),Roughness,Status,Flow(L/s),Velocity(m/s),Headloss(m/km)\n';
       network.pipes.forEach((p) => {
-        csv += `${p.id},${p.label},${p.startNodeId},${p.endNodeId},${p.length},${p.diameter},${p.roughness},${p.status},${p.flow ?? ''},${p.velocity ?? ''},${p.unitHeadloss ?? ''}\n`;
+        csv += [p.id, p.label, p.startNodeId, p.endNodeId, p.length, p.diameter, p.roughness, p.status, p.flow ?? '', p.velocity ?? '', p.unitHeadloss ?? ''].map(csvEsc).join(',') + '\n';
       });
     } else if (activeTab === 'pumps') {
       csv = 'ID,Label,SuctionNode,DischargeNode,Status,DesignFlow(L/s),DesignHead(m),Power(kW),OperatingFlow(L/s),OperatingHead(m)\n';
       network.pumps.forEach((pmp) => {
-        csv += `${pmp.id},${pmp.label},${pmp.startNodeId},${pmp.endNodeId},${pmp.status},${pmp.designFlow},${pmp.designHead},${pmp.powerKw},${pmp.operatingFlow ?? ''},${pmp.operatingHead ?? ''}\n`;
+        csv += [pmp.id, pmp.label, pmp.startNodeId, pmp.endNodeId, pmp.status, pmp.designFlow, pmp.designHead, pmp.operatingPowerKw ?? pmp.powerKw, pmp.operatingFlow ?? '', pmp.operatingHead ?? ''].map(csvEsc).join(',') + '\n';
       });
     } else if (activeTab === 'valves') {
       csv = 'ID,Type,Label,InletNode,OutletNode,Diameter(mm),Setting,Status,Flow(L/s),Headloss(m)\n';
       (network.valves || []).forEach((v) => {
-        csv += `${v.id},${v.valveType},${v.label},${v.startNodeId},${v.endNodeId},${v.diameter || 150},${v.setting},${v.status},${v.flow ?? ''},${v.headloss ?? ''}\n`;
+        csv += [v.id, v.valveType, v.label, v.startNodeId, v.endNodeId, v.diameter || 150, `${v.setting} ${valveUnit(v.valveType)}`, v.status, v.flow ?? '', v.headloss ?? ''].map(csvEsc).join(',') + '\n';
       });
     } else if (activeTab === 'sources') {
-      csv = 'Type,ID,Label,GroundElevation(m),WaterHeadLevel(m),NetSupply(L/s)\n';
+      csv = 'Type,ID,Label,GroundElevation(m),WaterHead(m MSL),Depth(m),NetSupply(L/s)\n';
       network.reservoirs.forEach((r) => {
-        csv += `RESERVOIR,${r.id},${r.label},${r.elevation},${r.totalHead},${r.netFlow ?? ''}\n`;
+        csv += ['RESERVOIR', r.id, r.label, r.elevation, r.totalHead, (r.totalHead - r.elevation).toFixed(2), r.netFlow ?? ''].map(csvEsc).join(',') + '\n';
       });
       network.tanks.forEach((t) => {
-        csv += `TANK,${t.id},${t.label},${t.elevation},${t.initialLevel},${t.netFlow ?? ''}\n`;
+        csv += ['TANK', t.id, t.label, t.elevation, (t.elevation + t.initialLevel).toFixed(2), t.initialLevel, t.netFlow ?? ''].map(csvEsc).join(',') + '\n';
       });
     } else if (activeTab === 'fireflow') {
       csv = 'JunctionID,Label,Elevation(m),BaseDemand(L/s),AvailableFireFlow(L/s),ResidualPressure(m),SystemMinResidual(m),StandardCompliance\n';
-      const ffList = summary?.fireFlowResults || network.junctions.map((j) => ({
-        junctionId: j.id,
-        label: j.label || j.id,
-        elevation: j.elevation,
-        baseDemand: j.baseDemand,
-        availableFireFlowLs: Math.max(10, Math.round(((j.pressure ?? 20) - 15) * 5.5)),
-        residualPressureM: 15.0,
-        systemMinResidualM: 14.2,
-        isAdequate: ((j.pressure ?? 20) - 15) * 5.5 >= 35,
-      }));
-      ffList.forEach((ff) => {
-        csv += `${ff.junctionId},${ff.label},${ff.elevation},${ff.baseDemand},${ff.availableFireFlowLs},${ff.residualPressureM},${ff.systemMinResidualM},${ff.isAdequate ? 'ADEQUATE' : 'DEFICIENT'}\n`;
+      (summary?.fireFlowResults || []).forEach((ff) => {
+        csv += [ff.junctionId, ff.label, ff.elevation, ff.baseDemand, ff.availableFireFlowLs, ff.residualPressureM, ff.systemMinResidualM, ff.isAdequate ? 'ADEQUATE' : 'DEFICIENT'].map(csvEsc).join(',') + '\n';
       });
     } else if (activeTab === 'transient') {
       csv = 'PipeID,Material,Length(m),Diameter(mm),PN(bar),WaveSpeed(m/s),Reflection(s),Velocity(m/s),MaxHead(m),MinHead(m),CavitationRisk,OverpressureRisk\n';
@@ -85,7 +80,7 @@ export const WaterFlexTables: React.FC<WaterFlexTablesProps> = ({
         const refl = ((2 * p.length) / a).toFixed(2);
         const cav = (p.cavitationRisk?.includes('Cavitation') || (p.minTransientPressureBar !== undefined && p.minTransientPressureBar < -0.98)) ? 'YES' : 'NO';
         const over = (p.overpressureRisk?.includes('Rupture') || p.overpressureRisk?.includes('Warning') || (p.maxTransientPressureBar !== undefined && p.maxTransientPressureBar > (p.pressureRatingPnBar || 16))) ? 'YES' : 'NO';
-        csv += `${p.id},${p.material || 'Ductile Iron'},${p.length},${p.diameter},${p.pressureRatingPnBar || 16},${a},${refl},${p.velocity ?? ''},${p.maxTransientHeadM ?? ''},${p.minTransientHeadM ?? ''},${cav},${over}\n`;
+        csv += [p.id, p.material || 'Ductile Iron', p.length, p.diameter, p.pressureRatingPnBar || 16, a, refl, p.velocity ?? '', p.maxTransientHeadM ?? '', p.minTransientHeadM ?? '', cav, over].map(csvEsc).join(',') + '\n';
       });
     }
 
@@ -264,7 +259,7 @@ export const WaterFlexTables: React.FC<WaterFlexTablesProps> = ({
                       {j.pressure ?? '—'}
                     </td>
                     <td className="p-2 text-[#888]">
-                      {j.pressure !== undefined ? (j.pressure * 1.42).toFixed(1) : '—'}
+                      {j.pressure !== undefined ? (j.pressure * 1.42233).toFixed(1) : '—'}
                     </td>
                     <td className="p-2">
                       <span
@@ -273,6 +268,8 @@ export const WaterFlexTables: React.FC<WaterFlexTablesProps> = ({
                             ? 'bg-red-500/20 text-red-400 border border-red-500/30'
                             : j.status === 'low-pressure'
                             ? 'bg-amber-500/20 text-amber-400 border border-amber-500/30'
+                            : j.status === 'high-pressure'
+                            ? 'bg-purple-500/20 text-purple-400 border border-purple-500/30'
                             : 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20'
                         }`}
                       >
@@ -407,7 +404,13 @@ export const WaterFlexTables: React.FC<WaterFlexTablesProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-[#1a1a1a]">
-              {network.pumps.map((pmp) => (
+              {network.pumps
+                .filter(
+                  (pmp) =>
+                    pmp.id.toLowerCase().includes(filter) ||
+                    (pmp.label && pmp.label.toLowerCase().includes(filter))
+                )
+                .map((pmp) => (
                 <tr
                   key={pmp.id}
                   onClick={() => onSelectElement(pmp)}
@@ -438,7 +441,7 @@ export const WaterFlexTables: React.FC<WaterFlexTablesProps> = ({
                   </td>
                   <td className="p-2 text-white">{pmp.designFlow}</td>
                   <td className="p-2 text-white">{pmp.designHead}</td>
-                  <td className="p-2 text-white">{pmp.powerKw}</td>
+                  <td className="p-2 text-white">{pmp.operatingPowerKw ?? pmp.powerKw}</td>
                   <td className="p-2 text-amber-400 font-bold">{pmp.operatingFlow ?? '—'}</td>
                   <td className="p-2 text-amber-400 font-bold">{pmp.operatingHead ?? '—'}</td>
                   <td className="p-2 text-center" onClick={(e) => e.stopPropagation()}>
@@ -474,7 +477,14 @@ export const WaterFlexTables: React.FC<WaterFlexTablesProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-[#1a1a1a]">
-              {(network.valves || []).map((v) => (
+              {(network.valves || [])
+                .filter(
+                  (v) =>
+                    v.id.toLowerCase().includes(filter) ||
+                    v.valveType.toLowerCase().includes(filter) ||
+                    (v.label && v.label.toLowerCase().includes(filter))
+                )
+                .map((v) => (
                 <tr
                   key={v.id}
                   onClick={() => onSelectElement(v)}
@@ -486,23 +496,30 @@ export const WaterFlexTables: React.FC<WaterFlexTablesProps> = ({
                   <td className="p-2 text-[#888]">{v.startNodeId}</td>
                   <td className="p-2 text-[#888]">{v.endNodeId}</td>
                   <td className="p-2 text-white">{v.diameter || 150}</td>
-                  <td className="p-2 text-white font-mono">{v.setting} {v.valveType === 'FCV' ? 'L/s' : 'm'}</td>
+                  <td className="p-2 text-white font-mono">{v.setting} {valveUnit(v.valveType)}</td>
                   <td className="p-2" onClick={(e) => e.stopPropagation()}>
                     <button
                       type="button"
                       onClick={() =>
                         onUpdateElement({
                           ...v,
-                          status: v.status === 'ACTIVE' ? 'CLOSED' : 'ACTIVE',
+                          status:
+                            v.status === 'ACTIVE'
+                              ? 'OPEN'
+                              : v.status === 'OPEN'
+                              ? 'CLOSED'
+                              : 'ACTIVE',
                         })
                       }
                       className={`px-2 py-0.5 rounded text-[10px] font-bold border transition-colors cursor-pointer ${
                         v.status === 'ACTIVE'
                           ? 'bg-cyan-500/20 text-cyan-400 border-cyan-500/40 hover:bg-cyan-500/30'
+                          : v.status === 'OPEN'
+                          ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/40 hover:bg-emerald-500/30'
                           : 'bg-red-500/20 text-red-400 border-red-500/40 hover:bg-red-500/30'
                       }`}
                     >
-                      {v.status === 'ACTIVE' ? 'REGULATING' : 'CLOSED'}
+                      {v.status === 'ACTIVE' ? 'REGULATING' : v.status === 'OPEN' ? 'OPEN BYPASS' : 'CLOSED'}
                     </button>
                   </td>
                   <td className="p-2 text-cyan-400 font-bold">{v.flow ?? '—'}</td>
@@ -529,14 +546,21 @@ export const WaterFlexTables: React.FC<WaterFlexTablesProps> = ({
                 <th className="p-2">Type</th>
                 <th className="p-2">ID</th>
                 <th className="p-2">Label</th>
-                <th className="p-2">Ground Elevation (m)</th>
-                <th className="p-2">Water Head / Level (m)</th>
+                <th className="p-2">Ground Elev (m)</th>
+                <th className="p-2">Surface Head (m MSL)</th>
+                <th className="p-2">Water Depth (m)</th>
                 <th className="p-2">Net Supply (L/s)</th>
                 <th className="p-2 text-center">Action</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#1a1a1a]">
-              {network.reservoirs.map((r) => (
+              {network.reservoirs
+                .filter(
+                  (r) =>
+                    r.id.toLowerCase().includes(filter) ||
+                    (r.label && r.label.toLowerCase().includes(filter))
+                )
+                .map((r) => (
                 <tr
                   key={r.id}
                   onClick={() => onSelectElement(r)}
@@ -546,7 +570,8 @@ export const WaterFlexTables: React.FC<WaterFlexTablesProps> = ({
                   <td className="p-2 text-amber-400 font-bold">{r.id}</td>
                   <td className="p-2 text-[#ccc]">{r.label}</td>
                   <td className="p-2 text-white">{r.elevation}</td>
-                  <td className="p-2 text-white">{r.totalHead}</td>
+                  <td className="p-2 text-white font-bold">{r.totalHead}</td>
+                  <td className="p-2 text-[#aaa]">{(r.totalHead - r.elevation).toFixed(2)}</td>
                   <td className="p-2 text-emerald-400 font-bold">{r.netFlow ?? '—'}</td>
                   <td className="p-2 text-center" onClick={(e) => e.stopPropagation()}>
                     <button
@@ -558,7 +583,13 @@ export const WaterFlexTables: React.FC<WaterFlexTablesProps> = ({
                   </td>
                 </tr>
               ))}
-              {network.tanks.map((t) => (
+              {network.tanks
+                .filter(
+                  (t) =>
+                    t.id.toLowerCase().includes(filter) ||
+                    (t.label && t.label.toLowerCase().includes(filter))
+                )
+                .map((t) => (
                 <tr
                   key={t.id}
                   onClick={() => onSelectElement(t)}
@@ -568,7 +599,8 @@ export const WaterFlexTables: React.FC<WaterFlexTablesProps> = ({
                   <td className="p-2 text-amber-400 font-bold">{t.id}</td>
                   <td className="p-2 text-[#ccc]">{t.label}</td>
                   <td className="p-2 text-white">{t.elevation}</td>
-                  <td className="p-2 text-white">{t.initialLevel}</td>
+                  <td className="p-2 text-white font-bold">{(t.elevation + t.initialLevel).toFixed(2)}</td>
+                  <td className="p-2 text-cyan-300">{t.initialLevel}</td>
                   <td className="p-2 text-emerald-400 font-bold">{t.netFlow ?? '—'}</td>
                   <td className="p-2 text-center" onClick={(e) => e.stopPropagation()}>
                     <button
@@ -586,56 +618,59 @@ export const WaterFlexTables: React.FC<WaterFlexTablesProps> = ({
 
         {/* 6. Fire Flow Analysis Table */}
         {activeTab === 'fireflow' && (
-          <table className="w-full text-left border-collapse">
-            <thead className="bg-[#121212] sticky top-0 border-b border-[#222] text-[10px] text-[#737373] uppercase font-tech">
-              <tr>
-                <th className="p-2">Junction</th>
-                <th className="p-2">Elevation (m MSL)</th>
-                <th className="p-2">Base Demand (L/s)</th>
-                <th className="p-2">Available Fire Flow (L/s)</th>
-                <th className="p-2">Flow (GPM)</th>
-                <th className="p-2">Residual Pressure (m H2O)</th>
-                <th className="p-2">Residual (psi)</th>
-                <th className="p-2">Min System Residual (m)</th>
-                <th className="p-2">Standard Compliance</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[#1a1a1a]">
-              {(summary?.fireFlowResults || network.junctions.map((j) => ({
-                junctionId: j.id,
-                label: j.label || j.id,
-                elevation: j.elevation,
-                baseDemand: j.baseDemand,
-                availableFireFlowLs: Math.max(10, Math.round(((j.pressure ?? 20) - 15) * 5.5)),
-                residualPressureM: 15.0,
-                systemMinResidualM: 14.2,
-                isAdequate: ((j.pressure ?? 20) - 15) * 5.5 >= 35,
-              }))).map((ff) => (
-                <tr
-                  key={ff.junctionId}
-                  className="hover:bg-[#171717] transition-colors"
-                >
-                  <td className="p-2 text-amber-400 font-bold">{ff.junctionId}</td>
-                  <td className="p-2 text-white">{ff.elevation}</td>
-                  <td className="p-2 text-[#ccc]">{ff.baseDemand}</td>
-                  <td className="p-2 text-emerald-400 font-bold">{ff.availableFireFlowLs} L/s</td>
-                  <td className="p-2 text-white font-mono">{Math.round(ff.availableFireFlowLs * 15.85)} gpm</td>
-                  <td className="p-2 text-white">{ff.residualPressureM} m</td>
-                  <td className="p-2 text-white">{(ff.residualPressureM * 1.42).toFixed(1)} psi</td>
-                  <td className="p-2 text-white">{ff.systemMinResidualM} m</td>
-                  <td className="p-2">
-                    <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                      ff.isAdequate
-                        ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/40'
-                        : 'bg-red-500/20 text-red-400 border border-red-500/40'
-                    }`}>
-                      {ff.isAdequate ? 'ADEQUATE' : 'DEFICIENT'}
-                    </span>
-                  </td>
+          summary?.fireFlowResults ? (
+            <table className="w-full text-left border-collapse">
+              <thead className="bg-[#121212] sticky top-0 border-b border-[#222] text-[10px] text-[#737373] uppercase font-tech">
+                <tr>
+                  <th className="p-2">Junction</th>
+                  <th className="p-2">Elevation (m MSL)</th>
+                  <th className="p-2">Base Demand (L/s)</th>
+                  <th className="p-2">Available Fire Flow (L/s)</th>
+                  <th className="p-2">Flow (GPM)</th>
+                  <th className="p-2">Residual Pressure (m H2O)</th>
+                  <th className="p-2">Residual (psi)</th>
+                  <th className="p-2">Min System Residual (m)</th>
+                  <th className="p-2">Standard Compliance</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y divide-[#1a1a1a]">
+                {summary.fireFlowResults
+                  .filter(
+                    (ff) =>
+                      ff.junctionId.toLowerCase().includes(filter) ||
+                      (ff.label && ff.label.toLowerCase().includes(filter))
+                  )
+                  .map((ff) => (
+                  <tr
+                    key={ff.junctionId}
+                    className="hover:bg-[#171717] transition-colors"
+                  >
+                    <td className="p-2 text-amber-400 font-bold">{ff.junctionId}</td>
+                    <td className="p-2 text-white">{ff.elevation}</td>
+                    <td className="p-2 text-[#ccc]">{ff.baseDemand}</td>
+                    <td className="p-2 text-emerald-400 font-bold">{ff.availableFireFlowLs} L/s</td>
+                    <td className="p-2 text-white font-mono">{Math.round(ff.availableFireFlowLs * 15.8503)} gpm</td>
+                    <td className="p-2 text-white">{ff.residualPressureM} m</td>
+                    <td className="p-2 text-white">{(ff.residualPressureM * 1.42233).toFixed(1)} psi</td>
+                    <td className="p-2 text-white">{ff.systemMinResidualM} m</td>
+                    <td className="p-2">
+                      <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                        ff.isAdequate
+                          ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/40'
+                          : 'bg-red-500/20 text-red-400 border border-red-500/40'
+                      }`}>
+                        {ff.isAdequate ? 'ADEQUATE' : 'DEFICIENT'}
+                      </span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          ) : (
+            <div className="h-full flex items-center justify-center text-[#777] text-xs font-mono">
+              Click Compute Hydraulics to execute GGA Fire Flow capacity analysis.
+            </div>
+          )
         )}
 
         {/* 7. Surge & Water Hammer Table */}

@@ -68,6 +68,14 @@ fn updateTurbulenceAlgebraic(@builtin(global_invocation_id) global_id: vec3<u32>
     eps[idx] = max(eps[idx], epsEq * 0.1);
     let rawNuT = params.cMu * (k[idx] * k[idx]) / max(eps[idx], 1.0e-5);
     nuT[idx] = min(rawNuT, params.eddyViscosityCap);
+  } else if (params.modelType == 3u) {
+    // k-omega SST equilibrium baseline & Wilcox/Menter viscosity bound
+    let kEq = (uStar * uStar) / sqrt(params.cMu);
+    let omegaEq = uStar / (sqrt(params.cMu) * params.kappa * max(h, 0.01));
+    k[idx] = max(k[idx], kEq * 0.1);
+    eps[idx] = max(eps[idx], max(omegaEq * 0.1, 0.01));
+    let rawNuT = k[idx] / max(eps[idx], 1.0e-4);
+    nuT[idx] = min(rawNuT, params.eddyViscosityCap);
   } else {
     nuT[idx] = 0.0;
   }

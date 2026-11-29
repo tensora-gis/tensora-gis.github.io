@@ -5,6 +5,8 @@
  * simulation parameters, and real terrain DEM elevation references.
  */
 
+import type { MocTransientResult } from '../utils/mocTransientSolver';
+
 export type ElementType = 'junction' | 'pipe' | 'reservoir' | 'tank' | 'pump' | 'valve';
 
 export interface BaseElement {
@@ -131,10 +133,16 @@ export interface WaterPump extends BaseElement {
   powerKw: number;
   /** Speed multiplier (1.0 = nominal speed) */
   speed: number;
+  /** Referenced EPANET pump curve ID if using HEAD curve */
+  curveId?: string;
+  /** Explicit pump curve points (flow L/s, head m) */
+  curvePoints?: { flow: number; head: number }[];
 
   // Simulation results
   operatingFlow?: number;
   operatingHead?: number;
+  /** Computed hydraulic shaft/wire power (kW) at operating duty point */
+  operatingPowerKw?: number;
   energyConsumptionKwh?: number;
 }
 
@@ -168,7 +176,7 @@ export interface WaterDistributionNetwork {
   name: string;
   description?: string;
   units: 'SI'; // SI: Flow L/s, Diameter mm, Length m, Head m, Pressure m H2O
-  headlossFormula: 'H-W'; // Hazen-Williams
+  headlossFormula: 'H-W' | 'D-W' | 'C-M';
   junctions: WaterJunction[];
   reservoirs: WaterReservoir[];
   tanks: WaterTank[];
@@ -177,6 +185,8 @@ export interface WaterDistributionNetwork {
   valves: WaterValve[];
   /** Diurnal demand patterns */
   patterns?: { id: string; multipliers: number[] }[];
+  /** EPANET pump / headloss / volume curves */
+  curves?: { id: string; points: { flow: number; head: number }[] }[];
 }
 
 export interface HourlySimulationPoint {
@@ -188,6 +198,11 @@ export interface HourlySimulationPoint {
   maxPressureM: number;
   tankWaterLevels: Record<string, number>; // tankId -> level in meters
   pumpFlows: Record<string, number>; // pumpId -> operating flow L/s
+  nodeHeads?: Record<string, number>;
+  nodePressures?: Record<string, number>;
+  pipeFlows?: Record<string, number>;
+  pipeVelocities?: Record<string, number>;
+  tankHeads?: Record<string, number>;
 }
 
 export interface FireFlowResult {
@@ -269,7 +284,7 @@ export interface TransientSimulationSummary {
   pipeResults: TransientPipeResult[];
   timeHistory: TransientTimeHistoryPoint[];
   protectionDevices: TransientProtectionDevice[];
-  mocResult?: any;
+  mocResult?: MocTransientResult;
 }
 
 export interface SimulationSummary {

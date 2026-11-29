@@ -30,12 +30,15 @@ export function computeEmpiricalHydraulicGeometry(
   } = {}
 ): EmpiricalGeometry {
   const Q = Math.max(0.1, dischargeM3s);
-  const c = coefficients.depthCoeffC || 0.27;
-  const d = coefficients.depthExpD || 0.39;
-  const sideSlopeHtoV = coefficients.sideSlopeHtoV || 1.5;
+  const c = coefficients.depthCoeffC ?? 0.27;
+  const d = coefficients.depthExpD ?? 0.39;
+  const sideSlopeHtoV = coefficients.sideSlopeHtoV ?? 1.5;
 
-  // 1. River width from GRWL if known, otherwise empirical power law
-  const widthM = knownWidthM && knownWidthM > 5 ? knownWidthM : Math.max(6.0, 7.2 * Math.pow(Q, 0.5));
+  // 1. River width from GRWL if known (> 0 m), otherwise empirical power law
+  const widthM =
+    knownWidthM !== undefined && Number.isFinite(knownWidthM) && knownWidthM > 0
+      ? knownWidthM
+      : Math.max(6.0, 7.2 * Math.pow(Q, 0.5));
 
   // 2. Active channel depth (h ∝ Q^0.4)
   const depthM = Math.max(0.8, c * Math.pow(Q, d));

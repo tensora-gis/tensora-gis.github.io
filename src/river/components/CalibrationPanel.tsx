@@ -20,6 +20,7 @@ interface CalibrationPanelProps {
   hydro: HydrodynamicsState;
   swotObs?: SwotRiverObservation | null;
   onApplyCalibratedManningN: (calibratedN: number) => void;
+  onCalibrationResult?: (result: SwotCalibrationResult) => void;
 }
 
 export const CalibrationPanel: React.FC<CalibrationPanelProps> = ({
@@ -29,8 +30,13 @@ export const CalibrationPanel: React.FC<CalibrationPanelProps> = ({
   hydro,
   swotObs,
   onApplyCalibratedManningN,
+  onCalibrationResult,
 }) => {
   const [result, setResult] = useState<SwotCalibrationResult | null>(null);
+
+  useEffect(() => {
+    setResult(null);
+  }, [mesh.cells.length, mesh.reachLengthM, swotObs?.observedWseM, swotObs?.satellitePassDate]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -50,6 +56,7 @@ export const CalibrationPanel: React.FC<CalibrationPanelProps> = ({
     if (!swotObs) return;
     const res = evaluateSwotCalibration(mesh, hydro, swotObs);
     setResult(res);
+    onCalibrationResult?.(res);
   };
 
   const handleApply = () => {
@@ -127,7 +134,7 @@ export const CalibrationPanel: React.FC<CalibrationPanelProps> = ({
                   </span>
                 </div>
 
-                <div className="grid grid-cols-2 gap-2 text-[11px] pt-1">
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-[11px] pt-1">
                   <div>
                     <span className="text-slate-400 block">WSE Root-Mean-Square Error:</span>
                     <strong className="text-slate-200">{result.wseRmseM.toFixed(3)} m</strong>
@@ -136,6 +143,12 @@ export const CalibrationPanel: React.FC<CalibrationPanelProps> = ({
                     <span className="text-slate-400 block">Elevation Offset:</span>
                     <strong className={result.differenceM > 0 ? 'text-amber-300' : 'text-cyan-300'}>
                       {result.differenceM > 0 ? '+' : ''}{result.differenceM.toFixed(3)} m
+                    </strong>
+                  </div>
+                  <div>
+                    <span className="text-slate-400 block">Nash-Sutcliffe (NSE):</span>
+                    <strong className="text-slate-200">
+                      {result.nse !== null && Number.isFinite(result.nse) ? result.nse.toFixed(3) : 'N/A (constant pass)'}
                     </strong>
                   </div>
                   <div>

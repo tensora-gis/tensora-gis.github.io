@@ -120,7 +120,7 @@ export async function delineateCatchment(
   const targetChainageFormatted = chainageLabel || formatChainageNumber(targetChainage);
 
   let scopeM = SCOPE_LADDER[0];
-  let expanded = false;
+  let bestScopeM = SCOPE_LADDER[0];
   let best: {
     sampled: Awaited<ReturnType<typeof sampleScope>>;
     result: DelineationResult;
@@ -156,19 +156,16 @@ export async function delineateCatchment(
         corridorStartChainage,
       });
 
-      // Record the scope actually used before deciding whether to stop. Setting
-      // this only on the failure path left the flag false whenever the wider
-      // search succeeded, so the report claimed a 500 m scope at 2,000 m.
-      if (candidateScope !== SCOPE_LADDER[0]) expanded = true;
-
-      // Keep the first result that meets the design rule.
       if (result.reliefM >= MIN_REQUIRED_DROP_M) {
         best = { sampled, result };
+        bestScopeM = candidateScope;
         break;
       }
 
-      // Otherwise remember it in case nothing better is found, and widen.
-      if (!best) best = { sampled, result };
+      if (!best || result.reliefM > best.result.reliefM) {
+        best = { sampled, result };
+        bestScopeM = candidateScope;
+      }
     } catch (err) {
       lastError =
         err instanceof DemUnavailableError
@@ -177,10 +174,12 @@ export async function delineateCatchment(
     }
   }
 
+  const effectiveScopeM = best ? bestScopeM : scopeM;
+  const expanded = effectiveScopeM !== SCOPE_LADDER[0];
   const scopeNote =
-    scopeM === SCOPE_LADDER[0]
-      ? `Analysed over a ${scopeM} m scope.`
-      : `Analysed over a ${scopeM} m scope, widened from ${SCOPE_LADDER[0]} m because the smaller scope did not yield a catchment with at least ${MIN_REQUIRED_DROP_M} m of drop.`;
+    effectiveScopeM === SCOPE_LADDER[0]
+      ? `Analysed over a ${effectiveScopeM} m scope.`
+      : `Analysed over a ${effectiveScopeM} m scope, widened from ${SCOPE_LADDER[0]} m because the smaller scope did not yield a catchment with at least ${MIN_REQUIRED_DROP_M} m of drop.`;
 
   if (!best) {
     return {
@@ -190,7 +189,7 @@ export async function delineateCatchment(
         targetChainageFormatted,
         latitudeDD: lat,
         longitudeDD: lng,
-        scopeAppliedM: Math.min(scopeM, 2000) as AnalysisScopeM,
+        scopeAppliedM: Math.min(effectiveScopeM, 2000) as AnalysisScopeM,
         scopeExpandedDueToFlatRelief: expanded,
         demCoverage: lastCoverage,
         message:
@@ -200,21 +199,9 @@ export async function delineateCatchment(
     };
   }
 
-  const { result } = best;
+  const { result, sampled: bestSampled } = best;
 
-  // --- Derived hydraulic metrics (measured, then reported) ----------------
-  const streamLengthM = result.streamLengthKm * 1000;
-  const streamSlopePercent =
-    streamLengthM > 0
-      ? Math.round(((result.reliefM / streamLengthM) * 100) * 100) / 100
-      : null;
-
-  const L = Math.max(0.05, result.streamLengthKm);
-  const H = Math.max(0.1, result.reliefM);
-  const timeOfConcentrationHours = Math.round(Math.pow((0.87 * Math.pow(L, 3)) / H, 0.385) * 100) / 100;
-
-  // The invert is the surveyed level when one was supplied, otherwise the
-  // measured drainage invert at the crossing.
+  // --- Derived hydraulic metrics (measured, invert resolved BEFORE slope & tc) ---
   let originElevationM = result.originElevationM;
   let elevationOriginKind: HydrologyReport['elevationOriginKind'] = 'dem';
   if (typeof surveyElevation === 'number' && isFinite(surveyElevation)) {
@@ -225,9 +212,20 @@ export async function delineateCatchment(
   const reliefFromChosenOrigin = Math.round((result.highestContourM - originElevationM) * 10) / 10;
   const finalMeetsThreshold = reliefFromChosenOrigin >= MIN_REQUIRED_DROP_M;
 
+  const streamLengthM = result.streamLengthKm * 1000;
+  const effectiveDropForSlope = Math.max(0.0, reliefFromChosenOrigin);
+  const streamSlopePercent =
+    streamLengthM > 0
+      ? Math.round(((effectiveDropForSlope / streamLengthM) * 100) * 100) / 100
+      : null;
+
+  const L = Math.max(0.05, result.streamLengthKm);
+  const H = Math.max(0.1, effectiveDropForSlope);
+  const timeOfConcentrationHours = Math.round(Math.pow((0.87 * Math.pow(L, 3)) / H, 0.385) * 100) / 100;
+
   const crossVerifyGoogleEarthUrl =
     `https://earth.google.com/web/@${lat.toFixed(6)},${lng.toFixed(6)},${originElevationM.toFixed(1)}a,` +
-    `${Math.max(400, Math.round(scopeM * 2))}d,35y,0h,0t,0r`;
+    `${Math.max(400, Math.round(effectiveScopeM * 2))}d,35y,0h,0t,0r`;
 
   const arrivalSide =
     result.flowArrivalBearingDeg === null
@@ -248,9 +246,10 @@ export async function delineateCatchment(
     highestContourM: result.highestContourM,
 
     elevationDropM: reliefFromChosenOrigin,
-    scopeAppliedM: Math.min(scopeM, 2000) as AnalysisScopeM,
+    scopeAppliedM: Math.min(effectiveScopeM, 2000) as AnalysisScopeM,
     scopeExpandedDueToFlatRelief: expanded,
-    reliefWithinScopeM: result.reliefM,
+    reliefWithinScopeM:
+      bestSampled.reliefM !== null ? Math.round(bestSampled.reliefM * 10) / 10 : Math.round(result.reliefM * 10) / 10,
     meetsReliefThreshold: finalMeetsThreshold,
 
     streamCoordinates: result.streamPath,
@@ -258,6 +257,8 @@ export async function delineateCatchment(
     tributaryPaths: result.tributaryPaths,
     contours: result.contours.map((c) => ({ elevation: c.elevationM, coordinates: c.coordinates })),
     elevationProfile: result.elevationProfile,
+    hypsometryBands: result.hypsometryBands,
+    corridorCrossSection: result.corridorCrossSection,
 
     elevationSource: describeProviders(providerLabels),
     elevationOriginKind,
@@ -286,7 +287,7 @@ export async function delineateCatchment(
       `(${elevationOriginKind === 'survey' ? 'survey sheet' : 'measured drainage invert'}); ` +
       `highest ground in the catchment ${result.highestContourM} m MSL; drop ${reliefFromChosenOrigin} m ` +
       `(${finalMeetsThreshold ? 'meets' : 'does NOT meet'} the ${MIN_REQUIRED_DROP_M} m rule). ` +
-      `The head of the watercourse is the highest ground within 1,000 m that drains here, ` +
+      `The head of the watercourse is the divide start within the ${effectiveScopeM.toLocaleString()} m scope that drains here, ` +
       `${result.headDistanceM} m away at ${result.streamHeadElevationM} m MSL.${arrivalSide}`,
   };
 
@@ -318,15 +319,30 @@ export interface CatchmentHydrographOptions {
   culvert?: CulvertBarrelsDefinition;
 }
 
+import { destinationPoint } from './geoUtils';
+
+export interface OverlandPondingCellSnapshot {
+  lat: number;
+  lng: number;
+  depthM: number;
+  wseM: number;
+  bedElevM: number;
+  cellSizeM: number;
+}
+
 export interface CatchmentHydrographResult {
   peakDischargeM3s: number;
   timeToPeakMinutes: number;
   maxHeadwaterElevM: number;
+  maxPondingDepthM: number;
+  culvertDiameterM: number;
+  maxHwdRatio: number;
   governingRegime: 'inlet-control' | 'outlet-control';
   totalRainfallVolumeM3: number;
   totalInfiltrationVolumeM3: number;
   totalCulvertDischargedVolumeM3: number;
   massConservationErrorPct: number;
+  pondingCells: OverlandPondingCellSnapshot[];
   timeSeries: {
     timeMinutes: number;
     rainfallIntensityMmPerHour: number;
@@ -344,14 +360,15 @@ export function simulateCatchmentHydrographAndCulvertRating(
   report: HydrologyReport,
   options: CatchmentHydrographOptions
 ): CatchmentHydrographResult {
-  const soilType: UsdaSoilTexture = options.soilTexture || 'Sandy Loam';
+  const soilType: UsdaSoilTexture = options.soilTexture ?? 'Sandy Loam';
   const soil = USDA_SOIL_TEXTURE_PARAMETERS[soilType];
 
-  const slopeMPerM = Math.max(0.002, (report.elevationDropM / Math.max(10, report.lengthOfStreamKm * 1000)));
+  const streamLenM = Math.max(10.0, report.lengthOfStreamKm * 1000.0);
+  const slopeMPerM = Math.max(0.002, Math.max(0.1, report.elevationDropM) / streamLenM);
   const originElev = report.levelStreamOriginM;
-  const highestElev = report.highestContourM;
+  const highestElev = Math.max(originElev + 0.5, report.highestContourM);
 
-  const culvert: CulvertBarrelsDefinition = options.culvert || {
+  const culvert: CulvertBarrelsDefinition = options.culvert ?? {
     shape: 'circular',
     material: 'concrete-pipe',
     diameterM: 1.2,
@@ -361,34 +378,69 @@ export function simulateCatchmentHydrographAndCulvertRating(
     invertInletElevM: originElev,
     invertOutletElevM: originElev - 24.0 * slopeMPerM,
   };
+  const barrelD = culvert.shape === 'circular' ? (culvert.diameterM ?? 1.2) : (culvert.riseM ?? 1.2);
 
-  // Build a synthetic 15x15 representative overland catchment grid
+  // Build 15x15 overland watershed grid aligned with measured flow arrival bearing and DEM relief profile
   const nx = 15;
   const ny = 15;
-  const dxM = Math.max(10.0, Math.sqrt((report.catchmentAreaKm2 * 1e6) / (nx * ny)));
+  const catchmentAreaM2 = Math.max(900.0, report.catchmentAreaKm2 * 1e6);
+  const dxM = Math.max(10.0, Math.sqrt(catchmentAreaM2 / (nx * ny)));
   const dyM = dxM;
+  const halfCols = Math.floor(nx / 2);
 
   const bedElevation = new Float32Array(nx * ny);
   const manningN = new Float32Array(nx * ny);
   const soilParams: GreenAmptSoilParameters[] = [];
   const initialMoisture = new Float32Array(nx * ny);
 
-  // Set slope towards center-bottom cell (culvert inlet)
-  const culvertCellIdx = Math.floor(nx / 2); // Center of bottom row
-  const inletElev = originElev;
+  const culvertCellIdx = halfCols; // Center of downstream row (j = 0)
+  const upstreamBearing =
+    typeof report.flowArrivalBearingDeg === 'number' && isFinite(report.flowArrivalBearingDeg)
+      ? report.flowArrivalBearingDeg
+      : ((report.flowDirectionDeg ?? 0) - 90 + 360) % 360;
+  const lateralBearing = (upstreamBearing + 90) % 360;
+
+  // Map profile elevations along channel axis j = 0..ny-1 if available
+  const prof = report.elevationProfile;
+  const sampleAxisElev = (fracAlong: number): number => {
+    if (prof && prof.length >= 2) {
+      // elevationProfile goes divide (index 0) -> outlet (index end)
+      const tFromDivide = Math.max(0, Math.min(1, 1 - fracAlong));
+      const fIdx = tFromDivide * (prof.length - 1);
+      const i0 = Math.floor(fIdx);
+      const i1 = Math.min(prof.length - 1, i0 + 1);
+      const w = fIdx - i0;
+      const e = (1 - w) * prof[i0].elevationM + w * prof[i1].elevationM;
+      return Math.max(originElev, e);
+    }
+    return originElev + fracAlong * (highestElev - originElev);
+  };
+
+  const cellCoords: [number, number][] = new Array(nx * ny);
+  const lateralSlope = Math.max(0.015, Math.min(0.08, slopeMPerM * 1.5));
 
   for (let j = 0; j < ny; j++) {
+    const fracAlong = j / Math.max(1, ny - 1);
+    const axisElev = sampleAxisElev(fracAlong);
+    const distUpM = j * dyM;
+    const axisPt = destinationPoint(report.latitudeDD, report.longitudeDD, distUpM, upstreamBearing);
+
     for (let i = 0; i < nx; i++) {
       const idx = j * nx + i;
-      const distFromInlet = Math.hypot(i - (nx / 2), j);
-      const maxDist = Math.hypot(nx / 2, ny);
-      const frac = distFromInlet / maxDist;
-      bedElevation[idx] = inletElev + frac * Math.max(2.0, highestElev - inletElev);
+      const lateralOffsetM = (i - halfCols) * dxM;
+      cellCoords[idx] =
+        Math.abs(lateralOffsetM) > 0.1
+          ? destinationPoint(axisPt[0], axisPt[1], lateralOffsetM, lateralBearing)
+          : axisPt;
+
+      // V-shaped catchment valley draining into centerline axis and down to culvert toe (j = 0, i = halfCols)
+      bedElevation[idx] = axisElev + Math.abs(lateralOffsetM) * lateralSlope;
       manningN[idx] = soil.overlandManningN;
       soilParams.push(soil);
       initialMoisture[idx] = soil.residualThetaR + 0.1 * (soil.porosityThetaS - soil.residualThetaR);
     }
   }
+  bedElevation[culvertCellIdx] = originElev;
 
   const grid: OverlandGridDefinition = {
     nx,
@@ -408,64 +460,97 @@ export function simulateCatchmentHydrographAndCulvertRating(
 
   let state = createInitialOverlandState(grid);
 
-  const durationSec = options.stormDurationHours * 3600.0;
+  const durationSec = Math.max(300.0, options.stormDurationHours * 3600.0);
   const simStepSec = 30.0;
   const numSteps = Math.ceil(durationSec / simStepSec);
 
   let peakQ = 0.0;
   let timeToPeakSec = 0.0;
   let maxHW = culvert.invertInletElevM;
+  let maxPondingDepthM = 0.0;
   let governingRegime: 'inlet-control' | 'outlet-control' = 'inlet-control';
+  let peakDepthSnapshot = new Float32Array(state.depthM);
+  let peakWseSnapshot = new Float32Array(state.wseM);
+  let prevCumCulvertVol = 0.0;
 
   const timeSeries: CatchmentHydrographResult['timeSeries'] = [];
 
   for (let step = 0; step < numSteps; step++) {
     const t = step * simStepSec;
-    // Triangular hyetograph peaking at 35% storm duration
     const peakTimeSec = 0.35 * durationSec;
     let rainIntensity: number;
     if (t <= peakTimeSec) {
       rainIntensity = options.peakRainfallIntensityMmPerHour * (t / Math.max(1, peakTimeSec));
     } else {
-      rainIntensity = Math.max(0.0, options.peakRainfallIntensityMmPerHour * (1.0 - (t - peakTimeSec) / (durationSec - peakTimeSec)));
+      rainIntensity = Math.max(
+        0.0,
+        options.peakRainfallIntensityMmPerHour * (1.0 - (t - peakTimeSec) / Math.max(1, durationSec - peakTimeSec))
+      );
     }
 
     state = stepOverlandDiffusiveSimulation(grid, state, rainIntensity, simStepSec);
 
+    const stepCulvertQ = Math.max(0.0, (state.cumulativeCulvertDischargeM3 - prevCumCulvertVol) / simStepSec);
+    prevCumCulvertVol = state.cumulativeCulvertDischargeM3;
+
     const culvertDepth = state.depthM[culvertCellIdx];
     const headwaterElev = bedElevation[culvertCellIdx] + culvertDepth;
-    const rating = solveCulvertRating(culvert, Math.max(1e-4, (state.cumulativeCulvertDischargeM3 - (timeSeries.length > 0 ? timeSeries[timeSeries.length - 1].culvertDischargeM3s * simStepSec : 0)) / simStepSec), 0.3);
-
     const instantaneousQ = solveCulvertDischargeForHeadwater(culvert, headwaterElev, 0.3);
+    const evalQ = Math.max(instantaneousQ, stepCulvertQ);
+    const rating = solveCulvertRating(culvert, evalQ, 0.3);
 
-    if (instantaneousQ > peakQ) {
-      peakQ = instantaneousQ;
-      timeToPeakSec = t;
+    if (evalQ >= peakQ) {
+      peakQ = evalQ;
+      timeToPeakSec = state.timeSec;
       maxHW = headwaterElev;
+      maxPondingDepthM = culvertDepth;
       governingRegime = rating.governingRegime;
+      peakDepthSnapshot = new Float32Array(state.depthM);
+      peakWseSnapshot = new Float32Array(state.wseM);
     }
 
     // Sample every 2 minutes for output timeseries
     if (step % 4 === 0) {
       timeSeries.push({
-        timeMinutes: Math.round(t / 60.0),
+        timeMinutes: Math.round(state.timeSec / 60.0),
         rainfallIntensityMmPerHour: Math.round(rainIntensity * 10) / 10,
-        culvertDischargeM3s: Math.round(instantaneousQ * 1000) / 1000,
+        culvertDischargeM3s: Math.round(evalQ * 1000) / 1000,
         headwaterElevM: Math.round(headwaterElev * 100) / 100,
         pondingDepthM: Math.round(culvertDepth * 100) / 100,
       });
     }
   }
 
+  const pondingCells: OverlandPondingCellSnapshot[] = [];
+  for (let idx = 0; idx < nx * ny; idx++) {
+    const d = peakDepthSnapshot[idx];
+    if (d >= 0.005) {
+      pondingCells.push({
+        lat: cellCoords[idx][0],
+        lng: cellCoords[idx][1],
+        depthM: Math.round(d * 1000) / 1000,
+        wseM: Math.round(peakWseSnapshot[idx] * 1000) / 1000,
+        bedElevM: Math.round(bedElevation[idx] * 1000) / 1000,
+        cellSizeM: Math.round(dxM * 10) / 10,
+      });
+    }
+  }
+
+  const maxHwdRatio = Math.max(0.0, (maxHW - culvert.invertInletElevM) / Math.max(0.1, barrelD));
+
   return {
     peakDischargeM3s: peakQ,
     timeToPeakMinutes: Math.round(timeToPeakSec / 60.0),
     maxHeadwaterElevM: maxHW,
+    maxPondingDepthM,
+    culvertDiameterM: barrelD,
+    maxHwdRatio,
     governingRegime,
     totalRainfallVolumeM3: state.cumulativeRainfallVolumeM3,
     totalInfiltrationVolumeM3: state.cumulativeInfiltratedVolumeM3,
     totalCulvertDischargedVolumeM3: state.cumulativeCulvertDischargeM3,
     massConservationErrorPct: state.massConservationErrorPct,
+    pondingCells,
     timeSeries,
   };
 }

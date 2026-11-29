@@ -117,8 +117,8 @@ async function run() {
   // Check that spurious velocity remains virtually zero
   const maxSpuriousVel = Math.max(...Array.from(state.hydro.velocityMag));
   console.log('✓ Lake-at-Rest C-Property: Max spurious velocity =', maxSpuriousVel.toExponential(4), 'm/s');
-  if (maxSpuriousVel > 0.05) {
-    throw new Error(`Well-balanced property violated: spurious velocity ${maxSpuriousVel} > 0.05 m/s`);
+  if (maxSpuriousVel > 1e-5) {
+    throw new Error(`Well-balanced property violated: spurious velocity ${maxSpuriousVel} > 1e-5 m/s`);
   }
 
   // 6. Active flow discharge step test

@@ -111,6 +111,14 @@ function evaluateLine(
       description: `Permeable wall (k=${line.permeability})`,
     };
   }
+  if (Math.abs(etaA - etaB) <= 1e-5) {
+    return {
+      blocked: false,
+      effectiveCrestElevationM: line.crestElevationM,
+      overrideDischargeM3s: 0,
+      description: `Wall submerged at zero head differential (${maxEta.toFixed(2)}m)`,
+    };
+  }
   const headAboveCrest = maxEta - line.crestElevationM;
   const cd = 1.65;
   const qOver = cd * faceLength * Math.pow(Math.max(0, headAboveCrest), 1.5);
@@ -144,6 +152,14 @@ function evaluatePolygon(
       blocked: false,
       effectiveCrestElevationM: crest,
       description: `Permeable polygon structure`,
+    };
+  }
+  if (Math.abs(etaA - etaB) <= 1e-5) {
+    return {
+      blocked: false,
+      effectiveCrestElevationM: crest,
+      overrideDischargeM3s: 0,
+      description: `Polygon submerged at zero head differential (${maxEta.toFixed(2)}m)`,
     };
   }
   const headAbove = maxEta - crest;
@@ -196,6 +212,14 @@ function evaluateLevee(
   const headwater = Math.max(etaA, etaB);
   const tailwater = Math.min(etaA, etaB);
   const headAboveCrest = headwater - levee.crestElevationM;
+  if (headwater - tailwater <= 1e-5) {
+    return {
+      blocked: false,
+      effectiveCrestElevationM: levee.crestElevationM,
+      overrideDischargeM3s: 0,
+      description: `Levee submerged at zero head differential (${headwater.toFixed(2)}m)`,
+    };
+  }
 
   let submergenceCoeff = 1.0;
   if (tailwater > levee.crestElevationM) {
@@ -204,7 +228,7 @@ function evaluateLevee(
     if (submRatio > 0 && submRatio < 1) {
       submergenceCoeff = Math.pow(1 - Math.pow(submRatio, 1.5), 0.385);
     } else if (submRatio >= 1) {
-      submergenceCoeff = 0.05;
+      submergenceCoeff = 0.0;
     }
   }
 
@@ -242,13 +266,24 @@ function evaluateWeir(
     };
   }
 
+  if (headwater - tailwater <= 1e-5) {
+    return {
+      blocked: false,
+      effectiveCrestElevationM: weir.crestElevationM,
+      overrideDischargeM3s: 0,
+      description: `${weir.weirType} weir submerged at zero head differential (${headwater.toFixed(2)}m)`,
+    };
+  }
+
   const H1 = headwater - weir.crestElevationM;
   const H2 = tailwater > weir.crestElevationM ? tailwater - weir.crestElevationM : 0;
   const submRatio = H1 > 0 ? H2 / H1 : 0;
 
   let Cs = 1.0;
-  if (submRatio > 0.67) {
-    Cs = Math.max(0.1, Math.pow(1 - Math.pow(submRatio, 1.5), 0.385));
+  if (submRatio >= 1.0) {
+    Cs = 0.0;
+  } else if (submRatio > 0.67) {
+    Cs = Math.max(0.0, Math.pow(1 - Math.pow(submRatio, 1.5), 0.385));
   }
 
   const cd = weir.dischargeCoefficient || (weir.weirType === 'sharp-crested' ? 1.84 : 1.70);
@@ -323,9 +358,11 @@ function evaluateBridge(
  */
 function evaluateCulvert(
   culvert: RiverCulvertStructure,
-  etaUp: number,
-  etaDn: number
+  etaA: number,
+  etaB: number
 ): StructureFluxCorrection {
+  const etaUp = Math.max(etaA, etaB);
+  const etaDn = Math.min(etaA, etaB);
   const hw = etaUp - culvert.inletInvertM;
 
   if (hw <= 0.05) {
@@ -333,6 +370,14 @@ function evaluateCulvert(
       blocked: true,
       overrideDischargeM3s: 0,
       description: 'Culvert dry: Headwater below inlet invert',
+    };
+  }
+
+  if (etaUp - etaDn <= 1e-5) {
+    return {
+      blocked: false,
+      overrideDischargeM3s: 0,
+      description: `Culvert balanced at zero head differential (${etaUp.toFixed(2)}m)`,
     };
   }
 
@@ -354,15 +399,16 @@ function evaluateCulvert(
   const R = D / 4;
   const kEntrance = culvert.inletLossCoeff || 0.5;
   const kFriction = (2 * G * Math.pow(n, 2) * L) / Math.pow(R, 4 / 3);
-  const deltaH = Math.max(0.01, etaUp - Math.max(etaDn, culvert.outletInvertM + 0.5 * D));
+  const deltaH = Math.max(0.0, etaUp - Math.max(etaDn, culvert.outletInvertM + 0.5 * D));
   const qOutlet = totalArea * Math.sqrt((2 * G * deltaH) / (1 + kEntrance + kFriction));
 
-  const qGoverning = Math.max(0.01, Math.min(qInlet, qOutlet));
+  const qGoverning = Math.max(0.0, Math.min(qInlet, qOutlet));
   const isSubmerged = hw / D >= 1.2;
+  const dir = etaA >= etaB ? 1 : -1;
 
   return {
     blocked: false,
-    overrideDischargeM3s: qGoverning,
+    overrideDischargeM3s: dir * qGoverning,
     description: `${culvert.barrelCount}x Ø${(D * 1000).toFixed(0)}mm Culvert: Q = ${qGoverning.toFixed(1)} m³/s (${isSubmerged ? 'Submerged' : 'Free Inlet'})`,
   };
 }
@@ -372,9 +418,11 @@ function evaluateCulvert(
  */
 function evaluateGate(
   gate: RiverGateStructure,
-  etaUp: number,
-  etaDn: number
+  etaA: number,
+  etaB: number
 ): StructureFluxCorrection {
+  const etaUp = Math.max(etaA, etaB);
+  const etaDn = Math.min(etaA, etaB);
   const yUp = etaUp - gate.crestElevationM;
   const yDn = etaDn - gate.crestElevationM;
 
@@ -386,15 +434,24 @@ function evaluateGate(
     };
   }
 
+  if (etaUp - etaDn <= 1e-5) {
+    return {
+      blocked: false,
+      overrideDischargeM3s: 0,
+      description: `${gate.gateType} gate balanced at zero head differential (${etaUp.toFixed(2)}m)`,
+    };
+  }
+
   const b = gate.gateWidthM;
   const a = gate.openingM;
   const cd = gate.dischargeCoefficient || 0.60;
+  const dir = etaA >= etaB ? 1 : -1;
 
   if (yUp <= a) {
     const qFreeWeir = 1.7 * b * Math.pow(yUp, 1.5);
     return {
       blocked: false,
-      overrideDischargeM3s: qFreeWeir,
+      overrideDischargeM3s: dir * qFreeWeir,
       description: `Gate free overflow: Q = ${qFreeWeir.toFixed(1)} m³/s`,
     };
   }
@@ -403,13 +460,13 @@ function evaluateGate(
   if (yDn <= a) {
     qGate = cd * b * a * Math.sqrt(2 * G * yUp);
   } else {
-    const deltaY = Math.max(0.01, yUp - yDn);
+    const deltaY = Math.max(0.0, yUp - yDn);
     qGate = cd * b * a * Math.sqrt(2 * G * deltaY);
   }
 
   return {
     blocked: false,
-    overrideDischargeM3s: qGate,
+    overrideDischargeM3s: dir * qGate,
     description: `${gate.gateType} gate (Open: ${a.toFixed(2)}m): Q = ${qGate.toFixed(1)} m³/s`,
   };
 }
@@ -424,6 +481,7 @@ function evaluateEmbankment(
   faceLength: number
 ): StructureFluxCorrection {
   const headwater = Math.max(etaA, etaB);
+  const tailwater = Math.min(etaA, etaB);
 
   if (headwater <= embankment.crestElevationM) {
     return {
@@ -434,9 +492,21 @@ function evaluateEmbankment(
     };
   }
 
+  if (headwater - tailwater <= 1e-5) {
+    return {
+      blocked: false,
+      effectiveCrestElevationM: embankment.crestElevationM,
+      overrideDischargeM3s: 0,
+      description: `Embankment submerged at zero head differential (${headwater.toFixed(2)}m)`,
+    };
+  }
+
   const hOver = headwater - embankment.crestElevationM;
+  const hTail = tailwater > embankment.crestElevationM ? tailwater - embankment.crestElevationM : 0;
+  const submRatio = hOver > 0 ? hTail / hOver : 0;
+  const cs = submRatio >= 1 ? 0 : submRatio > 0.67 ? Math.max(0, Math.pow(1 - Math.pow(submRatio, 1.5), 0.385)) : 1.0;
   const cd = embankment.overtopDischargeCoeff || 1.45;
-  const qOver = cd * Math.max(1, faceLength) * Math.pow(hOver, 1.5);
+  const qOver = cs * cd * Math.max(1, faceLength) * Math.pow(hOver, 1.5);
 
   return {
     blocked: false,
@@ -457,21 +527,34 @@ export function findMeshCellsAlongPolyline(
   const matched = new Set<number>();
 
   for (const cell of mesh.cells) {
-    const thresholdDeg = (Math.sqrt(cell.areaM2) / 111320) * 1.5;
+    const thresholdM = Math.sqrt(Math.max(1, cell.areaM2)) * 1.5;
+    const cosLat = Math.max(0.1, Math.cos((cell.centerLat * Math.PI) / 180.0));
+    const degToLatM = 111320.0;
+    const degToLngM = 111320.0 * cosLat;
 
     for (let k = 0; k < coords.length - 1; k++) {
       const p1 = coords[k];
       const p2 = coords[k + 1];
-      const d = distToSegment(cell.centerLat, cell.centerLng, p1.lat, p1.lng, p2.lat, p2.lng);
-      if (d <= thresholdDeg) {
+      const d = distToSegment(
+        cell.centerLng * degToLngM,
+        cell.centerLat * degToLatM,
+        p1.lng * degToLngM,
+        p1.lat * degToLatM,
+        p2.lng * degToLngM,
+        p2.lat * degToLatM
+      );
+      if (d <= thresholdM) {
         matched.add(cell.id);
         break;
       }
     }
 
     if (coords.length === 1) {
-      const d = Math.hypot(cell.centerLat - coords[0].lat, cell.centerLng - coords[0].lng);
-      if (d <= thresholdDeg) {
+      const d = Math.hypot(
+        (cell.centerLat - coords[0].lat) * degToLatM,
+        (cell.centerLng - coords[0].lng) * degToLngM
+      );
+      if (d <= thresholdM) {
         matched.add(cell.id);
       }
     }
@@ -856,19 +939,49 @@ export function computeStructureFluxModifier(
     }
   }
 
+  if (struct.type === 'bridge') {
+    const b = struct as RiverBridgeStructure;
+    // Below low chord: open-channel bridge waterway reduced only by pier contraction
+    if (etaMax <= b.lowChordElevationM) {
+      const pierObstruction = Math.min(0.65, (b.pierCount * b.pierWidthM) / Math.max(2.0, faceLength));
+      return { fluxReductionFactor: 1.0 - pierObstruction * 0.85 };
+    }
+    // Between low chord and deck: pressurized opening under bridge soffit
+    if (etaMax <= b.deckElevationM) {
+      const clearSpanFrac = 1.0 - Math.min(0.65, (b.pierCount * b.pierWidthM) / Math.max(2.0, faceLength));
+      return { fluxReductionFactor: Math.max(0.25, 0.72 * clearSpanFrac) };
+    }
+    // Roadway overtopping above deck
+    return { fluxReductionFactor: 0.90 };
+  }
+
+  if (struct.type === 'culvert') {
+    const cv = struct as RiverCulvertStructure;
+    const areaBarrels = cv.barrelCount * Math.PI * Math.pow(cv.diameterOrSpanM * 0.5, 2);
+    const channelFaceArea = Math.max(0.5, faceLength * Math.max(0.2, Math.max(hL, hR)));
+    return { fluxReductionFactor: Math.min(1.0, Math.max(0.05, areaBarrels / channelFaceArea)) };
+  }
+
+  if (struct.type === 'gate') {
+    const g = struct as RiverGateStructure;
+    if (g.openingM <= 0.01) {
+      return { fluxReductionFactor: 0.0 };
+    }
+    const maxH = Math.max(0.1, Math.max(hL, hR));
+    return { fluxReductionFactor: Math.min(1.0, Math.max(0.02, g.openingM / maxH)) };
+  }
+
   let crestElev: number | undefined;
   if ('crestElevationM' in struct) {
     crestElev = struct.crestElevationM;
-  } else if ('deckElevationM' in struct) {
-    crestElev = struct.deckElevationM;
   }
 
   if (crestElev !== undefined) {
-    if (etaMax < crestElev) {
+    if (etaMax <= crestElev) {
       return { fluxReductionFactor: 0.0 };
     } else {
       const head = etaMax - crestElev;
-      const factor = Math.min(1.0, Math.max(0.05, head / Math.max(0.5, hL)));
+      const factor = Math.min(1.0, Math.max(0.05, head / Math.max(0.5, Math.max(hL, hR))));
       return { fluxReductionFactor: factor };
     }
   }

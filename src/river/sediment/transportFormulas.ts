@@ -167,8 +167,8 @@ export function computeVanRijnTransport(
   // Bedload formula: q_b = 0.053 * sqrt((s-1)*g*d50^3) * D_*^(-0.3) * T^2.1
   const qB = 0.053 * sqrtGravD * Math.pow(dStar, -0.3) * Math.pow(T, 2.1);
 
-  // Suspended load formula: q_s = 0.012 * V * h * (d50 / h) * D_*^(-0.6) * T^2.4
-  const qS = 0.012 * velMag * d50M * Math.pow(dStar, -0.6) * Math.pow(T, 2.4);
+  // Suspended load formula (van Rijn 1984): q_s = 0.012 * V * h * (d50 / h)^1.2 * D_*^(-0.6) * T^2.4
+  const qS = 0.012 * velMag * h * Math.pow(d50M / h, 1.2) * Math.pow(dStar, -0.6) * Math.pow(T, 2.4);
 
   return {
     qBedloadM2s: qB,

@@ -16,7 +16,7 @@ export interface SwotCalibrationResult {
   simulatedMeanWseM: number;
   differenceM: number;
   wseRmseM: number;
-  nse: number; // Nash-Sutcliffe Efficiency coefficient
+  nse: number | null; // Nash-Sutcliffe Efficiency coefficient (null if observed spatial variance is zero)
   originalManningN: number;
   calibratedManningN: number;
   agreementStatus: 'EXCELLENT' | 'GOOD' | 'NEEDS_CALIBRATION';
@@ -67,8 +67,9 @@ export function evaluateSwotCalibration(
   const rmse = wetCount > 0 ? Math.sqrt(sumSqErr / wetCount) : 0;
   const diff = meanSimWse - swotObs.observedWseM;
 
-  // Nash-Sutcliffe Efficiency (NSE)
-  const nse = sumObsVar > 1e-4 ? Math.max(-1.0, Math.min(1.0, 1.0 - sumSqErr / sumObsVar)) : (rmse < 0.2 ? 0.95 : 0.65);
+  // Nash-Sutcliffe Efficiency (NSE) — null when observed reference WSE variance is zero (flat reach)
+  const nse: number | null =
+    sumObsVar > 1e-4 ? Math.max(-1.0, Math.min(1.0, 1.0 - sumSqErr / sumObsVar)) : null;
 
   const currentN = mesh.cells[0]?.manningN || 0.035;
 
@@ -86,12 +87,14 @@ export function evaluateSwotCalibration(
   let agreementStatus: 'EXCELLENT' | 'GOOD' | 'NEEDS_CALIBRATION' = 'NEEDS_CALIBRATION';
   let recommendation = '';
 
+  const nseStr = nse !== null ? nse.toFixed(2) : 'N/A (Flat Reference)';
+
   if (rmse <= Math.max(0.15, swotObs.uncertaintyWseM * 1.5)) {
     agreementStatus = 'EXCELLENT';
-    recommendation = `Model WSE is within NASA SWOT sensor uncertainty bounds (RMSE: ${rmse.toFixed(2)} m, NSE: ${nse.toFixed(2)}). High hydraulic fidelity.`;
+    recommendation = `Model WSE is within NASA SWOT sensor uncertainty bounds (RMSE: ${rmse.toFixed(2)} m, NSE: ${nseStr}). High hydraulic fidelity.`;
   } else if (rmse <= 0.40) {
     agreementStatus = 'GOOD';
-    recommendation = `Acceptable regional agreement (RMSE: ${rmse.toFixed(2)} m, NSE: ${nse.toFixed(2)}). Adopt calibrated Manning n = ${calibratedN}.`;
+    recommendation = `Acceptable regional agreement (RMSE: ${rmse.toFixed(2)} m, NSE: ${nseStr}). Adopt calibrated Manning n = ${calibratedN}.`;
   } else {
     agreementStatus = 'NEEDS_CALIBRATION';
     recommendation = `Substantial WSE divergence (Diff: ${diff.toFixed(2)} m, RMSE: ${rmse.toFixed(2)} m). Adopt calibrated Manning n = ${calibratedN} (Strickler h^(5/3) law).`;

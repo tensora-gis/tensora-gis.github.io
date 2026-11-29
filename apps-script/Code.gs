@@ -15,19 +15,26 @@
  *     Identity Services button.
  *   - This script verifies it against Google's tokeninfo endpoint and checks
  *     the audience (client ID), issuer, and expiry before writing anything.
- *   - Requests failing verification are rejected with 403 and logged.
+ *   - Requests failing verification are rejected with a JSON `{ status: 'error' }` payload
+ *     (Apps Script ContentService always returns HTTP 200) and logged.
  */
 
 // The OAuth Client ID — tokens issued for this app (and only this app) past
 // the audience check. This MUST equal VITE_GOOGLE_CLIENT_ID.
-const CLIENT_ID = '523114466210-vruov4c8o00rrt6huegq3iljs3iftu3b.apps.googleusercontent.com';
+// Optionally override via Script Properties (`CLIENT_ID`, `SPREADSHEET_ID`, `SOURCE`).
+const SCRIPT_PROPS = PropertiesService.getScriptProperties();
+const CLIENT_ID =
+  SCRIPT_PROPS.getProperty('CLIENT_ID') ||
+  '523114466210-vruov4c8o00rrt6huegq3iljs3iftu3b.apps.googleusercontent.com';
 
 // The sign-up register lives in this fixed spreadsheet; gid=0 (its first
 // sheet) is written to.
-const SPREADSHEET_ID = '1jc5-gV42WqCiiRWxxjfd4-uIqhbYBwKodEXcAmjM43Y';
+const SPREADSHEET_ID =
+  SCRIPT_PROPS.getProperty('SPREADSHEET_ID') ||
+  '1jc5-gV42WqCiiRWxxjfd4-uIqhbYBwKodEXcAmjM43Y';
 
 // Value written to the "Source" column — where the sign-in happened.
-const SOURCE = 'https://tensora-gis.github.io';
+const SOURCE = SCRIPT_PROPS.getProperty('SOURCE') || 'https://tensora-gis.github.io';
 
 const HEADERS = ['Timestamp', 'Name', 'Email', 'Source'];
 
@@ -88,26 +95,32 @@ function verifyIdToken_(credential) {
  * collapsed but every session remains visible over time).
  */
 function recordSignIn_(claims) {
-  const sheet = getSheet_();
-  const data = sheet.getDataRange().getValues();
-  const emailColumn = data.length > 0 ? data[0].indexOf('Email') : -1;
-  const now = new Date();
-  const dedupeCutoff = new Date(now.getTime() - 10 * 60 * 1000);
+  const lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    const sheet = getSheet_();
+    const data = sheet.getDataRange().getValues();
+    const emailColumn = data.length > 0 ? data[0].indexOf('Email') : -1;
+    const now = new Date();
+    const dedupeCutoff = new Date(now.getTime() - 10 * 60 * 1000);
 
-  if (emailColumn >= 0) {
-    for (let r = 1; r < data.length; r++) {
-      if (String(data[r][emailColumn]).toLowerCase() !== String(claims.email).toLowerCase()) continue;
-      const lastSeen = data[r][0] instanceof Date ? data[r][0] : null;
-      if (lastSeen && lastSeen > dedupeCutoff) {
-        return { action: 'signin', deduped: true };
+    if (emailColumn >= 0) {
+      for (let r = 1; r < data.length; r++) {
+        if (String(data[r][emailColumn]).toLowerCase() !== String(claims.email).toLowerCase()) continue;
+        const lastSeen = data[r][0] instanceof Date ? data[r][0] : null;
+        if (lastSeen && lastSeen > dedupeCutoff) {
+          return { action: 'signin', deduped: true };
+        }
+        sheet.getRange(r + 1, 1).setValue(now); // Timestamp
+        return { action: 'signin', deduped: false };
       }
-      sheet.getRange(r + 1, 1).setValue(now); // Timestamp
-      return { action: 'signin', deduped: false };
     }
-  }
 
-  sheet.appendRow([now, claims.name || '', claims.email, SOURCE]);
-  return { action: 'signup', deduped: false };
+    sheet.appendRow([now, claims.name || '', claims.email, SOURCE]);
+    return { action: 'signup', deduped: false };
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 function json_(obj) {
@@ -123,7 +136,7 @@ function json_(obj) {
 function doGet() {
   let sheetReachable = false;
   try {
-    sheetReachable = SpreadsheetApp.openById(SPREADSHEET_ID).getActiveRange() !== null;
+    sheetReachable = SpreadsheetApp.openById(SPREADSHEET_ID).getSheets().length > 0;
   } catch (err) {
     console.error('Sheet not reachable: ' + err);
   }
@@ -137,7 +150,11 @@ function doGet() {
 }
 
 /** Web app entry point (deployed with access: Anyone). */
-function doPost(e) {  try {
+function doPost(e) {
+  try {
+    if (CLIENT_ID.indexOf('YOUR_') !== -1 || SPREADSHEET_ID.indexOf('YOUR_') !== -1) {
+      return json_({ status: 'error', error: 'Recorder script is not configured.' });
+    }
     if (!e || !e.postData || !e.postData.contents) {
       return json_({ status: 'error', error: 'Empty request.' });
     }

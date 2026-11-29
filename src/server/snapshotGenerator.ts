@@ -30,6 +30,16 @@ export interface SnapshotParams {
   contours?: { elevation: number; coordinates: [number, number][] }[];
   chainages?: { chainage: number; formatted: string; lat: number; lng: number }[];
   elevationProfile?: { distanceM: number; elevationM: number; lat: number; lng: number }[];
+  hypsometryBands?: {
+    label: string;
+    lowerElevM: number;
+    upperElevM: number;
+    areaKm2: number;
+    areaFraction: number;
+    cumulativeFraction: number;
+    cumulativeAreaKm2: number;
+  }[];
+  corridorCrossSection?: { offsetM: number; groundElevM: number }[];
   width?: number;
   height?: number;
   outputFormat?: 'png' | 'jpeg';
@@ -91,6 +101,26 @@ export function validateSnapshotParams(params: unknown): params is SnapshotParam
       if (!c || typeof c !== 'object' || !checkGroup((c as Record<string, unknown>).coordinates)) {
         return false;
       }
+    }
+  }
+
+  if (p.alignmentCoordinates !== undefined && !checkGroup(p.alignmentCoordinates)) return false;
+
+  if (p.allTracks !== undefined) {
+    if (!Array.isArray(p.allTracks)) return false;
+    for (const tr of p.allTracks) if (!checkGroup(tr)) return false;
+  }
+
+  if (p.chainages !== undefined) {
+    if (!Array.isArray(p.chainages)) return false;
+    for (const ch of p.chainages) {
+      if (!ch || typeof ch !== 'object') return false;
+      const cLat = (ch as Record<string, unknown>).lat;
+      const cLng = (ch as Record<string, unknown>).lng;
+      if (typeof cLat !== 'number' || !isFinite(cLat) || typeof cLng !== 'number' || !isFinite(cLng)) {
+        return false;
+      }
+      if (haversineM(lat, lng, cLat, cLng) > MAX_GEOMETRY_SPREAD_M) return false;
     }
   }
 
@@ -166,7 +196,8 @@ const tileCache = new TileCache();
 function projectMercator(lat: number, lng: number, zoom: number): { x: number; y: number } {
   const n = Math.pow(2, zoom);
   const x = ((lng + 180.0) / 360.0) * n * 256.0;
-  const latRad = (lat * Math.PI) / 180.0;
+  const clampedLat = Math.max(-85.05112878, Math.min(85.05112878, lat));
+  const latRad = (clampedLat * Math.PI) / 180.0;
   const y = ((1.0 - Math.log(Math.tan(latRad) + 1.0 / Math.cos(latRad)) / Math.PI) / 2.0) * n * 256.0;
   return { x, y };
 }

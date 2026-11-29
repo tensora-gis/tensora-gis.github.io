@@ -7,6 +7,14 @@ import type ExcelJS from 'exceljs';
  */
 export type DprDesignStandard = 'INDIAN_DPR' | 'INTERNATIONAL';
 
+export interface StormwaterDesignOptions {
+  stormIntensityMmHr?: number;
+  stormDurationHours?: number;
+  culvertDiameterM?: number;
+  soilTexture?: string;
+  runoffCoefficient?: number;
+}
+
 export interface DprProjectMetadata {
   designStandard?: DprDesignStandard;
   projectTitle?: string;
@@ -18,6 +26,7 @@ export interface DprProjectMetadata {
   targetChainage?: string;
   demProvenance?: string;
   timestamp?: string;
+  stormwaterOptions?: StormwaterDesignOptions;
 }
 
 let activeGlobalStandard: DprDesignStandard = 'INDIAN_DPR';
@@ -70,7 +79,7 @@ export function getDefaultDprMetadata(
       demProvenance: 'Copernicus GLO-30 (FABDEM 30m Global DEM)',
     },
     water: {
-      designStandard: activeGlobalStandard,
+      designStandard: std,
       projectTitle: isIndian
         ? 'DETAILED PROJECT REPORT (DPR) — WATER SUPPLY DISTRIBUTION & TRANSIENT SURGE'
         : 'WATER DISTRIBUTION NETWORK HYDRAULIC MODELING REPORT',
@@ -86,7 +95,7 @@ export function getDefaultDprMetadata(
       demProvenance: 'Copernicus GLO-30 (FABDEM 30m Global DEM)',
     },
     wastewater: {
-      designStandard: activeGlobalStandard,
+      designStandard: std,
       projectTitle: isIndian
         ? 'DETAILED PROJECT REPORT (DPR) — SEWERAGE NETWORK & SEWAGE TREATMENT PLANT'
         : 'SANITARY SEWERAGE COLLECTION SYSTEM DESIGN REPORT',
@@ -102,7 +111,7 @@ export function getDefaultDprMetadata(
       demProvenance: 'Copernicus GLO-30 (FABDEM 30m Global DEM)',
     },
     river: {
-      designStandard: activeGlobalStandard,
+      designStandard: std,
       projectTitle: isIndian
         ? 'DETAILED PROJECT REPORT (DPR) — 2D RIVER HYDRODYNAMICS & TRAINING STRUCTURES'
         : '2D RIVER HYDRODYNAMIC & MORPHODYNAMIC SIMULATION REPORT',

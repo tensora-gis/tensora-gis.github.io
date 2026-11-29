@@ -68,8 +68,8 @@ export function createMunicipalWastewaterNetwork(): WastewaterNetwork {
         lat: 27.24720,
         lng: 77.82600,
         rimElevation: 170.0, // DEM Copernicus GLO-30
-        invertElevation: 165.1,
-        depth: 4.9,
+        invertElevation: 167.2,
+        depth: 2.8,
         diameterMm: 1200,
         population: 1800,
         unitLoadingLpcd: 150,
@@ -627,6 +627,8 @@ export function createIndustrialParkSewerNetwork(): WastewaterNetwork {
     name: 'Industrial Park Heavy-Load Wastewater System',
     description: 'High-BOD5 industrial sanitary network designed for severe corrosion tracking (Pomeroy Z-index), peak surge buffering, and odor monitoring.',
     units: 'SI',
+    bod5MgL: 480,
+    temperatureC: 30,
     manholes: [
       {
         id: 'MH-301',

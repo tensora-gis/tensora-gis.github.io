@@ -33,11 +33,21 @@ export function createHighlandMunicipalNetwork(): WaterDistributionNetwork {
         type: 'tank',
         lat: 27.25120,
         lng: 77.82850,
-        elevation: 169.0, // Copernicus GLO-30 DEM from Open-Meteo
+        elevation: 196.0, // Ground 169 m + 27 m ESR staging tower base
         initialLevel: 4.5,
         minLevel: 1.0,
         maxLevel: 6.0,
         diameter: 12.0,
+      },
+    ],
+    patterns: [
+      {
+        id: 'PAT-1',
+        multipliers: [
+          0.55, 0.50, 0.48, 0.52, 0.65, 0.95, 1.35, 1.60, 1.55, 1.40,
+          1.25, 1.15, 1.10, 1.10, 1.05, 1.00, 1.10, 1.35, 1.55, 1.50,
+          1.35, 1.15, 0.95, 0.70,
+        ],
       },
     ],
     junctions: [
@@ -136,8 +146,8 @@ export function createHighlandMunicipalNetwork(): WaterDistributionNetwork {
         id: 'VLV-1',
         label: 'Industrial Zone PRV',
         type: 'valve',
-        startNodeId: 'J-8',
-        endNodeId: 'J-4',
+        startNodeId: 'J-3',
+        endNodeId: 'J-8',
         valveType: 'PRV',
         setting: 25.0,
         diameter: 200,
@@ -193,13 +203,13 @@ export function createHighlandMunicipalNetwork(): WaterDistributionNetwork {
         pressureRatingPnBar: 16,
         waveSpeedMs: 1050,
       },
-      // Loop: South to East Industrial
+      // Loop: South to Central Market Branch
       {
         id: 'P-4',
-        label: 'Industrial Feeder',
+        label: 'Market Connector Main',
         type: 'pipe',
         startNodeId: 'J-3',
-        endNodeId: 'J-8',
+        endNodeId: 'J-5',
         length: 360,
         diameter: 200,
         roughness: 120,

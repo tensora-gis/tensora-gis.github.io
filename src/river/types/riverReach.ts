@@ -77,7 +77,8 @@ export type RiverGeometrySource =
   | 'swot-inversion'
   | 'user-drawn'
   | 'swot-calibrated'
-  | 'hydrorivers';
+  | 'hydrorivers'
+  | 'synthetic';
 
 export interface RiverReachDefinition {
   id: string;

@@ -83,21 +83,54 @@ export async function extractLocalDomain(
     startStation = Math.max(0, closestStation - halfLen);
     endStation = Math.min(sourceReach.reachLengthM, startStation + targetLen);
 
-    // Filter or interpolate centerline points
-    const clipped = sourceReach.centerline.filter(
-      (p) => p.stationM >= startStation && p.stationM <= endStation
+    // Linearly interpolate exact centerline endpoints at startStation and endStation
+    const interpAtStation = (targetS: number): RiverCenterlinePoint => {
+      const pts = sourceReach.centerline;
+      if (targetS <= pts[0].stationM) return { ...pts[0], stationM: targetS };
+      const last = pts[pts.length - 1];
+      if (targetS >= last.stationM) return { ...last, stationM: targetS };
+      for (let k = 0; k < pts.length - 1; k++) {
+        const a = pts[k];
+        const b = pts[k + 1];
+        if (targetS >= a.stationM && targetS <= b.stationM) {
+          const ds = Math.max(1e-5, b.stationM - a.stationM);
+          const f = (targetS - a.stationM) / ds;
+          return {
+            lat: a.lat + f * (b.lat - a.lat),
+            lng: a.lng + f * (b.lng - a.lng),
+            stationM: targetS,
+            widthM:
+              a.widthM !== undefined && b.widthM !== undefined
+                ? a.widthM + f * (b.widthM - a.widthM)
+                : a.widthM ?? b.widthM,
+            bedElevationM:
+              a.bedElevationM !== undefined && b.bedElevationM !== undefined
+                ? a.bedElevationM + f * (b.bedElevationM - a.bedElevationM)
+                : a.bedElevationM ?? b.bedElevationM,
+          };
+        }
+      }
+      return { ...last, stationM: targetS };
+    };
+
+    const interior = sourceReach.centerline.filter(
+      (p) => p.stationM > startStation + 1e-3 && p.stationM < endStation - 1e-3
     );
-    if (clipped.length >= 2) {
-      subCenterline = clipped.map((p) => ({
-        ...p,
-        stationM: p.stationM - startStation,
-      }));
-    }
+    const clipped = [interpAtStation(startStation), ...interior, interpAtStation(endStation)];
+    subCenterline = clipped.map((p) => ({
+      ...p,
+      stationM: p.stationM - startStation,
+    }));
   }
+
+  const clippedLenM = Math.max(
+    10.0,
+    subCenterline[subCenterline.length - 1]?.stationM ?? (endStation - startStation)
+  );
 
   // 2. Calculate optimal grid dimensions (streamwise nx, transverse ny)
   let ny = Math.max(6, Math.min(24, Math.round((sourceReach.meanWidthM * 2.2) / targetCellSize)));
-  let nx = Math.max(20, Math.min(500, Math.round(targetLen / targetCellSize)));
+  let nx = Math.max(20, Math.min(500, Math.round(clippedLenM / targetCellSize)));
 
   // If cell count exceeds limit, rescale
   if (nx * ny > maxCells) {
@@ -106,7 +139,27 @@ export async function extractLocalDomain(
     ny = Math.max(4, Math.floor(ny * scale));
   }
 
-  const cellCount = nx * ny;
+  // 3. Construct local reach representation with matching clipped cross-sections & length
+  const clippedCrossSections = (sourceReach.crossSections || [])
+    .filter((cs) => cs.stationM >= startStation - 1e-3 && cs.stationM <= endStation + 1e-3)
+    .map((cs) => ({ ...cs, stationM: cs.stationM - startStation }));
+
+  const localReach: RiverReachDefinition = {
+    ...sourceReach,
+    centerline: subCenterline,
+    crossSections:
+      clippedCrossSections.length > 0 ? clippedCrossSections : sourceReach.crossSections,
+    reachLengthM: clippedLenM,
+  };
+
+  // 4. Build local finite-volume computational mesh
+  let localMesh = generateRiverGridMesh(localReach, {
+    targetStreamwiseSpacingM: targetCellSize,
+    streamwiseCellsCount: nx,
+    transverseCellsCount: ny,
+  });
+
+  const cellCount = localMesh.cells.length;
   const estimatedMemoryMb = parseFloat(((cellCount * 256) / (1024 * 1024)).toFixed(2));
 
   // Determine recommended backend
@@ -116,19 +169,6 @@ export async function extractLocalDomain(
   } else if (cellCount > 8000) {
     recommendedBackend = 'webgl2';
   }
-
-  // 3. Construct local reach representation
-  const localReach: RiverReachDefinition = {
-    ...sourceReach,
-    centerline: subCenterline,
-    reachLengthM: targetLen,
-  };
-
-  // 4. Build local finite-volume computational mesh
-  let localMesh = generateRiverGridMesh(localReach, {
-    targetStreamwiseSpacingM: targetCellSize,
-    transverseCellsCount: ny,
-  });
 
   // 5. Optional DEM terrain & bathymetry carving
   if (options.carveBathymetry !== false) {
@@ -141,7 +181,7 @@ export async function extractLocalDomain(
     }
   }
 
-  // 6. Confluence and Tributary Network Integration
+  // 6. Confluence and Tributary Network Integration using exact localMesh nx/ny
   const activeTributaries: TributaryConfluence[] = [];
   const tributaryInflows: {
     confluenceId: string;
@@ -150,30 +190,30 @@ export async function extractLocalDomain(
   }[] = [];
 
   let totalDischargeM3s = sourceReach.upstreamDischargeEstimateM3s || 100.0;
+  const meshNx = localMesh.nx;
+  const meshNy = localMesh.ny;
+  const meshLen = Math.max(1.0, localMesh.reachLengthM);
 
   if (includeTributaries && sourceReach.tributaries && sourceReach.tributaries.length > 0) {
     for (const trib of sourceReach.tributaries) {
-      // Check if tributary confluence is within domain window
       if (trib.confluenceStationM >= startStation && trib.confluenceStationM <= endStation) {
         activeTributaries.push(trib);
         totalDischargeM3s += trib.dischargeM3s;
 
-        // Map station to streamwise mesh index i
         const relStationM = trib.confluenceStationM - startStation;
         const streamwiseI = Math.max(
           1,
-          Math.min(nx - 2, Math.floor((relStationM / targetLen) * nx))
+          Math.min(meshNx - 2, Math.floor((relStationM / meshLen) * meshNx))
         );
 
-        // Map lateral bank: left bank (j = 0) or right bank (j = ny - 1)
-        const transverseJ = trib.bank === 'left' ? 0 : ny - 1;
+        // In meshGenerator, j = 0 is right bank (-leftNorm) and j = ny - 1 is left bank (+leftNorm)
+        const transverseJ = trib.bank === 'left' ? meshNy - 1 : 0;
 
-        // Identify lateral entry cell indices
         const entryCellIndices: number[] = [];
         for (let di = -1; di <= 1; di++) {
           const targetI = streamwiseI + di;
-          if (targetI >= 0 && targetI < nx) {
-            const cellId = targetI * ny + transverseJ;
+          if (targetI >= 0 && targetI < meshNx) {
+            const cellId = targetI * meshNy + transverseJ;
             if (cellId >= 0 && cellId < localMesh.cells.length) {
               entryCellIndices.push(cellId);
             }

@@ -115,10 +115,10 @@ export function serializeReachShard(
   const compactRecords: CompactReachRecord[] = reaches.map((r) => ({
     id: r.id,
     name: r.name,
-    dischargeM3s: r.upstreamDischargeEstimateM3s || 100.0,
+    dischargeM3s: r.upstreamDischargeEstimateM3s ?? 100.0,
     meanWidthM: r.meanWidthM,
     lengthM: r.reachLengthM,
-    accuracyTier: r.accuracyTier || 'Estimated (Global)',
+    accuracyTier: r.accuracyTier ?? 'Estimated (Global)',
     coordinates: r.centerline.map((c) => [c.lng, c.lat]),
     elevationStartM: r.centerline[0]?.bedElevationM,
     elevationEndM: r.centerline[r.centerline.length - 1]?.bedElevationM,

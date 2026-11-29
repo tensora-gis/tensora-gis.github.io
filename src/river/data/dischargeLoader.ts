@@ -13,7 +13,7 @@ export interface DischargeEstimateRecord {
   baseflowM3s: number;
 }
 
-export function getDischargeEstimatesForReach(reachId: string): DischargeEstimateRecord {
+export function getDischargeEstimatesForReach(reachId: string): DischargeEstimateRecord | null {
   switch (reachId) {
     case 'reach-rhine-basel':
       return {
@@ -40,12 +40,6 @@ export function getDischargeEstimatesForReach(reachId: string): DischargeEstimat
         baseflowM3s: 6200.0,
       };
     default:
-      return {
-        source: 'GRADES-hydroDL (Modeled / Non-commercial)',
-        meanAnnualDischargeM3s: 35.0,
-        q10FloodDischargeM3s: 95.0,
-        q100FloodDischargeM3s: 180.0,
-        baseflowM3s: 12.0,
-      };
+      return null;
   }
 }

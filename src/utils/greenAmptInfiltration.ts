@@ -127,8 +127,19 @@ export function stepGreenAmptCell(
   soil: GreenAmptSoilParameters,
   initialMoistureContentThetaI: number,
   rainfallIntensityMPerSec: number,
-  dtSec: number
+  dtSec: number,
+  availableSurfaceWaterM?: number
 ): GreenAmptCellState {
+  if (dtSec <= 0) {
+    return {
+      cumulativeInfiltrationM: state.cumulativeInfiltrationM,
+      isPonded: state.isPonded,
+      actualInfiltrationRateMPerSec: 0.0,
+      netExcessRainfallRateMPerSec: 0.0,
+    };
+  }
+
+  const originalDtSec = dtSec;
   const i = Math.max(0, rainfallIntensityMPerSec);
   const Ks = soil.ksMPerSec;
   const psi = soil.suctionHeadM;
@@ -136,17 +147,19 @@ export function stepGreenAmptCell(
   const deltaTheta = Math.max(0.01, soil.porosityThetaS - initialMoistureContentThetaI);
   const psiDeltaTheta = psi * deltaTheta;
 
-  let F_old = state.cumulativeInfiltrationM;
+  const F_initial = Math.max(1e-6, state.cumulativeInfiltrationM);
+  let F_solveStart = F_initial;
+  let dtSolve = originalDtSec;
   let isPonded = state.isPonded;
+  const hasExternalPonding = availableSurfaceWaterM !== undefined && availableSurfaceWaterM > i * originalDtSec + 1e-8;
 
   // 1. Check ponding criterion if not yet ponded (Eq. 1.3)
-  if (!isPonded) {
+  if (!isPonded && !hasExternalPonding) {
     if (i <= Ks) {
       // Rainfall intensity is below saturated conductivity; all rain infiltrates
-      const deltaF = i * dtSec;
-      const F_new = F_old + deltaF;
+      const deltaF = i * originalDtSec;
       return {
-        cumulativeInfiltrationM: F_new,
+        cumulativeInfiltrationM: F_initial + deltaF,
         isPonded: false,
         actualInfiltrationRateMPerSec: i,
         netExcessRainfallRateMPerSec: 0.0,
@@ -155,73 +168,89 @@ export function stepGreenAmptCell(
 
     // Rainfall exceeds Ks: check if cumulative depth exceeds ponding threshold F_p
     const F_p = (Ks * psiDeltaTheta) / (i - Ks);
-    if (F_old + i * dtSec < F_p) {
+    if (F_initial >= F_p) {
+      // Already past ponding threshold (e.g., intensity increased): continue monotonically from F_initial
+      isPonded = true;
+      F_solveStart = F_initial;
+      dtSolve = originalDtSec;
+    } else if (F_initial + i * originalDtSec <= F_p) {
       // Not yet ponded within this timestep
-      const deltaF = i * dtSec;
+      const deltaF = i * originalDtSec;
       return {
-        cumulativeInfiltrationM: F_old + deltaF,
+        cumulativeInfiltrationM: F_initial + deltaF,
         isPonded: false,
         actualInfiltrationRateMPerSec: i,
         netExcessRainfallRateMPerSec: 0.0,
       };
     } else {
-      // Ponding occurs during this timestep
+      // Ponding occurs mid-timestep: pre-ponding accumulates (F_p - F_initial), remaining solves Eq. 1.2
       isPonded = true;
-      // Advance to ponding point
-      const dtBeforePonding = Math.max(0, (F_p - F_old) / i);
-      const dtAfterPonding = Math.max(0, dtSec - dtBeforePonding);
-      F_old = F_p;
-      // Now solve ponded infiltration for dtAfterPonding
-      if (dtAfterPonding <= 0) {
+      const dtBeforePonding = Math.max(0, (F_p - F_initial) / i);
+      const dtAfterPonding = Math.max(0, originalDtSec - dtBeforePonding);
+      if (dtAfterPonding <= 1e-12) {
+        const deltaF = i * originalDtSec;
         return {
-          cumulativeInfiltrationM: F_p,
+          cumulativeInfiltrationM: F_initial + deltaF,
           isPonded: true,
-          actualInfiltrationRateMPerSec: i,
-          netExcessRainfallRateMPerSec: 0.0,
+          actualInfiltrationRateMPerSec: deltaF / originalDtSec,
+          netExcessRainfallRateMPerSec: Math.max(0, i - deltaF / originalDtSec),
         };
       }
-      dtSec = dtAfterPonding;
+      F_solveStart = F_p;
+      dtSolve = dtAfterPonding;
     }
+  } else {
+    isPonded = true;
   }
 
-  // 2. Ponded conditions: solve Eq. 1.2 via Newton-Raphson
-  // F_{t+dt} - F_t - psi*Delta_theta * ln((F_{t+dt} + psi*Delta_theta)/(F_t + psi*Delta_theta)) = Ks * dt
-  const target = Ks * dtSec;
-  const denomConst = F_old + psiDeltaTheta;
+  // 2. Ponded conditions: solve Eq. 1.2 over dtSolve via Newton-Raphson
+  // F_{t+dt} - F_solveStart - psi*Delta_theta * ln((F_{t+dt} + psi*Delta_theta)/(F_solveStart + psi*Delta_theta)) = Ks * dtSolve
+  const target = Ks * dtSolve;
+  const denomConst = F_solveStart + psiDeltaTheta;
 
-  // Initial guess: Taylor expansion F_{new,0} = F_old + f(F_old)*dt
-  const f_initial = Ks * (1.0 + psiDeltaTheta / Math.max(1e-5, F_old));
-  let F_new = F_old + Math.min(f_initial * dtSec, (i + 1e-4) * dtSec);
+  const f_initial = Ks * (1.0 + psiDeltaTheta / Math.max(1e-6, F_solveStart));
+  let F_new = F_solveStart + f_initial * dtSolve;
 
-  const maxIter = 25;
-  const tol = 1e-9; // Machine precision tolerance [m]
+  const maxIter = 30;
+  const tol = 1e-10;
 
   for (let iter = 0; iter < maxIter; iter++) {
-    // Residual function: g(F) = (F - F_old) - psiDeltaTheta * ln((F + psiDeltaTheta)/denomConst) - Ks*dt
     const numer = Math.max(1e-6, F_new + psiDeltaTheta);
-    const g = (F_new - F_old) - psiDeltaTheta * Math.log(numer / denomConst) - target;
+    const g = (F_new - F_solveStart) - psiDeltaTheta * Math.log(numer / denomConst) - target;
 
     if (Math.abs(g) < tol) {
       break;
     }
 
-    // Derivative: g'(F) = 1 - psiDeltaTheta / (F + psiDeltaTheta) = F / (F + psiDeltaTheta)
     const gPrime = Math.max(1e-5, F_new / numer);
     const dF = g / gPrime;
     F_new -= dF;
 
-    if (F_new < F_old) {
-      F_new = F_old + 1e-6;
+    if (F_new < F_solveStart) {
+      F_new = F_solveStart + 0.5 * Ks * dtSolve;
     }
   }
 
-  const deltaF = Math.max(0, F_new - F_old);
-  const actualInfilRate = deltaF / Math.max(1e-4, dtSec);
+  const rawDeltaF = Math.max(0, F_new - F_initial);
+  const actualDeltaF =
+    availableSurfaceWaterM !== undefined
+      ? Math.min(rawDeltaF, Math.max(0, availableSurfaceWaterM))
+      : rawDeltaF;
+  const F_final = F_initial + actualDeltaF;
+
+  const actualInfilRate = actualDeltaF / originalDtSec;
   const excessRate = Math.max(0, i - actualInfilRate);
 
+  const potentialCapacity = Ks * (1.0 + psiDeltaTheta / Math.max(1e-6, F_final));
+  const remainsPonded =
+    availableSurfaceWaterM !== undefined
+      ? actualDeltaF >= rawDeltaF - 1e-12 &&
+        (availableSurfaceWaterM - actualDeltaF > 1e-8 || i > potentialCapacity)
+      : true;
+
   return {
-    cumulativeInfiltrationM: F_new,
-    isPonded: true,
+    cumulativeInfiltrationM: F_final,
+    isPonded: remainsPonded,
     actualInfiltrationRateMPerSec: actualInfilRate,
     netExcessRainfallRateMPerSec: excessRate,
   };

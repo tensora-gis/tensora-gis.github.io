@@ -70,15 +70,21 @@ export async function sampleAllWastewaterElevations(
   const updatedWetWells = network.wetWells.map((w) => {
     const elev = elevationById.get(w.id);
     if (elev !== undefined) {
-      const floorDrop = Math.max(2.5, w.rimElevation - w.floorElevation || 4.0);
+      const floorDrop = Math.max(2.5, (w.rimElevation - w.floorElevation) || 4.0);
       const floor = Math.round((elev - floorDrop) * 10) / 10;
+      const minOffset = Math.max(0.3, w.minWaterLevelM - w.floorElevation);
+      const maxOffset = Math.max(minOffset + 0.5, w.maxWaterLevelM - w.floorElevation);
+      const alarmOffset = Math.max(maxOffset + 0.3, w.alarmLevelM - w.floorElevation);
+      const safeMaxLevel = Math.min(elev - 0.5, floor + maxOffset);
+      const safeMinLevel = Math.min(safeMaxLevel - 0.3, floor + minOffset);
+      const safeAlarm = Math.min(elev - 0.2, Math.max(safeMaxLevel + 0.2, floor + alarmOffset));
       return {
         ...w,
         rimElevation: elev,
         floorElevation: floor,
-        minWaterLevelM: Math.round((floor + 0.8) * 10) / 10,
-        maxWaterLevelM: Math.round((floor + 2.5) * 10) / 10,
-        alarmLevelM: Math.round((floor + 3.2) * 10) / 10,
+        minWaterLevelM: Math.round(safeMinLevel * 10) / 10,
+        maxWaterLevelM: Math.round(safeMaxLevel * 10) / 10,
+        alarmLevelM: Math.round(safeAlarm * 10) / 10,
       };
     }
     return w;
@@ -88,24 +94,36 @@ export async function sampleAllWastewaterElevations(
     const elev = elevationById.get(o.id);
     if (elev !== undefined) {
       const invert = Math.round((elev - 1.0) * 10) / 10;
+      const tailOffset = o.receivingWaterElevation - o.invertElevation;
       return {
         ...o,
         invertElevation: invert,
-        receivingWaterElevation: Math.round((invert + 0.5) * 10) / 10,
+        receivingWaterElevation: Math.round((invert + tailOffset) * 10) / 10,
       };
     }
     return o;
   });
 
-  // Also update conduit inverts and slopes according to connected manholes
-  const nodeElevMap = new Map<string, number>();
-  updatedManholes.forEach((m) => nodeElevMap.set(m.id, m.invertElevation));
-  updatedWetWells.forEach((w) => nodeElevMap.set(w.id, w.floorElevation));
-  updatedOutfalls.forEach((o) => nodeElevMap.set(o.id, o.invertElevation));
+  // Preserve intentional drop offsets when adjusting conduit inverts to match sampled DEM nodes
+  const oldNodeElevMap = new Map<string, number>();
+  network.manholes.forEach((m) => oldNodeElevMap.set(m.id, m.invertElevation));
+  network.wetWells.forEach((w) => oldNodeElevMap.set(w.id, w.floorElevation));
+  network.outfalls.forEach((o) => oldNodeElevMap.set(o.id, o.invertElevation));
+
+  const newNodeElevMap = new Map<string, number>();
+  updatedManholes.forEach((m) => newNodeElevMap.set(m.id, m.invertElevation));
+  updatedWetWells.forEach((w) => newNodeElevMap.set(w.id, w.floorElevation));
+  updatedOutfalls.forEach((o) => newNodeElevMap.set(o.id, o.invertElevation));
 
   const updatedConduits = network.conduits.map((c) => {
-    const upInv = nodeElevMap.get(c.startNodeId) ?? c.upstreamInvertM;
-    const dnInv = nodeElevMap.get(c.endNodeId) ?? c.downstreamInvertM;
+    const oldUp = oldNodeElevMap.get(c.startNodeId);
+    const oldDn = oldNodeElevMap.get(c.endNodeId);
+    const newUpNode = newNodeElevMap.get(c.startNodeId);
+    const newDnNode = newNodeElevMap.get(c.endNodeId);
+    const upOffset = oldUp !== undefined ? c.upstreamInvertM - oldUp : 0;
+    const dnOffset = oldDn !== undefined ? c.downstreamInvertM - oldDn : 0;
+    const upInv = newUpNode !== undefined ? Math.round((newUpNode + upOffset) * 100) / 100 : c.upstreamInvertM;
+    const dnInv = newDnNode !== undefined ? Math.round((newDnNode + dnOffset) * 100) / 100 : c.downstreamInvertM;
     const length = Math.max(1, c.lengthM);
     const slope = Math.round(((upInv - dnInv) / length) * 10000) / 10000;
     return {
@@ -116,6 +134,7 @@ export async function sampleAllWastewaterElevations(
     };
   });
 
+  const provList = (result.provider || '').split('+').filter((p) => p && p !== 'none');
   return {
     updatedNetwork: {
       ...network,
@@ -125,7 +144,7 @@ export async function sampleAllWastewaterElevations(
       conduits: updatedConduits,
     },
     sampledCount: elevationById.size,
-    provider: result.provider,
+    provider: provList.join('+') || 'unavailable',
   };
 }
 

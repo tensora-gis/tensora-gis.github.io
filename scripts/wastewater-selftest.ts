@@ -295,20 +295,15 @@ check(
 );
 check('1D Dynamic Wave produced multi-timestep history', dynWaveResult.timeSeries.length >= 10);
 
-// 7.4 Pressurized Surcharge & M1 Backwater Profile
+// 7.4 Pressurized Surcharge & M1 Backwater Profile (submerge real outfall OUT-101 on hillside gravity sewer)
+const baseHillside = createHillsideSteepSewerNetwork();
 const surchargedNetwork: WastewaterNetwork = {
-  ...createMunicipalWastewaterNetwork(),
-  outfalls: [
-    {
-      id: 'OUTFALL-1',
-      label: 'Submerged High-Tide Outfall',
-      type: 'outfall',
-      lat: 27.2435,
-      lng: 77.8285,
-      invertElevation: 171.0,
-      receivingWaterElevation: 173.8, // Severely submerged outfall triggering M1 backwater
-    },
-  ],
+  ...baseHillside,
+  outfalls: baseHillside.outfalls.map((o) =>
+    o.id === 'OUT-101'
+      ? { ...o, label: 'Submerged High-Tide Outfall', receivingWaterElevation: o.invertElevation + 3.2 }
+      : o
+  ),
 };
 
 const backwaterResult = runDynamicWaveSimulation(surchargedNetwork, {
@@ -319,6 +314,18 @@ const backwaterResult = runDynamicWaveSimulation(surchargedNetwork, {
 check(
   'Dynamic wave detects surcharged pipes under submerged outfall backwater',
   backwaterResult.surchargedConduitIds.length > 0
+);
+
+// Verify OFF pump causes wet well rise in Dynamic Wave (no dead-end silence or phantom pumping)
+const pumpOffNet = createMunicipalWastewaterNetwork();
+pumpOffNet.pumps[0].status = 'OFF';
+const pumpOnRes = runDynamicWaveSimulation(createMunicipalWastewaterNetwork(), { simulationDurationSec: 300, dtSec: 5.0 });
+const pumpOffRes = runDynamicWaveSimulation(pumpOffNet, { simulationDurationSec: 300, dtSec: 5.0 });
+const wwOnLast = pumpOnRes.timeSeries[pumpOnRes.timeSeries.length - 1]?.manholeHglMap['WW-1'] ?? 0;
+const wwOffLast = pumpOffRes.timeSeries[pumpOffRes.timeSeries.length - 1]?.manholeHglMap['WW-1'] ?? 0;
+check(
+  `Pump OFF causes wet well stage to rise (${wwOffLast.toFixed(2)}m > ${wwOnLast.toFixed(2)}m when ON)`,
+  wwOffLast > wwOnLast + 0.1
 );
 
 // 7.5 Two-Phase Dropshaft Entrainment & Geyser Blowout Risk

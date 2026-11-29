@@ -30,7 +30,8 @@ function waitForGisClient(): Promise<boolean> {
 export const SignInScreen: React.FC<{
   /** Resolves with the session once the credential validates, or null. */
   onAuthenticated: (credential: string) => Promise<AuthSession | null>;
-}> = ({ onAuthenticated }) => {
+  onContinueLocal?: () => void;
+}> = ({ onAuthenticated, onContinueLocal }) => {
   const buttonRef = useRef<HTMLDivElement>(null);
   const [submitting, setSubmitting] = useState(false);
   const [warning, setWarning] = useState<string | null>(null);
@@ -42,7 +43,14 @@ export const SignInScreen: React.FC<{
 
     let cancelled = false;
     void waitForGisClient().then((ok) => {
-      if (cancelled || !ok || !buttonRef.current || !window.google) return;
+      if (cancelled) return;
+      if (!ok || !window.google) {
+        setWarning(
+          'Google Sign-In script failed to load (offline or blocked by a browser extension).'
+        );
+        return;
+      }
+      if (!buttonRef.current) return;
       window.google.accounts.id.initialize({
         client_id: clientId,
         callback: (response) => {
@@ -103,8 +111,17 @@ export const SignInScreen: React.FC<{
           )}
         </p>
 
-        <div className="mt-6 flex justify-center">
-          <div ref={buttonRef} />
+        <div className="mt-6 flex flex-col items-center gap-3">
+          {configured && <div ref={buttonRef} />}
+          {!configured && onContinueLocal && (
+            <button
+              type="button"
+              onClick={onContinueLocal}
+              className="w-full rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-black hover:bg-amber-400 transition-colors cursor-pointer"
+            >
+              Continue in Local Workspace
+            </button>
+          )}
         </div>
 
         {warning && (

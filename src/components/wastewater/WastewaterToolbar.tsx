@@ -23,6 +23,8 @@ import {
   Wrench,
   Clock,
   Cpu,
+  RotateCcw,
+  BookOpen,
 } from 'lucide-react';
 import { PumpToolIcon } from '../common/PumpIcon';
 
@@ -33,6 +35,8 @@ interface WastewaterToolbarProps {
   onSelectThematic: (thematic: WastewaterThematicDisplay) => void;
   routingMethod?: 'DYNAMICWAVE' | 'KINEMATIC' | 'STEADY';
   onSelectRoutingMethod?: (method: 'DYNAMICWAVE' | 'KINEMATIC' | 'STEADY') => void;
+  designStandard?: 'CPHEEO' | 'WEF_ASCE';
+  onSelectDesignStandard?: (std: 'CPHEEO' | 'WEF_ASCE') => void;
   onRunSimulation: () => void;
   onSampleElevations: () => void;
   onToggleFlexTables: () => void;
@@ -43,7 +47,9 @@ interface WastewaterToolbarProps {
   onLoadDemo: () => void;
   onClear: () => void;
   epsHour?: number;
+  epsScrubActive?: boolean;
   onSelectEpsHour?: (hour: number) => void;
+  onResetEpsView?: () => void;
   simulationSummary: WastewaterSimulationSummary | null;
   isSimulating: boolean;
   isSamplingElevation: boolean;
@@ -56,6 +62,7 @@ interface WastewaterToolbarProps {
     wetWells: number;
     pumps: number;
     outfalls: number;
+    forceMains?: number;
   };
 }
 
@@ -66,6 +73,8 @@ export const WastewaterToolbar: React.FC<WastewaterToolbarProps> = ({
   onSelectThematic,
   routingMethod = 'DYNAMICWAVE',
   onSelectRoutingMethod,
+  designStandard = 'CPHEEO',
+  onSelectDesignStandard,
   onRunSimulation,
   onSampleElevations,
   onToggleFlexTables,
@@ -76,13 +85,15 @@ export const WastewaterToolbar: React.FC<WastewaterToolbarProps> = ({
   onLoadDemo,
   onClear,
   epsHour = 12,
+  epsScrubActive = false,
   onSelectEpsHour,
+  onResetEpsView,
   simulationSummary,
   isSimulating,
   isSamplingElevation,
   isFlexTablesOpen,
   isProfileOpen,
-  demoIndex,
+  demoIndex = 1,
   elementCounts,
 }) => {
   const tools: { id: ActiveWastewaterTool; label: string; icon: React.FC<{ className?: string }> }[] = [
@@ -96,6 +107,12 @@ export const WastewaterToolbar: React.FC<WastewaterToolbarProps> = ({
     { id: 'delete', label: 'Delete', icon: Trash2 },
     { id: 'profile-select', label: 'Profile Route', icon: TrendingUp },
   ];
+
+  const hasRunnableElements =
+    elementCounts.manholes > 0 ||
+    elementCounts.wetWells > 0 ||
+    elementCounts.outfalls > 0 ||
+    elementCounts.conduits > 0;
 
   return (
     <div className="bg-[#111] border-b border-[#222] px-3 py-2 flex flex-wrap items-center justify-between gap-2 z-20 select-none">
@@ -124,30 +141,61 @@ export const WastewaterToolbar: React.FC<WastewaterToolbarProps> = ({
       </div>
 
       {/* 2. Simulation & Analysis Trigger */}
-      <div className="flex items-center gap-1.5">
+      <div className="flex items-center gap-1.5 flex-wrap">
         <button
           onClick={onRunSimulation}
-          disabled={isSimulating || (elementCounts.manholes === 0 && elementCounts.conduits === 0)}
-          className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow-md disabled:opacity-50 transition-all cursor-pointer"
-          title="Compute SWMM gravity Manning hydraulics, velocities, capacity and export calculations"
+          disabled={isSimulating || !hasRunnableElements}
+          className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow-md disabled:opacity-50 transition-all cursor-pointer disabled:cursor-not-allowed"
+          title="Compute sewer gravity Manning, force main, and 1D Saint-Venant dynamic wave hydraulics"
         >
           <Play className="w-3.5 h-3.5 fill-current" />
           <span>{isSimulating ? 'Computing...' : 'Compute Hydraulics'}</span>
         </button>
 
-        {/* SWMM Flow Routing Solver Option */}
+        {/* Flow Routing Solver Option */}
         {onSelectRoutingMethod && (
           <div className="flex items-center gap-1 bg-[#0a0a0a] px-2 py-1 rounded-lg border border-[#222] text-xs">
             <Cpu className="w-3.5 h-3.5 text-sky-400" />
             <span className="text-[10px] text-[#737373] uppercase font-tech mr-1">Solver:</span>
             <select
               value={routingMethod}
-              onChange={(e) => onSelectRoutingMethod(e.target.value as any)}
+              onChange={(e) =>
+                onSelectRoutingMethod(e.target.value as 'DYNAMICWAVE' | 'KINEMATIC' | 'STEADY')
+              }
               className="bg-transparent text-sky-300 font-bold text-[11px] font-mono focus:outline-none cursor-pointer"
             >
-              <option value="DYNAMICWAVE" className="bg-[#111]">Dynamic Wave (SWMM)</option>
-              <option value="KINEMATIC" className="bg-[#111]">Kinematic Wave</option>
-              <option value="STEADY" className="bg-[#111]">Steady State / EPS</option>
+              <option value="DYNAMICWAVE" className="bg-[#111]">
+                Dynamic Wave (1D St-Venant)
+              </option>
+              <option value="KINEMATIC" className="bg-[#111]">
+                Kinematic Wave
+              </option>
+              <option value="STEADY" className="bg-[#111]">
+                Steady State / EPS
+              </option>
+            </select>
+          </div>
+        )}
+
+        {/* Codal Standard Selector (CPHEEO vs WEF/ASCE) */}
+        {onSelectDesignStandard && (
+          <div className="flex items-center gap-1 bg-[#0a0a0a] px-2 py-1 rounded-lg border border-[#222] text-xs">
+            <BookOpen className="w-3.5 h-3.5 text-amber-400" />
+            <span className="text-[10px] text-[#737373] uppercase font-tech mr-1">Code:</span>
+            <select
+              value={designStandard}
+              onChange={(e) =>
+                onSelectDesignStandard(e.target.value as 'CPHEEO' | 'WEF_ASCE')
+              }
+              className="bg-transparent text-amber-300 font-bold text-[11px] font-mono focus:outline-none cursor-pointer"
+              title="Select governing sewerage design standard for allowable d/D limits and DPR export"
+            >
+              <option value="CPHEEO" className="bg-[#111]">
+                CPHEEO (2013)
+              </option>
+              <option value="WEF_ASCE" className="bg-[#111]">
+                WEF / ASCE
+              </option>
             </select>
           </div>
         )}
@@ -156,12 +204,12 @@ export const WastewaterToolbar: React.FC<WastewaterToolbarProps> = ({
         <button
           onClick={onSampleElevations}
           disabled={isSamplingElevation}
-          className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#1a1a1a] hover:bg-[#222] border border-[#333] text-amber-400 hover:text-amber-300 font-medium text-xs transition-colors cursor-pointer"
-          title="Query true Earth DEM elevations (Copernicus GLO-30 / Open-Meteo) for all manholes and outfalls"
+          className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#1a1a1a] hover:bg-[#222] border border-[#333] text-amber-400 hover:text-amber-300 font-medium text-xs transition-colors cursor-pointer disabled:opacity-50"
+          title="Query true Earth DEM elevations (Copernicus GLO-30 / Open-Meteo) for manholes, wet wells, and outfalls"
         >
           <Mountain className="w-3.5 h-3.5" />
           <span className="hidden lg:inline text-[11px] font-tech">
-            {isSamplingElevation ? 'Sampling Open-Meteo DEM...' : 'Sync Real Earth DEM'}
+            {isSamplingElevation ? 'Sampling DEM...' : 'Sync Real Earth DEM'}
           </span>
         </button>
 
@@ -188,7 +236,6 @@ export const WastewaterToolbar: React.FC<WastewaterToolbarProps> = ({
 
       {/* 3. Hydraulic Workspace Tools & Advanced Modules */}
       <div className="flex items-center gap-1.5">
-        {/* Auto-Design Pipe Sizing */}
         {onApplyAutoDesign && (
           <button
             onClick={onApplyAutoDesign}
@@ -256,10 +303,12 @@ export const WastewaterToolbar: React.FC<WastewaterToolbarProps> = ({
         <button
           onClick={onLoadDemo}
           className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#1a1a1a] hover:bg-[#222] border border-[#333] text-[#aaa] hover:text-white text-xs transition-colors cursor-pointer"
-          title="Cycle through 4 engineering demo models on real terrain (Municipal, Hillside, Coastal Dual-Lift, Industrial)"
+          title="Load next engineering demo model (Municipal Gravity, Hillside Dropshaft, Coastal Dual-Lift, Industrial Park)"
         >
           <FolderOpen className="w-3.5 h-3.5 text-amber-400" />
-          <span className="text-[11px] font-tech">Demo Model ({typeof demoIndex === 'number' ? (demoIndex % 4) + 1 : 1}/4)</span>
+          <span className="text-[11px] font-tech">
+            Next Demo ({(demoIndex % 4) + 1}/4)
+          </span>
         </button>
 
         {/* Clear */}
@@ -272,55 +321,69 @@ export const WastewaterToolbar: React.FC<WastewaterToolbarProps> = ({
         </button>
       </div>
 
-      {/* EPS 24-Hour Diurnal Timeline Bar (displayed when Steady/EPS mode or when simulation has hourly points) */}
-      {routingMethod === 'STEADY' && simulationSummary?.hourlySimulationPoints && onSelectEpsHour && (
-        <div className="w-full flex items-center justify-between gap-3 px-3 py-1.5 mt-1 bg-[#0a0a0c] border border-[#222] rounded-lg text-xs font-mono">
-          <div className="flex items-center gap-2">
-            <Clock className="w-3.5 h-3.5 text-sky-400" />
-            <span className="text-white font-bold font-tech text-[11px] uppercase">
-              EPS Diurnal Time: {epsHour.toString().padStart(2, '0')}:00
-            </span>
-            <span className="text-amber-400 font-bold">
-              ({simulationSummary.hourlySimulationPoints[epsHour]?.diurnalMultiplier.toFixed(2)}x Diurnal)
-            </span>
-          </div>
+      {/* EPS 24-Hour Diurnal Timeline Bar */}
+      {simulationSummary?.hourlySimulationPoints &&
+        simulationSummary.hourlySimulationPoints.length > 0 &&
+        onSelectEpsHour && (
+          <div className="w-full flex items-center justify-between gap-3 px-3 py-1.5 mt-1 bg-[#0a0a0c] border border-[#222] rounded-lg text-xs font-mono">
+            <div className="flex items-center gap-2">
+              <Clock className="w-3.5 h-3.5 text-sky-400" />
+              <span className="text-white font-bold font-tech text-[11px] uppercase">
+                {epsScrubActive
+                  ? `Viewing Hour ${epsHour.toString().padStart(2, '0')}:00`
+                  : `24h Diurnal Timeline (${epsHour.toString().padStart(2, '0')}:00)`}
+              </span>
+              <span className="text-amber-400 font-bold">
+                ({simulationSummary.hourlySimulationPoints[epsHour]?.diurnalMultiplier.toFixed(2)}x Diurnal)
+              </span>
+              {epsScrubActive && onResetEpsView && (
+                <button
+                  onClick={onResetEpsView}
+                  className="flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#1a1a1a] hover:bg-[#252525] border border-[#333] text-sky-300 text-[10px] cursor-pointer"
+                  title="Return map and inspector to design peak / solver state"
+                >
+                  <RotateCcw className="w-2.5 h-2.5" />
+                  <span>Reset View</span>
+                </button>
+              )}
+            </div>
 
-          <div className="flex-1 max-w-md flex items-center gap-2">
-            <span className="text-[10px] text-[#666]">00:00</span>
-            <input
-              type="range"
-              min="0"
-              max="23"
-              step="1"
-              value={epsHour}
-              onChange={(e) => onSelectEpsHour(parseInt(e.target.value))}
-              className="w-full accent-amber-500 cursor-pointer"
-            />
-            <span className="text-[10px] text-[#666]">23:00</span>
-          </div>
+            <div className="flex-1 max-w-md flex items-center gap-2">
+              <span className="text-[10px] text-[#666]">00:00</span>
+              <input
+                type="range"
+                min="0"
+                max="23"
+                step="1"
+                value={epsHour}
+                onChange={(e) => onSelectEpsHour(parseInt(e.target.value, 10))}
+                className="w-full accent-amber-500 cursor-pointer"
+              />
+              <span className="text-[10px] text-[#666]">23:00</span>
+            </div>
 
-          <div className="flex items-center gap-3 text-[11px]">
-            <span className="text-[#888]">
-              Flow:{' '}
-              <strong className="text-white">
-                {simulationSummary.hourlySimulationPoints[epsHour]?.totalFlowLs.toFixed(1)} L/s
-              </strong>
-            </span>
-            <span className="text-[#888]">
-              Pump:{' '}
-              <strong
-                className={
-                  simulationSummary.hourlySimulationPoints[epsHour]?.pumpOperatingState === 'ON'
-                    ? 'text-emerald-400'
-                    : 'text-[#666]'
-                }
-              >
-                {simulationSummary.hourlySimulationPoints[epsHour]?.pumpOperatingState}
-              </strong>
-            </span>
+            <div className="flex items-center gap-3 text-[11px]">
+              <span className="text-[#888]">
+                Flow:{' '}
+                <strong className="text-white">
+                  {simulationSummary.hourlySimulationPoints[epsHour]?.totalFlowLs.toFixed(1)} L/s
+                </strong>
+              </span>
+              <span className="text-[#888]">
+                Pump:{' '}
+                <strong
+                  className={
+                    simulationSummary.hourlySimulationPoints[epsHour]?.pumpOperatingState === 'ON'
+                      ? 'text-emerald-400'
+                      : 'text-[#666]'
+                  }
+                >
+                  {simulationSummary.hourlySimulationPoints[epsHour]?.pumpOperatingState}
+                </strong>
+              </span>
+            </div>
           </div>
-        </div>
-      )}
+        )}
     </div>
   );
 };

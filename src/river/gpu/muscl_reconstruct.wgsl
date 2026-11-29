@@ -22,8 +22,8 @@ struct CellStatic {
   solidMask: u32,
   stationJ: u32,
   isBoundary: u32,
-  pad0: f32,
-  pad1: f32,
+  centerX: f32,
+  centerY: f32,
 };
 
 struct FaceData {
@@ -46,6 +46,8 @@ struct MusclFaceStates {
 @group(0) @binding(3) var<storage, read> stateIn: array<CellState>;
 @group(0) @binding(4) var<storage, read_write> faceStatesOut: array<MusclFaceStates>;
 
+const H_DRY: f32 = 0.001;
+
 fn minmod(a: f32, b: f32) -> f32 {
   if (a * b <= 0.0) {
     return 0.0;
@@ -61,6 +63,10 @@ fn vanLeer(a: f32, b: f32) -> f32 {
   return (2.0 * a * b) / (a + b);
 }
 
+fn isWetFluid(idx: i32) -> bool {
+  return idx >= 0 && cellStatic[idx].solidMask == 0u && stateIn[idx].depth > H_DRY;
+}
+
 @compute @workgroup_size(64, 1, 1)
 fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
   let idx = global_id.x;
@@ -69,105 +75,177 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
   }
 
   let stat = cellStatic[idx];
-  if (stat.solidMask == 1u) {
-    var blank: MusclFaceStates;
-    blank.hL = vec4<f32>(0.0);
-    blank.uL = vec4<f32>(0.0);
-    blank.vL = vec4<f32>(0.0);
-    blank.wseL = vec4<f32>(0.0);
-    faceStatesOut[idx] = blank;
-    return;
-  }
-
   let cur = stateIn[idx];
-  let faces = faceData[idx];
   let zC = stat.bedElevation;
   let etaC = cur.depth + zC;
 
-  // Along-stream (faces 3 to 1) and cross-stream (faces 0 to 2) neighbors
-  let nbr0 = faces.neighbors.x; // left
-  let nbr1 = faces.neighbors.y; // forward
-  let nbr2 = faces.neighbors.z; // right
-  let nbr3 = faces.neighbors.w; // backward
-
-  // Sample neighbor states with boundary fallback
-  var etaFwd = etaC; var uFwd = cur.u; var vFwd = cur.v;
-  if (nbr1 >= 0 && cellStatic[nbr1].solidMask == 0u) {
-    let s = stateIn[nbr1];
-    etaFwd = s.depth + cellStatic[nbr1].bedElevation;
-    uFwd = s.u;
-    vFwd = s.v;
+  if (stat.solidMask == 1u || cur.depth <= H_DRY) {
+    var fallback: MusclFaceStates;
+    fallback.hL = vec4<f32>(select(cur.depth, 0.0, stat.solidMask == 1u));
+    fallback.uL = vec4<f32>(select(cur.u, 0.0, stat.solidMask == 1u));
+    fallback.vL = vec4<f32>(select(cur.v, 0.0, stat.solidMask == 1u));
+    fallback.wseL = vec4<f32>(select(etaC, zC, stat.solidMask == 1u));
+    faceStatesOut[idx] = fallback;
+    return;
   }
 
-  var etaBack = etaC; var uBack = cur.u; var vBack = cur.v;
-  if (nbr3 >= 0 && cellStatic[nbr3].solidMask == 0u) {
-    let s = stateIn[nbr3];
-    etaBack = s.depth + cellStatic[nbr3].bedElevation;
-    uBack = s.u;
-    vBack = s.v;
+  let faces = faceData[idx];
+  let nbr0 = faces.neighbors.x; // -eta (bank)
+  let nbr1 = faces.neighbors.y; // +xi (downstream)
+  let nbr2 = faces.neighbors.z; // +eta (bank)
+  let nbr3 = faces.neighbors.w; // -xi (upstream)
+
+  // 1. Curvilinear metric derivatives [units/m] along xi (3 -> 1)
+  var dEtaBack: f32 = 0.0; var dHBack: f32 = 0.0; var dUBack: f32 = 0.0; var dVBack: f32 = 0.0;
+  var dEtaFwd: f32 = 0.0;  var dHFwd: f32 = 0.0;  var dUFwd: f32 = 0.0;  var dVFwd: f32 = 0.0;
+  var xiVecX: f32 = 0.0;   var xiVecY: f32 = 0.0;
+
+  if (isWetFluid(nbr3)) {
+    let nStat = cellStatic[nbr3];
+    let nSt = stateIn[nbr3];
+    let dx = stat.centerX - nStat.centerX;
+    let dy = stat.centerY - nStat.centerY;
+    let ds = max(0.25, sqrt(dx * dx + dy * dy));
+    let etaN = nSt.depth + nStat.bedElevation;
+    dEtaBack = (etaC - etaN) / ds;
+    dHBack = (cur.depth - nSt.depth) / ds;
+    dUBack = (cur.u - nSt.u) / ds;
+    dVBack = (cur.v - nSt.v) / ds;
+    xiVecX = xiVecX + dx / ds;
+    xiVecY = xiVecY + dy / ds;
+  }
+  if (isWetFluid(nbr1)) {
+    let nStat = cellStatic[nbr1];
+    let nSt = stateIn[nbr1];
+    let dx = nStat.centerX - stat.centerX;
+    let dy = nStat.centerY - stat.centerY;
+    let ds = max(0.25, sqrt(dx * dx + dy * dy));
+    let etaN = nSt.depth + nStat.bedElevation;
+    dEtaFwd = (etaN - etaC) / ds;
+    dHFwd = (nSt.depth - cur.depth) / ds;
+    dUFwd = (nSt.u - cur.u) / ds;
+    dVFwd = (nSt.v - cur.v) / ds;
+    xiVecX = xiVecX + dx / ds;
+    xiVecY = xiVecY + dy / ds;
   }
 
-  var etaLeft = etaC; var uLeft = cur.u; var vLeft = cur.v;
-  if (nbr0 >= 0 && cellStatic[nbr0].solidMask == 0u) {
-    let s = stateIn[nbr0];
-    etaLeft = s.depth + cellStatic[nbr0].bedElevation;
-    uLeft = s.u;
-    vLeft = s.v;
+  let dEta_dXi = minmod(dEtaBack, dEtaFwd);
+  let dH_dXi = minmod(dHBack, dHFwd);
+  let dU_dXi = minmod(dUBack, dUFwd);
+  let dV_dXi = minmod(dVBack, dVFwd);
+
+  // 2. Curvilinear metric derivatives [units/m] along eta (0 -> 2)
+  var dEtaLeft: f32 = 0.0;  var dHLeft: f32 = 0.0;  var dULeft: f32 = 0.0;  var dVLeft: f32 = 0.0;
+  var dEtaRight: f32 = 0.0; var dHRight: f32 = 0.0; var dURight: f32 = 0.0; var dVRight: f32 = 0.0;
+  var etaVecX: f32 = 0.0;   var etaVecY: f32 = 0.0;
+
+  if (isWetFluid(nbr0)) {
+    let nStat = cellStatic[nbr0];
+    let nSt = stateIn[nbr0];
+    let dx = stat.centerX - nStat.centerX;
+    let dy = stat.centerY - nStat.centerY;
+    let ds = max(0.25, sqrt(dx * dx + dy * dy));
+    let etaN = nSt.depth + nStat.bedElevation;
+    dEtaLeft = (etaC - etaN) / ds;
+    dHLeft = (cur.depth - nSt.depth) / ds;
+    dULeft = (cur.u - nSt.u) / ds;
+    dVLeft = (cur.v - nSt.v) / ds;
+    etaVecX = etaVecX + dx / ds;
+    etaVecY = etaVecY + dy / ds;
+  }
+  if (isWetFluid(nbr2)) {
+    let nStat = cellStatic[nbr2];
+    let nSt = stateIn[nbr2];
+    let dx = nStat.centerX - stat.centerX;
+    let dy = nStat.centerY - stat.centerY;
+    let ds = max(0.25, sqrt(dx * dx + dy * dy));
+    let etaN = nSt.depth + nStat.bedElevation;
+    dEtaRight = (etaN - etaC) / ds;
+    dHRight = (nSt.depth - cur.depth) / ds;
+    dURight = (nSt.u - cur.u) / ds;
+    dVRight = (nSt.v - cur.v) / ds;
+    etaVecX = etaVecX + dx / ds;
+    etaVecY = etaVecY + dy / ds;
   }
 
-  var etaRight = etaC; var uRight = cur.u; var vRight = cur.v;
-  if (nbr2 >= 0 && cellStatic[nbr2].solidMask == 0u) {
-    let s = stateIn[nbr2];
-    etaRight = s.depth + cellStatic[nbr2].bedElevation;
-    uRight = s.u;
-    vRight = s.v;
+  let dEta_dEta = minmod(dEtaLeft, dEtaRight);
+  let dH_dEta = minmod(dHLeft, dHRight);
+  let dU_dEta = minmod(dULeft, dURight);
+  let dV_dEta = minmod(dVLeft, dVRight);
+
+  // 3. Transform local (d/dXi, d/dEta) into global Cartesian (d/dx, d/dy)
+  let xiLen = sqrt(xiVecX * xiVecX + xiVecY * xiVecY);
+  let etaLen = sqrt(etaVecX * etaVecX + etaVecY * etaVecY);
+  let eXiX = select(faces.faceNormalsX.y, xiVecX / max(xiLen, 1.0e-6), xiLen > 1.0e-6);
+  let eXiY = select(faces.faceNormalsY.y, xiVecY / max(xiLen, 1.0e-6), xiLen > 1.0e-6);
+  let eEtaX = select(faces.faceNormalsX.z, etaVecX / max(etaLen, 1.0e-6), etaLen > 1.0e-6);
+  let eEtaY = select(faces.faceNormalsY.z, etaVecY / max(etaLen, 1.0e-6), etaLen > 1.0e-6);
+
+  let det = eXiX * eEtaY - eXiY * eEtaX;
+  var dEtaX: f32 = 0.0; var dEtaY: f32 = 0.0;
+  var dHX: f32 = 0.0;   var dHY: f32 = 0.0;
+  var dUX: f32 = 0.0;   var dUY: f32 = 0.0;
+  var dVX: f32 = 0.0;   var dVY: f32 = 0.0;
+
+  if (abs(det) > 1.0e-4) {
+    let invDet = 1.0 / det;
+    dEtaX = invDet * (eEtaY * dEta_dXi - eXiY * dEta_dEta);
+    dEtaY = invDet * (-eEtaX * dEta_dXi + eXiX * dEta_dEta);
+    dHX = invDet * (eEtaY * dH_dXi - eXiY * dH_dEta);
+    dHY = invDet * (-eEtaX * dH_dXi + eXiX * dH_dEta);
+    dUX = invDet * (eEtaY * dU_dXi - eXiY * dU_dEta);
+    dUY = invDet * (-eEtaX * dU_dXi + eXiX * dU_dEta);
+    dVX = invDet * (eEtaY * dV_dXi - eXiY * dV_dEta);
+    dVY = invDet * (-eEtaX * dV_dXi + eXiX * dV_dEta);
   }
 
-  // 1. Minmod slope limiting on characteristic state variables
-  let sigmaEta_x = minmod(etaC - etaBack, etaFwd - etaC);
-  let sigmaU_x   = minmod(cur.u - uBack, uFwd - cur.u);
-  let sigmaV_x   = minmod(cur.v - vBack, vFwd - cur.v);
-
-  let sigmaEta_y = minmod(etaC - etaLeft, etaRight - etaC);
-  let sigmaU_y   = minmod(cur.u - uLeft, uRight - cur.u);
-  let sigmaV_y   = minmod(cur.v - vLeft, vRight - cur.v);
-
-  // 2. Half-time step Hancock predictor (Euler predictor at cell centroid)
+  // 4. Full 2D Hancock half-time predictor
   let halfDt = 0.5 * params.dtSec;
-  let etaPred = etaC - halfDt * (cur.u * sigmaEta_x + cur.v * sigmaEta_y);
-  let uPred   = cur.u - halfDt * (cur.u * sigmaU_x + params.g * sigmaEta_x);
-  let vPred   = cur.v - halfDt * (cur.v * sigmaV_y + params.g * sigmaEta_y);
+  let etaPred = etaC - halfDt * (cur.depth * (dUX + dVY) + cur.u * dHX + cur.v * dHY);
+  let uPred   = cur.u - halfDt * (cur.u * dUX + cur.v * dUY + params.g * dEtaX);
+  let vPred   = cur.v - halfDt * (cur.u * dVX + cur.v * dVY + params.g * dEtaY);
 
-  // 3. Extrapolate reconstructed face states to all 4 cell faces
+  // 5. Extrapolate to each face using true physical half-distances [m]
+  var hArr: array<f32, 4>;
+  var uArr: array<f32, 4>;
+  var vArr: array<f32, 4>;
+  var wArr: array<f32, 4>;
+
+  for (var f: u32 = 0u; f < 4u; f = f + 1u) {
+    let nbr = faces.neighbors[f];
+    if (!isWetFluid(nbr)) {
+      hArr[f] = cur.depth;
+      uArr[f] = cur.u;
+      vArr[f] = cur.v;
+      wArr[f] = etaC;
+    } else {
+      let fLen = max(0.25, faces.faceLengths[f]);
+      let nStat = cellStatic[nbr];
+      let cDist = max(0.25, sqrt((nStat.centerX - stat.centerX) * (nStat.centerX - stat.centerX) + (nStat.centerY - stat.centerY) * (nStat.centerY - stat.centerY)));
+      let halfDist = min(0.5 * (stat.cellArea / fLen), 0.5 * cDist);
+      let dfx = halfDist * faces.faceNormalsX[f];
+      let dfy = halfDist * faces.faceNormalsY[f];
+
+      let etaFace = etaPred + dEtaX * dfx + dEtaY * dfy;
+      let hFace = max(0.0, etaFace - zC);
+      if (hFace <= H_DRY) {
+        hArr[f] = 0.0;
+        uArr[f] = 0.0;
+        vArr[f] = 0.0;
+        wArr[f] = zC;
+      } else {
+        hArr[f] = hFace;
+        uArr[f] = uPred + dUX * dfx + dUY * dfy;
+        vArr[f] = vPred + dVX * dfx + dVY * dfy;
+        wArr[f] = etaFace;
+      }
+    }
+  }
+
   var outFace: MusclFaceStates;
-
-  // Face 0 (Left: -y direction)
-  let eta0 = etaPred - 0.5 * sigmaEta_y;
-  outFace.wseL.x = eta0;
-  outFace.hL.x = max(0.0, eta0 - zC);
-  outFace.uL.x = uPred - 0.5 * sigmaU_y;
-  outFace.vL.x = vPred - 0.5 * sigmaV_y;
-
-  // Face 1 (Forward: +x direction)
-  let eta1 = etaPred + 0.5 * sigmaEta_x;
-  outFace.wseL.y = eta1;
-  outFace.hL.y = max(0.0, eta1 - zC);
-  outFace.uL.y = uPred + 0.5 * sigmaU_x;
-  outFace.vL.y = vPred + 0.5 * sigmaV_x;
-
-  // Face 2 (Right: +y direction)
-  let eta2 = etaPred + 0.5 * sigmaEta_y;
-  outFace.wseL.z = eta2;
-  outFace.hL.z = max(0.0, eta2 - zC);
-  outFace.uL.z = uPred + 0.5 * sigmaU_y;
-  outFace.vL.z = vPred + 0.5 * sigmaV_y;
-
-  // Face 3 (Backward: -x direction)
-  let eta3 = etaPred - 0.5 * sigmaEta_x;
-  outFace.wseL.w = eta3;
-  outFace.hL.w = max(0.0, eta3 - zC);
-  outFace.uL.w = uPred - 0.5 * sigmaU_x;
-  outFace.vL.w = vPred - 0.5 * sigmaV_x;
-
+  outFace.hL = vec4<f32>(hArr[0], hArr[1], hArr[2], hArr[3]);
+  outFace.uL = vec4<f32>(uArr[0], uArr[1], uArr[2], uArr[3]);
+  outFace.vL = vec4<f32>(vArr[0], vArr[1], vArr[2], vArr[3]);
+  outFace.wseL = vec4<f32>(wArr[0], wArr[1], wArr[2], wArr[3]);
   faceStatesOut[idx] = outFace;
 }

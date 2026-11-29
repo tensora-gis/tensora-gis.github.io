@@ -51,6 +51,11 @@ async function run() {
   if (!realReach.centerline || realReach.centerline.length < 2) {
     throw new Error('Reach construction failed to build centerline');
   }
+  const upElev = realReach.centerline[0].bedElevationM!;
+  const dnElev = realReach.centerline[realReach.centerline.length - 1].bedElevationM!;
+  if (!Number.isFinite(upElev) || !Number.isFinite(dnElev) || upElev < dnElev) {
+    throw new Error(`Invalid river bed profile: upstream (${upElev}) < downstream (${dnElev})`);
+  }
 
   console.log('✓ ALL GLOBAL RIVER INGESTION TESTS PASSED!\n');
 }

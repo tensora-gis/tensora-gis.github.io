@@ -27,6 +27,9 @@ import {
 interface WaterSimulationResultsModalProps {
   network: WaterDistributionNetwork;
   summary: SimulationSummary | null;
+  transientScenario?: 'PUMP_TRIP' | 'VALVE_CLOSURE';
+  transientTimeSec?: number;
+  onRerunTransient?: (scenario: 'PUMP_TRIP' | 'VALVE_CLOSURE', timeSec: number) => void;
   onClose: () => void;
   onExportExcel?: () => void;
   onExportInp?: () => void;
@@ -46,12 +49,17 @@ type WaterReportTab =
 export const WaterSimulationResultsModal: React.FC<WaterSimulationResultsModalProps> = ({
   network,
   summary,
+  transientScenario = 'PUMP_TRIP',
+  transientTimeSec = 1.5,
+  onRerunTransient,
   onClose,
   onExportExcel,
   onExportInp,
   onApplyAutoDesign,
 }) => {
   const [activeTab, setActiveTab] = useState<WaterReportTab>('summary');
+  const [scenInput, setScenInput] = useState<'PUMP_TRIP' | 'VALVE_CLOSURE'>(transientScenario);
+  const [tcInput, setTcInput] = useState<number>(transientTimeSec);
 
   if (!summary || typeof document === 'undefined') return null;
 
@@ -383,7 +391,13 @@ export const WaterSimulationResultsModal: React.FC<WaterSimulationResultsModalPr
                 <span className="font-tech text-white uppercase font-bold tracking-wider">
                   Pipe Link Hydraulic Performance Schedule ({network.pipes.length} pipes)
                 </span>
-                <span className="text-[#888]">Hazen-Williams Headloss Formulation</span>
+                <span className="text-[#888]">
+                  {network.headlossFormula === 'D-W'
+                    ? 'Darcy-Weisbach Headloss Formulation'
+                    : network.headlossFormula === 'C-M'
+                    ? 'Chezy-Manning Headloss Formulation'
+                    : 'Hazen-Williams Headloss Formulation'}
+                </span>
               </div>
               <div className="overflow-x-auto border border-[#222] rounded-lg">
                 <table className="w-full text-left border-collapse text-[11px]">
@@ -488,8 +502,8 @@ export const WaterSimulationResultsModal: React.FC<WaterSimulationResultsModalPr
                               <span className="text-[9px] px-1.5 py-0.5 rounded bg-red-500/20 text-red-300 font-bold">NEGATIVE</span>
                             ) : p < 15 ? (
                               <span className="text-[9px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300">LOW (&lt;15m)</span>
-                            ) : p > 60 ? (
-                              <span className="text-[9px] px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-300">HIGH (&gt;60m)</span>
+                            ) : p > 75 ? (
+                              <span className="text-[9px] px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-300">EXCESSIVE (&gt;75m)</span>
                             ) : (
                               <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300">NORMAL</span>
                             )}
@@ -540,9 +554,15 @@ export const WaterSimulationResultsModal: React.FC<WaterSimulationResultsModalPr
                           <td className="p-2 text-white font-mono">{p.designHead}</td>
                           <td className="p-2 text-emerald-400 font-bold font-mono">{p.operatingFlow?.toFixed(2)}</td>
                           <td className="p-2 text-emerald-400 font-bold font-mono">{p.operatingHead?.toFixed(2)}</td>
-                          <td className="p-2 text-amber-400 font-bold font-mono">{p.powerKw} kW</td>
+                          <td className="p-2 text-amber-400 font-bold font-mono">{p.operatingPowerKw ?? p.powerKw} kW</td>
                           <td className="p-2">
-                            <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-bold">
+                            <span
+                              className={`text-[9px] px-1.5 py-0.5 rounded font-bold ${
+                                p.status === 'OPEN'
+                                  ? 'bg-emerald-500/20 text-emerald-300'
+                                  : 'bg-red-500/20 text-red-300'
+                              }`}
+                            >
                               {p.status}
                             </span>
                           </td>
@@ -787,20 +807,45 @@ export const WaterSimulationResultsModal: React.FC<WaterSimulationResultsModalPr
           {/* TAB 8: TRANSIENT SURGE & WATER HAMMER (HAMMER ENGINE) */}
           {activeTab === 'transient' && (
             <div className="space-y-4">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <span className="font-tech text-white uppercase font-bold tracking-wider text-xs block">
-                    Hydraulic Transient Surge & Water Hammer Analysis (Surge Engine)
+                    Hydraulic Transient Surge & Water Hammer Analysis (1D MOC + DVCM Solver)
                   </span>
                   <span className="text-[11px] text-[#888]">
                     Joukowsky & Allievi pressure wave propagation, acoustic wave speeds, column separation cavitation, and protection device sizing.
                   </span>
                 </div>
-                <div className="flex items-center gap-2">
-                  <span className="text-[10px] uppercase font-tech text-[#888]">Scenario:</span>
-                  <span className="text-amber-300 bg-amber-500/10 border border-amber-500/30 px-2 py-0.5 rounded text-[11px] font-mono font-bold">
-                    {tSummary?.scenario === 'PUMP_TRIP' ? 'Pump Power Trip' : 'Rapid Valve Closure'}
-                  </span>
+                <div className="flex items-center gap-2 bg-[#141416] border border-[#262626] rounded-lg px-2.5 py-1.5">
+                  <select
+                    value={scenInput}
+                    onChange={(e) => setScenInput(e.target.value as 'PUMP_TRIP' | 'VALVE_CLOSURE')}
+                    className="bg-[#0a0a0a] border border-[#333] rounded px-2 py-1 text-[11px] text-amber-300 font-mono"
+                  >
+                    <option value="PUMP_TRIP">Pump Power Trip</option>
+                    <option value="VALVE_CLOSURE">Rapid Valve Closure</option>
+                  </select>
+                  <label className="flex items-center gap-1 text-[10px] text-[#888]">
+                    <span>t_c (s):</span>
+                    <input
+                      type="number"
+                      step="0.1"
+                      min="0.05"
+                      max="30"
+                      value={tcInput}
+                      onChange={(e) => setTcInput(Math.max(0.05, parseFloat(e.target.value) || 0.5))}
+                      className="w-14 bg-[#0a0a0a] border border-[#333] rounded px-1.5 py-0.5 text-white font-mono text-[11px]"
+                    />
+                  </label>
+                  {onRerunTransient && (
+                    <button
+                      type="button"
+                      onClick={() => onRerunTransient(scenInput, tcInput)}
+                      className="px-2.5 py-1 rounded bg-amber-500 hover:bg-amber-400 text-[#0a0a0a] font-bold text-[10px] font-tech cursor-pointer"
+                    >
+                      Run MOC
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -833,7 +878,7 @@ export const WaterSimulationResultsModal: React.FC<WaterSimulationResultsModalPr
                   >
                     {tSummary?.vaporCavitationOccurred ? 'Severe Column Separation' : 'None Detected'}
                   </span>
-                  <span className="text-[10px] text-[#888] block">P_vap &lt; -10m H2O threshold</span>
+                  <span className="text-[10px] text-[#888] block">P_vap &lt; -9.8m H2O threshold</span>
                 </div>
                 <div className="p-3 rounded-lg bg-[#141416] border border-[#222]">
                   <span className="text-[10px] text-[#737373] block uppercase font-tech">Air Vessel Protection</span>
@@ -843,6 +888,63 @@ export const WaterSimulationResultsModal: React.FC<WaterSimulationResultsModalPr
                   <span className="text-[10px] text-[#888] block">Recommended vessel sizing</span>
                 </div>
               </div>
+
+              {/* Time-Domain MOC System Envelope Chart */}
+              {(() => {
+                const ts = tSummary?.mocResult?.timeSeries;
+                if (!ts || ts.length < 2) return null;
+                const series = ts.map((pt) => {
+                  let mx = -Infinity;
+                  let mn = Infinity;
+                  pt.nodeHeads.forEach((h) => {
+                    if (h > mx) mx = h;
+                    if (h < mn) mn = h;
+                  });
+                  return { t: pt.timeSec, mx, mn, cav: pt.maxCavityVolumeM3 };
+                });
+                const maxT = Math.max(0.1, series[series.length - 1].t);
+                const allH = series.flatMap((s) => [s.mx, s.mn]);
+                const hLo = Math.floor(Math.min(...allH) - 5);
+                const hHi = Math.ceil(Math.max(...allH) + 5);
+                const w = 720;
+                const h = 150;
+                const px = { l: 48, r: 16, t: 14, b: 22 };
+                const gx = (t: number) => px.l + (t / maxT) * (w - px.l - px.r);
+                const gy = (v: number) => h - px.b - ((v - hLo) / Math.max(1, hHi - hLo)) * (h - px.t - px.b);
+                const maxPath = `M ${series.map((s) => `${gx(s.t).toFixed(1)},${gy(s.mx).toFixed(1)}`).join(' L ')}`;
+                const minPath = `M ${series.map((s) => `${gx(s.t).toFixed(1)},${gy(s.mn).toFixed(1)}`).join(' L ')}`;
+                return (
+                  <div className="p-3 rounded-lg bg-[#141416] border border-[#222]">
+                    <div className="flex items-center justify-between mb-1.5 text-[10px] font-mono">
+                      <span className="text-sky-400 font-tech font-bold uppercase">
+                        1D MOC Transient Envelope Waveform H(t) ({series.length} frames, &Delta;t={(tSummary!.mocResult!.commonDtSec * 1000).toFixed(2)}ms)
+                      </span>
+                      <div className="flex items-center gap-3">
+                        <span className="text-rose-400">&mdash; System Max H(t)</span>
+                        <span className="text-purple-400">&mdash; System Min H(t)</span>
+                      </div>
+                    </div>
+                    <svg viewBox={`0 0 ${w} ${h}`} className="w-full h-36 font-mono text-[9px]">
+                      {[0, 0.5, 1].map((f) => {
+                        const val = hLo + f * (hHi - hLo);
+                        const yPos = gy(val);
+                        return (
+                          <g key={f}>
+                            <line x1={px.l} y1={yPos} x2={w - px.r} y2={yPos} stroke="#222" strokeDasharray="2,3" />
+                            <text x={px.l - 5} y={yPos + 3} textAnchor="end" fill="#666">
+                              {val.toFixed(0)}m
+                            </text>
+                          </g>
+                        );
+                      })}
+                      <path d={maxPath} fill="none" stroke="#f43f5e" strokeWidth="2" />
+                      <path d={minPath} fill="none" stroke="#c084fc" strokeWidth="2" />
+                      <text x={px.l} y={h - 5} fill="#666">0.0s</text>
+                      <text x={w - px.r} y={h - 5} textAnchor="end" fill="#666">{maxT.toFixed(2)}s</text>
+                    </svg>
+                  </div>
+                );
+              })()}
 
               {/* Surge Protection Device Sizing Schedule */}
               {(tSummary?.protectionDevices || []).length > 0 && (

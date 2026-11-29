@@ -19,12 +19,14 @@ export interface ReachSelectorProps {
   currentReach: RiverReachDefinition;
   onSelectReach: (reach: RiverReachDefinition) => void;
   onUpdateDischarge?: (qM3s: number) => void;
+  liveDischargeM3s?: number;
 }
 
 export const ReachSelector: React.FC<ReachSelectorProps> = ({
   currentReach,
   onSelectReach,
   onUpdateDischarge,
+  liveDischargeM3s,
 }) => {
   const [isFetchingLiveQ, setIsFetchingLiveQ] = useState(false);
   const [liveQNotice, setLiveQNotice] = useState<string | null>(null);
@@ -144,7 +146,7 @@ export const ReachSelector: React.FC<ReachSelectorProps> = ({
           W: <strong className="text-slate-200">{currentReach.meanWidthM.toFixed(0)}m</strong>
         </span>
         <span>
-          Q: <strong className="text-cyan-400">≈{currentReach.upstreamDischargeEstimateM3s}m³/s</strong>
+          Q: <strong className="text-cyan-400">≈{(liveDischargeM3s ?? currentReach.upstreamDischargeEstimateM3s ?? 0).toFixed(0)}m³/s</strong>
         </span>
         <span>
           n: <strong className="text-slate-200">{currentReach.defaultManningN.toFixed(3)}</strong>

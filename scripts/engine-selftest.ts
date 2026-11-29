@@ -628,13 +628,13 @@ console.log('\n[8] Live global DEM');
 if (!process.argv.includes('--offline')) {
   const { delineateCatchment } = await import('../src/utils/delineationEngine');
 
-  // A steep Himalayan valley, and a site near the reference corridor.
-  // `flat` marks sites whose genuine relief is under 5 m within the widest
-  // scope, so the correct behaviour there is an honest shortfall.
+  // Real Indian/global terrain sites covering steep valleys, moderate relief,
+  // and genuinely flat terrain (< 5 m relief across the widening ladder).
   const sites: [string, number, number, number, boolean][] = [
     ['Shillong (steep, high relief)', 25.5788, 91.8933, 45, false],
-    ['Agra-Delhi reference corridor', 27.2448444, 77.8258667, 37.8, true],
-    ['Deccan plateau (low relief)', 17.9, 75.9, 10, true],
+    ['Agra-Delhi corridor (moderate local relief)', 27.2448444, 77.8258667, 37.8, false],
+    ['Deccan plateau (undulating local relief)', 17.9, 75.9, 10, false],
+    ['Makgadikgadi Pan (truly flat < 5m)', -20.70, 25.55, 0, true],
   ];
 
   for (const [label, lat, lng, bearing, flat] of sites) {

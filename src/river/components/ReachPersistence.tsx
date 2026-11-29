@@ -20,7 +20,15 @@ import {
   TensoraRiverProjectArchive,
 } from '../reachSerializer';
 import { RiverDataService } from '../data/riverDataService';
+import {
+  saveReachToCache,
+  loadReachFromCache,
+  listAllCachedReaches,
+  deleteReachFromCache,
+} from '../data/indexedDbCache';
 import { triggerFileDownload } from '../export/riverExport';
+
+const PROJECT_CACHE_PREFIX = 'project-';
 
 interface ReachPersistenceProps {
   isOpen: boolean;
@@ -52,9 +60,20 @@ export const ReachPersistence: React.FC<ReachPersistenceProps> = ({
   const [saveStatus, setSaveStatus] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
+  const [savedProjects, setSavedProjects] = useState<{ id: string; name: string; timestamp: number }[]>([]);
+
+  const refreshSavedProjects = async () => {
+    const all = await listAllCachedReaches(0);
+    setSavedProjects(
+      all
+        .filter((entry) => entry.id.startsWith(PROJECT_CACHE_PREFIX))
+        .sort((a, b) => b.timestamp - a.timestamp)
+    );
+  };
 
   useEffect(() => {
     if (!isOpen) return;
+    refreshSavedProjects().catch(() => {});
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !isSaving) {
         e.stopPropagation();
@@ -71,14 +90,60 @@ export const ReachPersistence: React.FC<ReachPersistenceProps> = ({
     setIsSaving(true);
     setErrorMessage(null);
     try {
+      const jsonStr = serializeRiverProject({
+        reach,
+        mesh,
+        boundaries,
+        structures,
+        gauges,
+        swotObservation,
+        turbParams,
+        sedParams,
+      });
       await RiverDataService.saveReach(reach);
-      setSaveStatus('Project reach saved successfully to browser local database!');
+      await saveReachToCache(
+        `${PROJECT_CACHE_PREFIX}${reach.id}`,
+        reach.name,
+        jsonStr
+      );
+      await refreshSavedProjects();
+      setSaveStatus('Full project archive saved to IndexedDB!');
       setTimeout(() => setSaveStatus(null), 3000);
     } catch (err: any) {
       setSaveStatus(null);
       setErrorMessage(`Failed to save: ${err?.message || String(err)}`);
     } finally {
       setIsSaving(false);
+    }
+  };
+
+  const handleLoadFromIndexedDb = async (cacheId: string) => {
+    setErrorMessage(null);
+    try {
+      const cached = await loadReachFromCache(cacheId, 0);
+      if (!cached) {
+        setErrorMessage('Saved project archive was not found or has expired.');
+        await refreshSavedProjects();
+        return;
+      }
+      const archive =
+        typeof cached === 'string'
+          ? deserializeRiverProject(cached)
+          : (cached as TensoraRiverProjectArchive);
+      onLoadArchive(archive);
+      onClose();
+    } catch (err: any) {
+      setErrorMessage(`Failed to load project archive: ${err?.message || String(err)}`);
+    }
+  };
+
+  const handleDeleteFromIndexedDb = async (cacheId: string) => {
+    setErrorMessage(null);
+    try {
+      await deleteReachFromCache(cacheId);
+      await refreshSavedProjects();
+    } catch (err: any) {
+      setErrorMessage(`Failed to delete project: ${err?.message || String(err)}`);
     }
   };
 
@@ -185,6 +250,43 @@ export const ReachPersistence: React.FC<ReachPersistenceProps> = ({
             {saveStatus && (
               <div role="status" aria-live="polite" className="text-cyan-400 text-[11px]">
                 {saveStatus}
+              </div>
+            )}
+            {savedProjects.length > 0 && (
+              <div className="pt-2 border-t border-slate-800/80 space-y-1.5 max-h-36 overflow-y-auto">
+                <div className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
+                  Saved Projects ({savedProjects.length})
+                </div>
+                {savedProjects.map((item) => (
+                  <div
+                    key={item.id}
+                    className="flex items-center justify-between gap-2 px-2 py-1.5 rounded bg-slate-900 border border-slate-800"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-[11px] font-medium text-slate-200 truncate">{item.name}</div>
+                      <div className="text-[10px] text-slate-500">
+                        {new Date(item.timestamp).toLocaleString()}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleLoadFromIndexedDb(item.id)}
+                        className="px-2 py-0.5 bg-cyan-700 hover:bg-cyan-600 text-white rounded text-[10px] font-medium transition"
+                      >
+                        Load
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteFromIndexedDb(item.id)}
+                        aria-label={`Delete saved project ${item.name}`}
+                        className="px-1.5 py-0.5 bg-slate-800 hover:bg-red-900/70 text-slate-300 hover:text-red-200 rounded text-[10px] transition"
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  </div>
+                ))}
               </div>
             )}
           </div>

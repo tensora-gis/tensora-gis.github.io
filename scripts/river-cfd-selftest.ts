@@ -7,9 +7,10 @@
  * 3. Coupled Sediment Transport & Exner Morphodynamics
  * 4. Custom CAD Hydraulic Structures
  * 5. NASA SWOT Satellite Altimetry Calibration
- * 6. 6-Sheet Professional Engineering Excel (.xlsx) Generation
+ * 6. 8-Sheet DPR Engineering Excel (.xlsx) Generation & Formula Integrity
  */
 
+import ExcelJS from 'exceljs';
 import { RiverDataService } from '../src/river/data/riverDataService';
 import { RiverCfdEngine } from '../src/river/solver/riverCfdEngine';
 import { createCustomCadStructure } from '../src/river/structures/structureFlux';
@@ -141,8 +142,8 @@ async function run() {
     throw new Error('Simulation resulted in dry domain');
   }
 
-  // SWOT Altimetry Calibration Evaluation
-  const swotObs = RiverDataService.getSwotData(reach.id);
+  // SWOT / Benchmark Altimetry Calibration Evaluation
+  const swotObs = RiverDataService.getSwotData(reach.id) || RiverDataService.getBenchmarkData(reach.id);
   let calibrationResult = null;
   if (swotObs) {
     calibrationResult = evaluateSwotCalibration(mesh, engine.getState().hydro, swotObs);
@@ -151,8 +152,8 @@ async function run() {
     console.log(`  - Calibrated Manning n: ${calibrationResult.calibratedManningN}`);
   }
 
-  // Generate 6-Sheet Professional Engineering Excel Workbook
-  console.log('✓ Generating 6-Sheet Excel (.xlsx) Report...');
+  // Generate 8-Sheet DPR Engineering Excel Workbook
+  console.log('✓ Generating 8-Sheet DPR Excel (.xlsx) Report...');
   const state = engine.getState();
   const excelBuffer = await createRiverExcelWorkbook({
     reach,
@@ -171,6 +172,43 @@ async function run() {
   if (excelBuffer.byteLength < 5000) {
     throw new Error('Generated Excel file is suspiciously small');
   }
+
+  const wb = new ExcelJS.Workbook();
+  await wb.xlsx.load(excelBuffer as never);
+  const sheetNames = wb.worksheets.map((w) => w.name);
+  const expectedSheets = [
+    '00_IRC89_Codal_Constants',
+    '01_Executive_Summary',
+    '02_Worked_River_Training_Calcs',
+    '03_2D_Hydrodynamics',
+    '04_RANS_Turbulence',
+    '05_Sediment_Morphodynamics',
+    '06_Hydraulic_Structures',
+    '07_SWOT_Calibration',
+  ];
+  if (wb.worksheets.length !== 8 || !expectedSheets.every((s) => sheetNames.includes(s))) {
+    throw new Error(`Expected 8 DPR sheets (${expectedSheets.join(', ')}), got: ${sheetNames.join(', ')}`);
+  }
+
+  let formulaCount = 0;
+  for (const ws of wb.worksheets) {
+    ws.eachRow((row) => {
+      row.eachCell((cell) => {
+        const val = cell.value;
+        if (val && typeof val === 'object' && 'formula' in val) {
+          formulaCount++;
+          const checkStr = `${val.formula} ${val.result ?? ''}`;
+          if (checkStr.includes('#REF!') || checkStr.includes('#NAME?')) {
+            throw new Error(`Formula error in sheet ${ws.name} cell ${cell.address}: ${checkStr}`);
+          }
+        }
+      });
+    });
+  }
+  if (formulaCount < 10) {
+    throw new Error(`Expected >= 10 live Excel formulas in River DPR workbook, got ${formulaCount}`);
+  }
+  console.log(`✓ Verified 8-sheet DPR Excel workbook (${formulaCount} live formulas, 0 #REF!/#NAME? errors)`);
 
   engine.dispose();
   console.log('✓ ALL FULL RIVER CFD TESTS PASSED WITH 100% SUCCESS!\n');

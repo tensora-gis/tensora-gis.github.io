@@ -1,6 +1,6 @@
 import type ExcelJS from 'exceljs';
-import { SnapshotParams } from '../server/snapshotGenerator';
-import { HydrologyReport } from '../types/hydrology';
+import type { SnapshotParams } from '../server/snapshotGenerator';
+import type { HydrologyReport } from '../types/hydrology';
 import {
   DprProjectMetadata,
   getDefaultDprMetadata,
@@ -34,6 +34,16 @@ export interface StormwaterDprData {
   catchmentPolygon?: [number, number][];
   streamCoordinates?: [number, number][];
   elevationProfile?: { distanceM: number; elevationM: number; lat: number; lng: number }[];
+  hypsometryBands?: {
+    label: string;
+    lowerElevM: number;
+    upperElevM: number;
+    areaKm2: number;
+    areaFraction: number;
+    cumulativeFraction: number;
+    cumulativeAreaKm2: number;
+  }[];
+  corridorCrossSection?: { offsetM: number; groundElevM: number }[];
 }
 
 /**
@@ -198,10 +208,10 @@ export async function populateStormwaterDprWorkbook(
         ['Heavy boulders (d50 = 4.00 mm)', 'Mountainous boulder channel bed', 3.5, '—', 'IRC:SP:13-2022', 'Table 7.1'],
       ]
     : [
-        ['ASTM C76M Class III Pipe', 'Standard-strength reinforced concrete pipe', 65.0, 'kN/m/m', 'ASTM C76M-20', 'Table 3'],
-        ['ASTM C76M Class IV Pipe (Design Default)', 'Heavy-duty highway culvert pipe (Design Default)', 1.0, '—', 'ASTM C76M-20', 'Table 4'], // Row 27: C27
-        ['ASTM C76M Class V Pipe', 'Extra heavy-duty deep fill culvert pipe', 140.0, 'kN/m/m', 'ASTM C76M-20', 'Table 5'],
-        ['FHWA HEC-18 Contraction Scour Multiplier', 'Laursen clear-water contraction scour factor', 1.2, '—', 'FHWA HEC-18', 'Ch. 5'],
+        ['ASTM C76M Class III Pipe', 'Standard-strength reinforced concrete pipe (D-load)', 65.0, 'N/m/mm', 'ASTM C76M-20', 'Table 3'],
+        ['HEC-18 Flow Skew Factor (K2 Default)', 'Contraction scour alignment correction factor K2', 1.0, '—', 'FHWA HEC-18', 'Ch. 6'], // Row 27: C27
+        ['ASTM C76M Class V Pipe', 'Extra heavy-duty deep fill culvert pipe (D-load)', 140.0, 'N/m/mm', 'ASTM C76M-20', 'Table 5'],
+        ['FHWA HEC-18 Contraction Scour Multiplier', 'Clear-water contraction scour factor', 1.2, '—', 'FHWA HEC-18', 'Ch. 5'],
         ['FHWA HEC-18 Abutment Scour Multiplier', 'Froehlich abutment scour safety factor', 1.5, '—', 'FHWA HEC-18', 'Ch. 7'],
       ];
   for (const r of siltRows) {
@@ -282,19 +292,19 @@ export async function populateStormwaterDprWorkbook(
     'Design Input Value',
     'Unit',
     'Data Provenance / Standard Source',
-    '',
-    '',
-    '',
   ]);
   inHeader.height = 22;
   formatTableHeaderRow(inHeader, 6);
 
-  const L_km = Math.max(0.01, reportData.lengthOfStreamKm || 0.753);
-  const A_km2 = Math.max(0.001, reportData.catchmentAreaKm2 || 0.045);
-  const H_origin = reportData.levelStreamOriginM !== undefined ? reportData.levelStreamOriginM : 109;
-  const H_ridge = reportData.highestContourM !== undefined ? reportData.highestContourM : 117;
-  const F_rain = 65.0; // 24-hr design rainfall in mm
-  const T_storm = 1.0; // 1-hour storm duration
+  const swOpts = meta.stormwaterOptions;
+  const L_km = Math.max(0.01, reportData.lengthOfStreamKm ?? 0.753);
+  const A_km2 = Math.max(0.001, reportData.catchmentAreaKm2 ?? 0.045);
+  const H_origin = reportData.levelStreamOriginM ?? 109;
+  const H_ridge = reportData.highestContourM ?? 117;
+  const T_storm = Math.max(0.25, swOpts?.stormDurationHours ?? 1.0);
+  const designRainIntensity = Math.max(1.0, swOpts?.stormIntensityMmHr ?? 65.0);
+  const F_rain = designRainIntensity * T_storm;
+  const runoffCoeff = swOpts?.runoffCoefficient ?? 0.5;
 
   const inputDefs: [string, string, string, any, string, string][] = [
     ['H_ridge', 'Highest Ridge Watershed Divide Level', 'H_ridge', H_ridge, 'm MSL', 'DEM Sampled Highest Contour'], // Row 9: D9
@@ -302,13 +312,13 @@ export async function populateStormwaterDprWorkbook(
     ['L_stream', 'Main Stream Watercourse Length', 'L', L_km, 'km', 'Delineated Hydraulic Flow Path'], // Row 11: D11
     ['A_catchment', 'Catchment Contributing Area', 'A_km2', A_km2, 'km2', 'D8 Contributing Watershed Area'], // Row 12: D12
     ['A_hectares', 'Catchment Contributing Area in Hectares', 'A_ha', { formula: 'D12*100', result: A_km2 * 100 }, 'ha', 'Calculated (A_km2 * 100)'], // Row 13: D13
-    ['F_rainfall', '24-Hour Design Storm Rainfall Depth', 'F', F_rain, 'mm', isIndian ? 'IMD / IRC 50-Year Return Storm' : 'NOAA Atlas 14 50-Year Rainfall'], // Row 14: D14
-    ['T_duration', 'Design Storm Duration', 'T', T_storm, 'hr', 'Standard 1-Hour Duration'], // Row 15: D15
+    ['F_rainfall', `Design Storm Depth for Duration T=${T_storm.toFixed(1)}h (F)`, 'F', F_rain, 'mm', isIndian ? 'IMD / IRC Design Return Storm' : 'NOAA Atlas 14 Design Rainfall'], // Row 14: D14
+    ['T_duration', 'Design Storm Duration', 'T', T_storm, 'hr', 'Specified Design Storm Duration'], // Row 15: D15
     [
       isIndian ? 'P_coeff' : 'C_coeff',
       isIndian ? 'Runoff Coefficient (IRC Table 4.1)' : 'Runoff Coefficient (AASHTO Table 4-1)',
       isIndian ? 'P' : 'C',
-      { formula: "'00_Codal_Constants'!C11", result: 0.5 },
+      runoffCoeff === 0.5 ? { formula: "'00_Codal_Constants'!C11", result: 0.5 } : runoffCoeff,
       '—',
       isIndian ? 'IRC:SP:13-2022 Table 4.1 Lookup' : 'AASHTO Rational Method Table 4-1',
     ], // Row 16: D16
@@ -365,17 +375,17 @@ export async function populateStormwaterDprWorkbook(
   calcHeader.height = 22;
   formatTableHeaderRow(calcHeader, 9);
 
-  // Precomputed values for formula results
+  // Precomputed values for formula results (consistent units: Ic in mm/hr, cm/hr = Ic/10 for IRC 0.028)
   const deltaH_val = Math.max(0.1, H_ridge - H_origin);
   const tc_val = 0.87 * Math.pow(Math.pow(L_km, 3) / deltaH_val, 0.385);
   const Ic_val = (F_rain / T_storm) * ((T_storm + 1) / (tc_val + 1));
   const Qr_val = isIndian
-    ? 0.028 * 0.5 * 1.0 * (A_km2 * 100) * Ic_val
-    : 0.00278 * 0.5 * (A_km2 * 100) * Ic_val;
+    ? 0.028 * runoffCoeff * 1.0 * (A_km2 * 100) * (Ic_val / 10)
+    : 0.00278 * runoffCoeff * (A_km2 * 100) * Ic_val;
   const Qd_val = isIndian ? 16.75 * Math.pow(A_km2, 0.75) : 18.5 * Math.pow(A_km2, 0.68);
   const Qy_val = isIndian ? 8.5 * Math.pow(A_km2, 2 / 3) : 25.0 * Math.pow(A_km2, 0.7);
   const Qi_val = isIndian ? (124 * A_km2) / Math.sqrt(A_km2 + 10.4) : 12.0 * Math.pow(A_km2, 0.65);
-  const Qdesign_val = Math.max(Qr_val, Qd_val, Qy_val);
+  const Qdesign_val = Math.max(Qr_val, Qd_val, Qy_val, Qi_val);
 
   // Step 1.1: ΔH (Row 23)
   appendWorkedCalculationRow(ws02, {
@@ -420,8 +430,8 @@ export async function populateStormwaterDprWorkbook(
     unit: 'mm/hr',
     codalClause: isIndian ? 'IRC:SP:13-2022 Cl. 4.4.3' : 'AASHTO Drainage Manual IDF Curve',
     permissibleLimit: 'Ic >= 10.0 mm/hr',
-    complianceFormula: 'IF(E25>=10.0, "PASS", "PASS")',
-    complianceResult: 'PASS',
+    complianceFormula: 'IF(E25>=10.0, "PASS", "MARGINAL")',
+    complianceResult: Ic_val >= 10.0 ? 'PASS' : 'MARGINAL',
     numFmt: '#,##0.00',
   });
 
@@ -429,17 +439,17 @@ export async function populateStormwaterDprWorkbook(
   appendWorkedCalculationRow(ws02, {
     stepNo: 'Step 1.4',
     parameter: isIndian ? 'Rational Peak Discharge (Qr)' : 'AASHTO Rational Peak Discharge (Q)',
-    formulaSymbolic: isIndian ? 'Qr = 0.028 * P * f * A_ha * Ic' : 'Q = 0.00278 * C * A_ha * Ic',
+    formulaSymbolic: isIndian ? 'Qr = 0.028 * P * f * A_ha * (Ic / 10)' : 'Q = 0.00278 * C * A_ha * Ic',
     substitutionFormula: isIndian
-      ? 'CONCAT("0.028 * ", TEXT(D16,"0.00"), " * ", TEXT(D17,"0.00"), " * ", TEXT(D13,"0.00"), " * ", TEXT(E25,"0.00"))'
+      ? 'CONCAT("0.028 * ", TEXT(D16,"0.00"), " * ", TEXT(D17,"0.00"), " * ", TEXT(D13,"0.00"), " * (", TEXT(E25,"0.00"), " / 10)")'
       : 'CONCAT("0.00278 * ", TEXT(D16,"0.00"), " * ", TEXT(D13,"0.00"), " * ", TEXT(E25,"0.00"))',
-    computedFormula: isIndian ? '0.028*D16*D17*D13*E25' : '0.00278*D16*D13*E25',
+    computedFormula: isIndian ? '0.028*D16*D17*D13*(E25/10)' : '0.00278*D16*D13*E25',
     computedResult: Qr_val,
     unit: 'm3/s',
     codalClause: isIndian ? 'IRC:SP:13-2022 Cl. 4.4.1' : 'AASHTO / FHWA Rational Method',
     permissibleLimit: 'Q > 0 m3/s',
     complianceFormula: 'IF(E26>0, "PASS", "FAIL")',
-    complianceResult: 'PASS',
+    complianceResult: Qr_val > 0 ? 'PASS' : 'FAIL',
     numFmt: '#,##0.00',
   });
 
@@ -456,8 +466,8 @@ export async function populateStormwaterDprWorkbook(
     unit: 'm3/s',
     codalClause: isIndian ? 'IRC:SP:13-2022 Cl. 4.3.1' : 'USGS SIR 2014-5002 Eq. 4.2',
     permissibleLimit: 'Empirical verification envelope',
-    complianceFormula: 'IF(E27>0, "PASS", "PASS")',
-    complianceResult: 'PASS',
+    complianceFormula: 'IF(E27>0, "PASS", "FAIL")',
+    complianceResult: Qd_val > 0 ? 'PASS' : 'FAIL',
     numFmt: '#,##0.00',
   });
 
@@ -474,8 +484,8 @@ export async function populateStormwaterDprWorkbook(
     unit: 'm3/s',
     codalClause: isIndian ? 'IRC:SP:13-2022 Cl. 4.3.2' : 'USGS High-Runoff Regression Curve',
     permissibleLimit: 'Empirical verification envelope',
-    complianceFormula: 'IF(E28>0, "PASS", "PASS")',
-    complianceResult: 'PASS',
+    complianceFormula: 'IF(E28>0, "PASS", "FAIL")',
+    complianceResult: Qy_val > 0 ? 'PASS' : 'FAIL',
     numFmt: '#,##0.00',
   });
 
@@ -492,24 +502,27 @@ export async function populateStormwaterDprWorkbook(
     unit: 'm3/s',
     codalClause: isIndian ? 'IRC:SP:13-2022 Cl. 4.3.3' : 'USGS Semi-Arid Regression Curve',
     permissibleLimit: isIndian ? 'Western Ghats / Deccan envelope' : 'USGS Regression Check',
-    complianceFormula: 'IF(E29>0, "PASS", "PASS")',
-    complianceResult: 'PASS',
+    complianceFormula: 'IF(E29>0, "PASS", "FAIL")',
+    complianceResult: Qi_val > 0 ? 'PASS' : 'FAIL',
     numFmt: '#,##0.00',
   });
 
   // Step 1.6: Q_design (Row 30)
+  const qDesignStatus = isIndian
+    ? (Math.max(Qd_val, Qy_val, Qi_val) > 1.5 * Qr_val ? 'MARGINAL' : 'PASS')
+    : (Qdesign_val > 0 ? 'PASS' : 'FAIL');
   appendWorkedCalculationRow(ws02, {
     stepNo: 'Step 1.6',
     parameter: 'Governing Design Discharge (Q_design)',
-    formulaSymbolic: isIndian ? 'Q_design = MAX(Qr, Qd, Qy)' : 'Q_design = MAX(Q, Qp1, Qp2)',
-    substitutionFormula: 'CONCAT("MAX(", TEXT(E26,"0.00"), ", ", TEXT(E27,"0.00"), ", ", TEXT(E28,"0.00"), ")")',
-    computedFormula: 'MAX(E26,E27,E28)',
+    formulaSymbolic: isIndian ? 'Q_design = MAX(Qr, Qd, Qy, Qi)' : 'Q_design = MAX(Q, Qp1, Qp2, Qp3)',
+    substitutionFormula: 'CONCAT("MAX(", TEXT(E26,"0.00"), ", ", TEXT(E27,"0.00"), ", ", TEXT(E28,"0.00"), ", ", TEXT(E29,"0.00"), ")")',
+    computedFormula: 'MAX(E26,E27,E28,E29)',
     computedResult: Qdesign_val,
     unit: 'm3/s',
     codalClause: isIndian ? 'IRC:SP:13-2022 Cl. 4.2' : 'FHWA HDS-5 / AASHTO Design Flood',
     permissibleLimit: isIndian ? 'Max empirical <= 1.5 * Rational Qr' : 'Peak Design Envelope Check',
-    complianceFormula: isIndian ? 'IF(MAX(E27,E28)>1.5*E26, "MARGINAL", "PASS")' : 'IF(E30>0, "PASS", "PASS")',
-    complianceResult: isIndian ? (Math.max(Qd_val, Qy_val) > 1.5 * Qr_val ? 'MARGINAL' : 'PASS') : 'PASS',
+    complianceFormula: isIndian ? 'IF(MAX(E27,E28,E29)>1.5*E26, "MARGINAL", "PASS")' : 'IF(E30>0, "PASS", "FAIL")',
+    complianceResult: qDesignStatus,
     numFmt: '#,##0.00',
   });
 
@@ -551,9 +564,9 @@ export async function populateStormwaterDprWorkbook(
   culvertHeader.height = 22;
   formatTableHeaderRow(culvertHeader, 6);
 
-  const culvertDia = 1.2; // 1200 mm diameter precast concrete pipe
+  const culvertDia = Math.max(0.3, swOpts?.culvertDiameterM ?? 1.2);
   const singleAw = Math.PI * Math.pow(culvertDia / 2, 2);
-  const nBarrels = Math.max(1, Math.min(6, Math.ceil(Qdesign_val / (2.5 * singleAw))));
+  const nBarrels = Math.max(1, Math.min(8, Math.ceil(Qdesign_val / (2.5 * singleAw))));
   const barrelSlope = Math.max(0.002, deltaH_val / Math.max(10, L_km * 1000));
   const barrelLength = 24.0;
   const manningN = isIndian ? 0.015 : 0.013; // IS 458 concrete vs ASTM C76M smooth concrete
@@ -587,11 +600,11 @@ export async function populateStormwaterDprWorkbook(
     ], // Row 13: D13
     [
       'K_sf',
-      isIndian ? 'Lacey Silt Factor for Foundation Bed' : 'FHWA HEC-18 Scour Multiplier',
-      'Ksf',
+      isIndian ? 'Lacey Silt Factor for Foundation Bed' : 'FHWA HEC-18 Flow Skew Correction Factor (K2)',
+      isIndian ? 'Ksf' : 'K2',
       { formula: "'00_Codal_Constants'!C27", result: 1.0 },
       '—',
-      isIndian ? 'IRC:SP:13-2022 Table 7.1 Lookup' : 'ASTM C76M / FHWA HEC-18 Reference',
+      isIndian ? 'IRC:SP:13-2022 Table 7.1 Lookup' : 'FHWA HEC-18 Flow Angle Factor',
     ], // Row 14: D14
     [
       'Q_design',
@@ -639,10 +652,20 @@ export async function populateStormwaterDprWorkbook(
   const ha_afflux = (Math.pow(V_barrel, 2) / 19.62) * 1.1;
   const hw_ratio = (culvertDia + ha_afflux) / culvertDia;
   const Db_val = Qdesign_val / Math.max(1.0, W_regime);
-  const scourBaseFactor = isIndian ? 1.34 : 1.2;
-  const dsm_val = scourBaseFactor * Math.pow(Math.pow(Db_val, 2) / 1.0, 1 / 3);
+  const dsm_val = isIndian
+    ? 1.34 * Math.pow(Math.pow(Db_val, 2) / 1.0, 1 / 3)
+    : 0.55 * Math.pow(Db_val, 0.65) * 1.0;
   const scourMultiplier = isIndian ? 2.0 : 1.5;
   const dmax_val = scourMultiplier * dsm_val;
+
+  const qFullStatus = Qfull_val >= Qdesign_val ? 'PASS' : 'FAIL';
+  const vMin = isIndian ? 0.6 : 0.9;
+  const vMax = isIndian ? 3.0 : 4.5;
+  const vStatus = V_barrel >= vMin && V_barrel <= vMax ? 'PASS' : V_barrel < vMin ? 'MARGINAL' : 'FAIL';
+  const haLimit = isIndian ? 0.3 : 0.15;
+  const haStatus = ha_afflux <= haLimit ? 'PASS' : 'FAIL';
+  const hwLimit = isIndian ? 1.2 : 1.5;
+  const hwdStatus = hw_ratio <= hwLimit ? 'PASS' : 'FAIL';
 
   // Step 2.1: W (Row 19)
   appendWorkedCalculationRow(ws03, {
@@ -657,8 +680,8 @@ export async function populateStormwaterDprWorkbook(
     unit: 'm',
     codalClause: isIndian ? 'IRC:SP:13-2022 Cl. 5.2' : 'FHWA HDS-5 Channel Waterway',
     permissibleLimit: 'Minimum stable regime width',
-    complianceFormula: 'IF(E19>0, "PASS", "PASS")',
-    complianceResult: 'PASS',
+    complianceFormula: 'IF(E19>0, "PASS", "FAIL")',
+    complianceResult: W_regime > 0 ? 'PASS' : 'FAIL',
     numFmt: '#,##0.00',
   });
 
@@ -673,8 +696,8 @@ export async function populateStormwaterDprWorkbook(
     unit: 'm2',
     codalClause: isIndian ? 'IS 458:2021 / IRC:SP:13' : 'ASTM C76M Pipe Section',
     permissibleLimit: 'Aw > 0 m2',
-    complianceFormula: 'IF(E20>0, "PASS", "PASS")',
-    complianceResult: 'PASS',
+    complianceFormula: 'IF(E20>0, "PASS", "FAIL")',
+    complianceResult: singleAw > 0 ? 'PASS' : 'FAIL',
     numFmt: '#,##0.00',
   });
 
@@ -689,8 +712,8 @@ export async function populateStormwaterDprWorkbook(
     unit: 'm3/s',
     codalClause: isIndian ? 'IRC:SP:13-2022 Cl. 5.3' : 'FHWA HDS-5 Manning Capacity',
     permissibleLimit: 'Q_full >= Q_design',
-    complianceFormula: 'IF(E21>=D15, "PASS", "MARGINAL")',
-    complianceResult: Qfull_val >= Qdesign_val ? 'PASS' : 'MARGINAL',
+    complianceFormula: 'IF(E21>=D15, "PASS", "FAIL")',
+    complianceResult: qFullStatus,
     numFmt: '#,##0.00',
   });
 
@@ -706,9 +729,7 @@ export async function populateStormwaterDprWorkbook(
     codalClause: isIndian ? 'IRC:SP:13-2022 Cl. 5.3 & IRC:SP:50' : 'FHWA HDS-5 Sec. 3.4 / AASHTO',
     permissibleLimit: "CONCAT(TEXT('00_Codal_Constants'!C34,\"0.00\"), \" m/s <= V <= \", TEXT('00_Codal_Constants'!C35,\"0.00\"), \" m/s\")",
     complianceFormula: "IF(AND(E22>='00_Codal_Constants'!C34, E22<='00_Codal_Constants'!C35), \"PASS\", IF(E22<'00_Codal_Constants'!C34, \"MARGINAL\", \"FAIL\"))",
-    complianceResult: isIndian
-      ? (V_barrel >= 0.6 && V_barrel <= 3.0 ? 'PASS' : V_barrel < 0.6 ? 'MARGINAL' : 'FAIL')
-      : (V_barrel >= 0.9 && V_barrel <= 4.5 ? 'PASS' : V_barrel < 0.9 ? 'MARGINAL' : 'FAIL'),
+    complianceResult: vStatus,
     numFmt: '#,##0.00',
   });
 
@@ -724,7 +745,7 @@ export async function populateStormwaterDprWorkbook(
     codalClause: isIndian ? 'IRC:SP:13-2022 Cl. 5.4' : 'FHWA HDS-5 / AASHTO Backwater',
     permissibleLimit: "CONCAT(\"ha <= \", TEXT('00_Codal_Constants'!C36,\"0.00\"), \" m\")",
     complianceFormula: "IF(E23<='00_Codal_Constants'!C36, \"PASS\", \"FAIL\")",
-    complianceResult: isIndian ? (ha_afflux <= 0.3 ? 'PASS' : 'FAIL') : (ha_afflux <= 0.15 ? 'PASS' : 'FAIL'),
+    complianceResult: haStatus,
     numFmt: '#,##0.00',
   });
 
@@ -740,7 +761,7 @@ export async function populateStormwaterDprWorkbook(
     codalClause: isIndian ? 'IRC:SP:13-2022 Cl. 5.4' : 'FHWA HDS-5 Sec. 3.2 Headwater',
     permissibleLimit: "CONCAT(\"HW/D <= \", TEXT('00_Codal_Constants'!C37,\"0.00\"))",
     complianceFormula: "IF(E24<='00_Codal_Constants'!C37, \"PASS\", \"FAIL\")",
-    complianceResult: isIndian ? (hw_ratio <= 1.2 ? 'PASS' : 'FAIL') : (hw_ratio <= 1.5 ? 'PASS' : 'FAIL'),
+    complianceResult: hwdStatus,
     numFmt: '#,##0.00',
   });
 
@@ -750,19 +771,19 @@ export async function populateStormwaterDprWorkbook(
     parameter: isIndian ? 'Mean Regime Scour Depth (d_sm)' : 'FHWA Contraction Scour Depth (y_s)',
     formulaSymbolic: isIndian
       ? 'd_sm = 1.34 * ((Q_design / MAX(1.0, W))^2 / Ksf)^(1/3)'
-      : 'y_s = 1.20 * ((Q_design / MAX(1.0, W))^2 / Ksf)^(1/3)',
+      : 'y_s = 0.55 * (Q_design / MAX(1.0, W))^0.65 * K2',
     substitutionFormula: isIndian
       ? 'CONCAT("1.34 * ((", TEXT(D15/MAX(1.0,E19),"0.00"), "^2 / ", TEXT(D14,"0.00"), ")^(1/3))")'
-      : 'CONCAT("1.20 * ((", TEXT(D15/MAX(1.0,E19),"0.00"), "^2 / ", TEXT(D14,"0.00"), ")^(1/3))")',
+      : 'CONCAT("0.55 * (", TEXT(D15/MAX(1.0,E19),"0.00"), ")^0.65 * ", TEXT(D14,"0.00"))',
     computedFormula: isIndian
       ? '1.34*POWER((POWER(D15/MAX(1.0,E19),2)/D14),1/3)'
-      : '1.20*POWER((POWER(D15/MAX(1.0,E19),2)/D14),1/3)',
+      : '0.55*POWER(D15/MAX(1.0,E19),0.65)*D14',
     computedResult: dsm_val,
     unit: 'm',
     codalClause: isIndian ? 'IRC:SP:13-2022 Cl. 7.2' : 'FHWA HEC-18 Contraction Scour',
     permissibleLimit: 'Contraction scour below design flood level',
-    complianceFormula: 'IF(E25>0, "PASS", "PASS")',
-    complianceResult: 'PASS',
+    complianceFormula: 'IF(E25>=0, "PASS", "FAIL")',
+    complianceResult: dsm_val >= 0 ? 'PASS' : 'FAIL',
     numFmt: '#,##0.00',
   });
 
@@ -779,8 +800,8 @@ export async function populateStormwaterDprWorkbook(
     unit: 'm',
     codalClause: isIndian ? 'IRC:78-2014 Cl. 703.2 & IRC:SP:13 Cl. 7.2' : 'FHWA HEC-18 Abutment Scour',
     permissibleLimit: 'Foundation grip level threshold',
-    complianceFormula: 'IF(E26>0, "PASS", "PASS")',
-    complianceResult: 'PASS',
+    complianceFormula: 'IF(E26>=0, "PASS", "FAIL")',
+    complianceResult: dmax_val >= 0 ? 'PASS' : 'FAIL',
     numFmt: '#,##0.00',
   });
 
@@ -858,78 +879,88 @@ export async function populateStormwaterDprWorkbook(
   kpiHeader.height = 22;
   formatTableHeaderRow(kpiHeader, 5);
 
+  const allHydraulicPass =
+    qDesignStatus !== 'FAIL' &&
+    qFullStatus === 'PASS' &&
+    vStatus === 'PASS' &&
+    haStatus === 'PASS' &&
+    hwdStatus === 'PASS';
+  const overallStatus = allHydraulicPass ? 'PASS' : 'MARGINAL';
   const kpiRows: [string, any, any, string, any][] = [
     [
       'Governing Design Flood Discharge (Q_design)',
       { formula: "'02_Hydrology_Worked_Calcs'!C30" },
       { formula: "'02_Hydrology_Worked_Calcs'!E30", result: Qdesign_val },
       'm3/s',
-      { formula: "'02_Hydrology_Worked_Calcs'!I30", result: 'PASS' },
+      { formula: "'02_Hydrology_Worked_Calcs'!I30", result: qDesignStatus },
     ],
     [
       isIndian ? 'Lacey Regime Linear Waterway (W)' : 'FHWA Regime Channel Waterway (W)',
       { formula: "'03_Culvert_Hydraulics_Scour'!C19" },
       { formula: "'03_Culvert_Hydraulics_Scour'!E19", result: W_regime },
       'm',
-      { formula: "'03_Culvert_Hydraulics_Scour'!I19", result: 'PASS' },
+      { formula: "'03_Culvert_Hydraulics_Scour'!I19", result: W_regime > 0 ? 'PASS' : 'FAIL' },
     ],
     [
       'Proposed Culvert Structure Size',
       isIndian ? 'IS 458:2021 Class NP4 Pipe Culvert' : 'ASTM C76M Class IV Reinforced Concrete Pipe',
       `${nBarrels} x ${culvertDia.toFixed(2)} m dia`,
       'nos x m',
-      'PASS',
+      qFullStatus,
     ],
     [
       'Full Barrel Flow Capacity (Q_full)',
       { formula: "'03_Culvert_Hydraulics_Scour'!C21" },
       { formula: "'03_Culvert_Hydraulics_Scour'!E21", result: Qfull_val },
       'm3/s',
-      { formula: "'03_Culvert_Hydraulics_Scour'!I21", result: 'PASS' },
+      { formula: "'03_Culvert_Hydraulics_Scour'!I21", result: qFullStatus },
     ],
     [
       'Culvert Barrel Flow Velocity (V)',
       { formula: "'03_Culvert_Hydraulics_Scour'!C22" },
       { formula: "'03_Culvert_Hydraulics_Scour'!E22", result: V_barrel },
       'm/s',
-      { formula: "'03_Culvert_Hydraulics_Scour'!I22", result: 'PASS' },
+      { formula: "'03_Culvert_Hydraulics_Scour'!I22", result: vStatus },
     ],
     [
       isIndian ? 'Upstream Backwater Afflux (ha)' : 'Upstream Backwater Afflux (ha <= 0.15m)',
       { formula: "'03_Culvert_Hydraulics_Scour'!C23" },
       { formula: "'03_Culvert_Hydraulics_Scour'!E23", result: ha_afflux },
       'm',
-      { formula: "'03_Culvert_Hydraulics_Scour'!I23", result: 'PASS' },
+      { formula: "'03_Culvert_Hydraulics_Scour'!I23", result: haStatus },
     ],
     [
       isIndian ? 'Headwater Depth Ratio (HW/D <= 1.20)' : 'Headwater Depth Ratio (HW/D <= 1.50)',
       { formula: "'03_Culvert_Hydraulics_Scour'!C24" },
       { formula: "'03_Culvert_Hydraulics_Scour'!E24", result: hw_ratio },
       '—',
-      { formula: "'03_Culvert_Hydraulics_Scour'!I24", result: 'PASS' },
+      { formula: "'03_Culvert_Hydraulics_Scour'!I24", result: hwdStatus },
     ],
     [
       isIndian ? 'Mean Regime Scour Depth (d_sm)' : 'FHWA Contraction Scour Depth (y_s)',
       { formula: "'03_Culvert_Hydraulics_Scour'!C25" },
       { formula: "'03_Culvert_Hydraulics_Scour'!E25", result: dsm_val },
       'm',
-      { formula: "'03_Culvert_Hydraulics_Scour'!I25", result: 'PASS' },
+      { formula: "'03_Culvert_Hydraulics_Scour'!I25", result: dsm_val >= 0 ? 'PASS' : 'FAIL' },
     ],
     [
       isIndian ? 'Maximum Foundation Scour Depth (d_max)' : 'Maximum Abutment Scour (y_max)',
       { formula: "'03_Culvert_Hydraulics_Scour'!C26" },
       { formula: "'03_Culvert_Hydraulics_Scour'!E26", result: dmax_val },
       'm',
-      { formula: "'03_Culvert_Hydraulics_Scour'!I26", result: 'PASS' },
+      { formula: "'03_Culvert_Hydraulics_Scour'!I26", result: dmax_val >= 0 ? 'PASS' : 'FAIL' },
     ],
     [
       'Overall Cross-Drainage Codal Compliance',
       isIndian ? 'IRC:SP:13-2022 & IRC:78-2014 Criteria' : 'FHWA HDS-5 & AASHTO Criteria',
-      isIndian ? 'IRC Codal Compliant' : 'FHWA/AASHTO Compliant',
+      allHydraulicPass
+        ? (isIndian ? 'IRC Codal Compliant' : 'FHWA/AASHTO Compliant')
+        : (isIndian ? 'Review Sizing / Limits' : 'Review Hydraulic Limits'),
       '—',
       {
-        formula: "IF(AND('02_Hydrology_Worked_Calcs'!I30<>\"FAIL\",'03_Culvert_Hydraulics_Scour'!I22=\"PASS\",'03_Culvert_Hydraulics_Scour'!I23=\"PASS\"), \"PASS\", \"MARGINAL\")",
-        result: 'PASS',
+        formula:
+          "IF(AND('02_Hydrology_Worked_Calcs'!I30<>\"FAIL\",'03_Culvert_Hydraulics_Scour'!I21=\"PASS\",'03_Culvert_Hydraulics_Scour'!I22=\"PASS\",'03_Culvert_Hydraulics_Scour'!I23=\"PASS\",'03_Culvert_Hydraulics_Scour'!I24=\"PASS\"), \"PASS\", \"MARGINAL\")",
+        result: overallStatus,
       },
     ],
   ];
@@ -1011,29 +1042,34 @@ export async function populateStormwaterDprWorkbook(
   hypHeader.height = 22;
   formatTableHeaderRow(hypHeader, 8);
 
-  const numBands = 5;
-  const bandStep = deltaH_val / numBands;
-  const fractions = [0.15, 0.25, 0.3, 0.2, 0.1]; // Standard S-shaped hypsometric profile
-  let cumPct = 0;
-  let cumArea = 0;
+  const demBands = 'hypsometryBands' in reportData ? reportData.hypsometryBands : undefined;
+  const bandsToWrite =
+    demBands && demBands.length > 0
+      ? demBands
+      : Array.from({ length: 5 }, (_, i) => {
+          const step = deltaH_val / 5;
+          const frac = 0.2;
+          return {
+            label: `Band ${i + 1}`,
+            lowerElevM: H_origin + i * step,
+            upperElevM: H_origin + (i + 1) * step,
+            areaKm2: A_km2 * frac,
+            areaFraction: frac,
+            cumulativeFraction: (i + 1) * frac,
+            cumulativeAreaKm2: A_km2 * (i + 1) * frac,
+          };
+        });
 
-  for (let i = 0; i < numBands; i++) {
-    const lower = H_origin + i * bandStep;
-    const upper = H_origin + (i + 1) * bandStep;
-    const frac = fractions[i];
-    const bArea = A_km2 * frac;
-    cumPct += frac * 100;
-    cumArea += bArea;
-
+  for (const band of bandsToWrite) {
     const row = ws04.addRow([
-      `Band ${i + 1}`,
-      `${lower.toFixed(2)} - ${upper.toFixed(2)}`,
-      lower,
-      upper,
-      bArea,
-      frac * 100,
-      cumPct,
-      cumArea,
+      band.label,
+      `${band.lowerElevM.toFixed(2)} - ${band.upperElevM.toFixed(2)}`,
+      band.lowerElevM,
+      band.upperElevM,
+      band.areaKm2,
+      band.areaFraction,
+      band.cumulativeFraction,
+      band.cumulativeAreaKm2,
     ]);
     row.height = 20;
     formatDataRow(row, 8, [true, false, true, true, true, true, true, true]);
@@ -1052,11 +1088,11 @@ export async function populateStormwaterDprWorkbook(
   const streamHeader = ws04.addRow([
     'Station No.',
     'Classification',
-    'Distance from Crossing (m)',
+    'Distance from Divide (m)',
     'Bed Elevation (m MSL)',
     'Station Latitude (°N)',
     'Station Longitude (°E)',
-    'Channel Bed Slope (%)',
+    'Local Segment Slope (%)',
     'Relief Above Culvert (m)',
   ]);
   streamHeader.height = 22;
@@ -1067,15 +1103,24 @@ export async function populateStormwaterDprWorkbook(
     for (let i = 0; i < profileCoords.length; i++) {
       const p = profileCoords[i];
       const relief = p.elevationM - H_origin;
-      const slope = p.distanceM > 0 ? (relief / p.distanceM) * 100 : 0;
+      let segSlopeFrac = 0;
+      if (i > 0) {
+        const prev = profileCoords[i - 1];
+        const ds = Math.max(1, p.distanceM - prev.distanceM);
+        segSlopeFrac = Math.max(0, (prev.elevationM - p.elevationM) / ds);
+      } else if (profileCoords.length > 1) {
+        const next = profileCoords[1];
+        const ds = Math.max(1, next.distanceM - p.distanceM);
+        segSlopeFrac = Math.max(0, (p.elevationM - next.elevationM) / ds);
+      }
       const row = ws04.addRow([
         `STN-${i + 1}`,
-        i === 0 ? 'Culvert Crossing' : i === profileCoords.length - 1 ? 'Stream Origin / Divide' : 'Reach Point',
+        i === 0 ? 'Watershed Divide (Head)' : i === profileCoords.length - 1 ? 'Culvert Crossing' : 'Natural Channel',
         p.distanceM,
         p.elevationM,
         p.lat,
         p.lng,
-        slope,
+        segSlopeFrac,
         relief,
       ]);
       row.height = 20;
@@ -1088,51 +1133,60 @@ export async function populateStormwaterDprWorkbook(
       row.getCell(8).numFmt = '#,##0.00';
     }
   } else {
-    // Generate synthetic profile stations from streamCoordinates or origin/crossing
     const coords = reportData.streamCoordinates || [];
-    const count = Math.max(5, coords.length);
-    for (let i = 0; i < count; i++) {
-      const t = i / (count - 1);
-      const dist = (1 - t) * (L_km * 1000);
-      const elev = H_origin + t * deltaH_val;
-      const c = coords[i] || [
-        reportData.latitudeDD + (t * 0.005),
-        reportData.longitudeDD + (t * 0.005),
-      ];
-      const relief = elev - H_origin;
-      const slope = dist > 0 ? (relief / dist) * 100 : 0;
-
-      const row = ws04.addRow([
-        `STN-${i + 1}`,
-        i === 0 ? 'Stream Origin' : i === count - 1 ? 'Culvert Invert' : 'Channel Invert',
-        dist,
-        elev,
-        c[0],
-        c[1],
-        slope,
-        relief,
+    if (coords.length >= 2) {
+      let runDist = 0;
+      for (let i = 0; i < coords.length; i++) {
+        const t = i / (coords.length - 1);
+        runDist = t * (L_km * 1000);
+        const elev = H_ridge - t * deltaH_val;
+        const relief = elev - H_origin;
+        const avgSlopeFrac = (deltaH_val) / Math.max(10, L_km * 1000);
+        const c = coords[i];
+        const row = ws04.addRow([
+          `STN-${i + 1}`,
+          i === 0 ? 'Watershed Divide (Head)' : i === coords.length - 1 ? 'Culvert Crossing' : 'Channel Reach',
+          runDist,
+          elev,
+          c[0],
+          c[1],
+          avgSlopeFrac,
+          relief,
+        ]);
+        row.height = 20;
+        formatDataRow(row, 8, [true, false, true, true, true, true, true, true]);
+        row.getCell(3).numFmt = '#,##0';
+        row.getCell(4).numFmt = '#,##0.00';
+        row.getCell(5).numFmt = '0.000000';
+        row.getCell(6).numFmt = '0.000000';
+        row.getCell(7).numFmt = '0.00%';
+        row.getCell(8).numFmt = '#,##0.00';
+      }
+    } else {
+      const naRow = ws04.addRow([
+        'N/A',
+        'Longitudinal elevation profile not supplied (run DEM delineation)',
+        0,
+        H_origin,
+        reportData.latitudeDD,
+        reportData.longitudeDD,
+        0,
+        0,
       ]);
-      row.height = 20;
-      formatDataRow(row, 8, [true, false, true, true, true, true, true, true]);
-      row.getCell(3).numFmt = '#,##0';
-      row.getCell(4).numFmt = '#,##0.00';
-      row.getCell(5).numFmt = '0.000000';
-      row.getCell(6).numFmt = '0.000000';
-      row.getCell(7).numFmt = '0.00%';
-      row.getCell(8).numFmt = '#,##0.00';
+      formatDataRow(naRow, 8, [true, false, true, true, true, true, true, true]);
     }
   }
 
   ws04.addRow([]);
 
-  // Section C: Corridor Formation Cross-Section Coordinates
+  // Section C: Corridor Formation Cross-Section Coordinates (DEM-sampled where available)
   buildSectionHeader(ws04, 'C. CORRIDOR FORMATION CROSS-SECTION COORDINATES AT CROSSING', 8);
   const csHeader = ws04.addRow([
     'Offset Station',
     'Cross-Section Location',
     'Offset from Centerline (m)',
-    'Natural Ground Level (m)',
-    'Proposed Formation Level (m)',
+    'DEM Ground Level (m)',
+    'Reference Crown / Invert+D+Cover (m)',
     'Embankment Height (m)',
     'Cut / Fill Designation',
     'Side Slope (H:V)',
@@ -1140,28 +1194,45 @@ export async function populateStormwaterDprWorkbook(
   csHeader.height = 22;
   formatTableHeaderRow(csHeader, 8);
 
-  const formationLevel = H_origin + 3.5; // Typical 3.5 m formation embankment above stream invert
-  const offsets = [-20, -10, -5, 0, 5, 10, 20];
-
-  for (const off of offsets) {
-    const gl = H_origin + Math.abs(off) * 0.03;
-    const embH = formationLevel - gl;
-    const row = ws04.addRow([
-      `CH ${chTag} ${off < 0 ? off : `+${off}`}`,
-      off === 0 ? 'Highway Centerline' : off < 0 ? 'Left Embankment Slope' : 'Right Embankment Slope',
-      off,
-      gl,
-      formationLevel,
-      embH,
-      embH >= 0 ? 'FILL (Embankment)' : 'CUT',
+  const sampledCs = 'corridorCrossSection' in reportData ? reportData.corridorCrossSection : undefined;
+  const crownRef = H_origin + culvertDia + 1.0; // Minimum 1.0 m cover above culvert barrel crown
+  if (sampledCs && sampledCs.length > 0) {
+    for (const pt of sampledCs) {
+      const embH = crownRef - pt.groundElevM;
+      const row = ws04.addRow([
+        `CH ${chTag} ${pt.offsetM < 0 ? pt.offsetM : `+${pt.offsetM}`}`,
+        pt.offsetM === 0 ? 'Corridor Centerline' : pt.offsetM < 0 ? 'Upstream Embankment Toe' : 'Downstream Embankment Toe',
+        pt.offsetM,
+        pt.groundElevM,
+        crownRef,
+        embH,
+        embH >= 0 ? 'FILL (Embankment)' : 'CUT',
+        '2.0 : 1.0',
+      ]);
+      row.height = 20;
+      formatDataRow(row, 8, [true, false, true, true, true, true, false, false]);
+      row.getCell(3).numFmt = '#,##0.00';
+      row.getCell(4).numFmt = '#,##0.00';
+      row.getCell(5).numFmt = '#,##0.00';
+      row.getCell(6).numFmt = '#,##0.00';
+    }
+  } else {
+    const emptyCsRow = ws04.addRow([
+      `CH ${chTag} +0`,
+      'Corridor DEM Cross-Section (Requires Full Grid Delineation)',
+      0,
+      H_origin,
+      crownRef,
+      crownRef - H_origin,
+      'INVERT REF ONLY',
       '2.0 : 1.0',
     ]);
-    row.height = 20;
-    formatDataRow(row, 8, [true, false, true, true, true, true, false, false]);
-    row.getCell(3).numFmt = '#,##0.00';
-    row.getCell(4).numFmt = '#,##0.00';
-    row.getCell(5).numFmt = '#,##0.00';
-    row.getCell(6).numFmt = '#,##0.00';
+    emptyCsRow.height = 20;
+    formatDataRow(emptyCsRow, 8, [true, false, true, true, true, true, false, false]);
+    emptyCsRow.getCell(3).numFmt = '#,##0.00';
+    emptyCsRow.getCell(4).numFmt = '#,##0.00';
+    emptyCsRow.getCell(5).numFmt = '#,##0.00';
+    emptyCsRow.getCell(6).numFmt = '#,##0.00';
   }
 }
 

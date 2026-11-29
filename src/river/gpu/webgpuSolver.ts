@@ -21,8 +21,14 @@ import {
 import { TurbulenceParameters, TurbulenceState } from '../types/turbulence';
 import { SedimentParameters, SedimentState } from '../types/sediment';
 import { RiverHydraulicStructure } from '../structures/structureTypes';
+import { computeStructureFluxModifier } from '../structures/structureFlux';
 import { IRiverSolver } from './solverFactory';
-import { createInitialHydroState } from './cpuSolver';
+import {
+  buildStructureSolidMask,
+  computeUpstreamInletMetrics,
+  createInitialHydroState,
+  interpolateUpstreamDischarge,
+} from './cpuSolver';
 import { createInitialTurbulenceState, stepTurbulenceModel } from '../turbulence/turbulenceModels';
 import { createInitialSedimentState, stepSedimentTransport } from '../sediment/sedimentTransport';
 
@@ -32,14 +38,14 @@ struct SimParams {
   rainfallRate: f32,
   upstreamQ: f32,
   upstreamH: f32,
-  meanInflowVel: f32,
+  parabolicNormDenom: f32,
   downstreamStage: f32,
-  downstreamType: u32, // 0 = normal depth, 1 = fixed stage
+  downstreamType: u32, // 0 = normal-depth, 1 = fixed-stage, 2 = critical-depth
   numCells: u32,
   ny: u32,
   g: f32,
   stepCount: u32,
-  meanWidth: f32,
+  downstreamSlope: f32,
 };
 
 struct CellStatic {
@@ -49,8 +55,12 @@ struct CellStatic {
   solidMask: u32,
   stationJ: u32,
   isBoundary: u32,
-  pad0: f32,
-  pad1: f32,
+  tribRateMs: f32,
+  nuT: f32,
+  structOpenFrac: f32,
+  structCrestElev: f32,
+  centerX: f32,
+  centerY: f32,
 };
 
 struct FaceData {
@@ -84,6 +94,12 @@ struct CellDiag {
 
 const H_DRY: f32 = 0.001;
 
+fn reflectWall(uL: f32, vL: f32, nx: f32, ny: f32) -> vec2<f32> {
+  let vnL = uL * nx + vL * ny;
+  let vtL = -uL * ny + vL * nx;
+  return vec2<f32>((-vnL) * nx - vtL * ny, (-vnL) * ny + vtL * nx);
+}
+
 @compute @workgroup_size(64)
 fn shallowWaterStep(@builtin(global_invocation_id) global_id: vec3<u32>) {
   let idx = global_id.x;
@@ -112,6 +128,8 @@ fn shallowWaterStep(@builtin(global_invocation_id) global_id: vec3<u32>) {
   var fluxSumH: f32 = 0.0;
   var fluxSumHu: f32 = 0.0;
   var fluxSumHv: f32 = 0.0;
+  var diffSumHu: f32 = 0.0;
+  var diffSumHv: f32 = 0.0;
   var sBx: f32 = 0.0;
   var sBy: f32 = 0.0;
 
@@ -146,19 +164,34 @@ fn shallowWaterStep(@builtin(global_invocation_id) global_id: vec3<u32>) {
     var zR: f32 = zL;
 
     if (nbr >= 0 && cellStatic[u32(nbr)].solidMask == 1u) {
-      // Solid obstacle boundary: reflective wall
-      uR = -uL;
-      vR = -vL;
+      // Solid obstacle boundary: pure normal reflection + no-slip viscous stress
+      let rw = reflectWall(uL, vL, nx, ny);
+      uR = rw.x;
+      vR = rw.y;
       hR = hL;
       zR = zL;
+
+      let dWall = 0.5 * max(1.0, sqrt(area));
+      let nuEff = 1.0e-4 + cs.nuT;
+      diffSumHu += nuEff * hL * ((0.0 - uL) / dWall) * len;
+      diffSumHv += nuEff * hL * ((0.0 - vL) / dWall) * len;
     } else if (nbr >= 0) {
       // Interior fluid cell
       let nbrU = u32(nbr);
+      let nbrCs = cellStatic[nbrU];
       let nbrSt = stateIn[nbrU];
       hR = nbrSt.depth;
       uR = nbrSt.u;
       vR = nbrSt.v;
-      zR = cellStatic[nbrU].bedElevation;
+      zR = nbrCs.bedElevation;
+
+      let dx = nbrCs.centerX - cs.centerX;
+      let dy = nbrCs.centerY - cs.centerY;
+      let dist = max(0.5, sqrt(dx * dx + dy * dy));
+      let hFace = 0.5 * (hL + hR);
+      let nuEffFace = 1.0e-4 + 0.5 * (cs.nuT + nbrCs.nuT);
+      diffSumHu += nuEffFace * hFace * ((uR - uL) / dist) * len;
+      diffSumHv += nuEffFace * hFace * ((vR - vL) / dist) * len;
     } else {
       // Domain boundary face
       if (nbr == -1 || (f == 3u && isBoundary == 1u)) {
@@ -166,42 +199,84 @@ fn shallowWaterStep(@builtin(global_invocation_id) global_id: vec3<u32>) {
         if (params.upstreamQ > 0.0) {
           let nyF = max(1.0, f32(params.ny));
           let eta = (stationJ + 0.5) / nyF;
-          let prof = 1.5 * 4.0 * eta * (1.0 - eta);
-          let inflowVel = min(15.0, params.meanInflowVel * prof);
-          hR = params.upstreamH;
+          let rawProf = max(0.05, 1.5 * 4.0 * eta * (1.0 - eta));
+          let qUnit = params.upstreamQ * (rawProf / max(1.0e-4, params.parabolicNormDenom));
+          let hCrit = pow((qUnit * qUnit) / params.g, 0.3333333);
+          if (hL > max(0.05, hCrit)) {
+            hR = hL;
+          } else {
+            hR = max(0.05, max(params.upstreamH, hCrit * 1.05));
+          }
+          let inflowVel = min(15.0, qUnit / max(H_DRY, hR));
           uR = -inflowVel * nx;
           vR = -inflowVel * ny;
           zR = zL;
         } else {
           // Lake-at-rest or closed upstream: reflective wall
-          let vnL = uL * nx + vL * ny;
-          let vtL = -uL * ny + vL * nx;
-          uR = (-vnL) * nx - vtL * ny;
-          vR = (-vnL) * ny + vtL * nx;
+          let rw = reflectWall(uL, vL, nx, ny);
+          uR = rw.x;
+          vR = rw.y;
           hR = hL;
           zR = zL;
         }
       } else if (nbr == -2 || (f == 1u && isBoundary == 2u)) {
-        // Downstream boundary
+        // Downstream boundary (0 = normal depth, 1 = fixed stage, 2 = critical depth)
         if (params.downstreamType == 1u) {
           hR = max(0.0, params.downstreamStage - zL);
           uR = uL;
           vR = vL;
           zR = zL;
-        } else {
+        } else if (params.downstreamType == 2u) {
           hR = hL;
-          uR = uL;
-          vR = vL;
+          if (hL > H_DRY) {
+            let vCrit = sqrt(params.g * hL);
+            uR = vCrit * nx;
+            vR = vCrit * ny;
+          } else {
+            uR = 0.0;
+            vR = 0.0;
+          }
+          zR = zL;
+        } else {
+          let s0 = max(0.0, params.downstreamSlope);
+          hR = hL;
+          if (s0 > 0.0 && hL > H_DRY) {
+            let vNorm = (1.0 / max(0.01, n)) * pow(hL, 0.6666667) * sqrt(s0);
+            let vnCur = max(0.0, uL * nx + vL * ny);
+            let outVel = max(vnCur, vNorm);
+            uR = outVel * nx;
+            vR = outVel * ny;
+          } else {
+            uR = uL;
+            vR = vL;
+          }
           zR = zL;
         }
       } else {
-        // Lateral bank wall (reflective slip)
-        let vnL = uL * nx + vL * ny;
-        let vtL = -uL * ny + vL * nx;
-        uR = (-vnL) * nx - vtL * ny;
-        vR = (-vnL) * ny + vtL * nx;
+        // Lateral bank wall (reflective wall + viscous shear)
+        let rw = reflectWall(uL, vL, nx, ny);
+        uR = rw.x;
+        vR = rw.y;
         hR = hL;
         zR = zL;
+
+        let dWall = 0.5 * max(1.0, sqrt(area));
+        let nuEff = 1.0e-4 + cs.nuT;
+        diffSumHu += nuEff * hL * ((0.0 - uL) / dWall) * len;
+        diffSumHv += nuEff * hL * ((0.0 - vL) / dWall) * len;
+      }
+    }
+
+    // Symmetrically combine hydraulic structure conveyance reduction / crest block
+    var redFactor: f32 = 1.0;
+    if (nbr >= 0 && cellStatic[u32(nbr)].solidMask == 0u) {
+      let nbrCs = cellStatic[u32(nbr)];
+      let etaMax = max(hL + zL, hR + zR);
+      if ((cs.structCrestElev > -1.0e8 && etaMax <= cs.structCrestElev) ||
+          (nbrCs.structCrestElev > -1.0e8 && etaMax <= nbrCs.structCrestElev)) {
+        redFactor = 0.0;
+      } else {
+        redFactor = min(cs.structOpenFrac, nbrCs.structOpenFrac);
       }
     }
 
@@ -212,6 +287,10 @@ fn shallowWaterStep(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
     let hStarL = max(0.0, etaL - zMax);
     let hStarR = max(0.0, etaR - zMax);
+
+    var fNormH: f32 = 0.0;
+    var fNormU: f32 = 0.0;
+    var fNormV: f32 = 0.0;
 
     if (hStarL > H_DRY || hStarR > H_DRY) {
       let vnL = uL * nx + vL * ny;
@@ -255,10 +334,6 @@ fn shallowWaterStep(@builtin(global_invocation_id) global_id: vec3<u32>) {
       let fluxNormR_u = hStarR * vnR * vnR + 0.5 * params.g * hStarR * hStarR;
       let fluxNormR_v = hStarR * vnR * vtR;
 
-      var fNormH: f32 = 0.0;
-      var fNormU: f32 = 0.0;
-      var fNormV: f32 = 0.0;
-
       if (sL >= 0.0) {
         fNormH = fluxNormL_h;
         fNormU = fluxNormL_u;
@@ -288,29 +363,35 @@ fn shallowWaterStep(@builtin(global_invocation_id) global_id: vec3<u32>) {
         fNormU = fluxNormR_u + sR * (hStarRRegion * sStar - hStarR * vnR);
         fNormV = fluxNormR_v + sR * (hStarRRegion * vtR - hStarR * vtR);
       }
-
-      let fluxHu = fNormU * nx - fNormV * ny;
-      let fluxHv = fNormU * ny + fNormV * nx;
-
-      fluxSumH += fNormH * len;
-      fluxSumHu += fluxHu * len;
-      fluxSumHv += fluxHv * len;
     }
 
-    // Audusse bed slope source term (well-balanced C-property preserving)
+    var fluxHu = fNormU * nx - fNormV * ny;
+    var fluxHv = fNormU * ny + fNormV * nx;
+    if (redFactor < 1.0) {
+      let wallP = 0.5 * params.g * hL * hL;
+      fNormH = redFactor * fNormH;
+      fluxHu = redFactor * fluxHu + (1.0 - redFactor) * wallP * nx;
+      fluxHv = redFactor * fluxHv + (1.0 - redFactor) * wallP * ny;
+    }
+
+    fluxSumH += fNormH * len;
+    fluxSumHu += fluxHu * len;
+    fluxSumHv += fluxHv * len;
+
+    // Audusse bed slope source term weighted by open conveyance (exact C-property with structures)
     let zStar = max(zL, zR);
     let hStarFace = max(0.0, hL + zL - zStar);
-    let sourceP = 0.5 * params.g * (hStarFace * hStarFace - hL * hL);
+    let sourceP = redFactor * 0.5 * params.g * (hStarFace * hStarFace - hL * hL);
     sBx += sourceP * nx * len;
     sBy += sourceP * ny * len;
   }
 
-  // Advance cell state
-  let dH = (-fluxSumH / area + params.rainfallRate) * params.dtSec;
+  // Advance cell state with rain & tributary inflows
+  let dH = (-fluxSumH / area + params.rainfallRate + cs.tribRateMs) * params.dtSec;
   let newH = max(0.0, hL + dH);
 
-  var newHu = (hL * uL) + (-fluxSumHu / area + sBx / area) * params.dtSec;
-  var newHv = (hL * vL) + (-fluxSumHv / area + sBy / area) * params.dtSec;
+  var newHu = (hL * uL) + (-fluxSumHu / area + sBx / area + diffSumHu / area) * params.dtSec;
+  var newHv = (hL * vL) + (-fluxSumHv / area + sBy / area + diffSumHv / area) * params.dtSec;
 
   // Semi-implicit bed friction attenuation
   if (newH > H_DRY) {
@@ -366,6 +447,7 @@ export class WebGpuRiverSolver implements IRiverSolver {
   private bindGroupA: any | null = null;
   private bindGroupB: any | null = null;
   private uniformBuffer: any | null = null;
+  private cellStaticBuf: any | null = null;
   private stateBufA: any | null = null;
   private stateBufB: any | null = null;
   private diagBuf: any | null = null;
@@ -376,6 +458,10 @@ export class WebGpuRiverSolver implements IRiverSolver {
   private stepCount = 0;
   private isReadbackPending = false;
   private pendingReadPromise: Promise<void> | null = null;
+  private accumulatedPhysicsDtSec = 0;
+  private dirtyGpuSteps = false;
+  private staticDirty = false;
+  private parabolicNormDenomM = 20.0;
 
   public static async isSupported(): Promise<boolean> {
     if (typeof navigator === 'undefined' || !(navigator as any).gpu) {
@@ -451,54 +537,80 @@ export class WebGpuRiverSolver implements IRiverSolver {
     }
   }
 
-  private setupGpuBuffers(): void {
-    if (!this.device || !this.mesh || !this.hydro || !this.boundaries) return;
+  private buildCellStaticBufferData(): Uint8Array {
     const n = this.numCells;
+    const mesh = this.mesh!;
+    const boundaries = this.boundaries!;
 
-    // 1. Build solid mask & pre-index structures
-    const solidMaskArr = new Uint32Array(n);
-    for (const s of this.structures) {
-      if (s.enabled && s.cellIndices) {
-        const isSolid =
-          (s as any).solidMasking === true ||
-          (s.type === 'obstacle' && (s as any).solidMasking !== false) ||
-          (s.type === 'circle' && (s as any).solidMasking !== false) ||
-          (s.type === 'bridge-pier' && (s as any).solidMasking !== false) ||
-          (s.type === 'spurdike' && (s as any).solidMasking !== false && (s.permeability === undefined || s.permeability < 0.2)) ||
-          ((s.type === 'polygon' ||
-            s.type === 'rectangle' ||
-            s.type === 'line' ||
-            s.type === 'polyline' ||
-            s.type === 'levee' ||
-            s.type === 'custom-deflector' ||
-            s.type === 'gate' ||
-            s.type === 'weir') &&
-            (s as any).solidMasking);
-        if (isSolid) {
-          for (const idx of s.cellIndices) {
-            if (idx >= 0 && idx < n) solidMaskArr[idx] = 1;
+    const solidMaskArr = buildStructureSolidMask(n, this.structures);
+    this.parabolicNormDenomM = computeUpstreamInletMetrics(mesh, solidMaskArr).parabolicNormDenomM;
+
+    const tribInflowMap = new Map<number, number>();
+    if (boundaries.tributaryInflows && boundaries.tributaryInflows.length > 0) {
+      for (const trib of boundaries.tributaryInflows) {
+        if (trib.cellIndices && trib.cellIndices.length > 0) {
+          const qPerCell = trib.dischargeM3s / trib.cellIndices.length;
+          for (const idx of trib.cellIndices) {
+            tribInflowMap.set(idx, (tribInflowMap.get(idx) || 0) + qPerCell);
           }
         }
       }
     }
 
-    // 2. Pack CellStatic buffer (32 bytes per cell: 8 floats/uints)
-    const staticBufArray = new ArrayBuffer(n * 32);
+    const structOpenFrac = new Float32Array(n);
+    const structCrestElev = new Float32Array(n);
+    structOpenFrac.fill(1.0);
+    structCrestElev.fill(-1.0e9);
+
+    for (const s of this.structures) {
+      if (!s.enabled || !s.cellIndices) continue;
+      for (const idx of s.cellIndices) {
+        if (idx < 0 || idx >= n) continue;
+        const cell = mesh.cells[idx];
+        const refLen = cell.faceLengths[1] ?? Math.sqrt(cell.areaM2);
+        const hRef = Math.max(0.25, boundaries.initialWaterDepthM || 1.0);
+        const mod = computeStructureFluxModifier(s, hRef, cell.bedElevation, hRef, cell.bedElevation, refLen);
+        structOpenFrac[idx] = Math.min(structOpenFrac[idx], mod.fluxReductionFactor);
+
+        if (s.type === 'gate' && s.openingM <= 0.01) {
+          structOpenFrac[idx] = 0.0;
+        } else if ('crestElevationM' in s && typeof s.crestElevationM === 'number' && !s.permeability) {
+          structCrestElev[idx] = Math.max(structCrestElev[idx], s.crestElevationM);
+        }
+      }
+    }
+
+    // 48 bytes per cell (12 float32/uint32 slots aligned to 16B)
+    const staticBufArray = new ArrayBuffer(n * 48);
     const staticF32 = new Float32Array(staticBufArray);
     const staticU32 = new Uint32Array(staticBufArray);
 
     for (let c = 0; c < n; c++) {
-      const cell = this.mesh.cells[c];
-      const off = c * 8;
+      const cell = mesh.cells[c];
+      const off = c * 12;
       staticF32[off + 0] = cell.bedElevation;
       staticF32[off + 1] = cell.manningN;
       staticF32[off + 2] = cell.areaM2;
       staticU32[off + 3] = solidMaskArr[c];
       staticU32[off + 4] = cell.j;
       staticU32[off + 5] = cell.isBoundary === 'upstream' ? 1 : cell.isBoundary === 'downstream' ? 2 : 0;
-      staticF32[off + 6] = 0.0; // padding
-      staticF32[off + 7] = 0.0; // padding
+      staticF32[off + 6] = (tribInflowMap.get(c) || 0) / Math.max(0.1, cell.areaM2);
+      staticF32[off + 7] = this.turb?.nuT ? this.turb.nuT[c] : 0.0;
+      staticF32[off + 8] = structOpenFrac[c];
+      staticF32[off + 9] = structCrestElev[c];
+      staticF32[off + 10] = cell.centerX;
+      staticF32[off + 11] = cell.centerY;
     }
+
+    return new Uint8Array(staticBufArray);
+  }
+
+  private setupGpuBuffers(): void {
+    if (!this.device || !this.mesh || !this.hydro || !this.boundaries) return;
+    const n = this.numCells;
+
+    // 1 & 2. Pack CellStatic buffer (48 bytes per cell: 12 floats/uints)
+    const staticBytes = this.buildCellStaticBufferData();
 
     // 3. Pack FaceData buffer (64 bytes per cell: 16 ints/floats)
     const faceBufArray = new ArrayBuffer(n * 64);
@@ -555,7 +667,7 @@ export class WebGpuRiverSolver implements IRiverSolver {
       return buf;
     };
 
-    const cellStaticBuf = createStorageBuffer(new Uint8Array(staticBufArray), 'cellStatic');
+    this.cellStaticBuf = createStorageBuffer(staticBytes, 'cellStatic');
     const faceDataBuf = createStorageBuffer(new Uint8Array(faceBufArray), 'faceData');
     this.stateBufA = createStorageBuffer(new Uint8Array(stateBufArray), 'stateA');
     this.stateBufB = createStorageBuffer(new Uint8Array(stateBufArray), 'stateB');
@@ -594,7 +706,7 @@ export class WebGpuRiverSolver implements IRiverSolver {
       layout,
       entries: [
         { binding: 0, resource: { buffer: this.uniformBuffer } },
-        { binding: 1, resource: { buffer: cellStaticBuf } },
+        { binding: 1, resource: { buffer: this.cellStaticBuf } },
         { binding: 2, resource: { buffer: faceDataBuf } },
         { binding: 3, resource: { buffer: this.stateBufA } },
         { binding: 4, resource: { buffer: this.stateBufB } },
@@ -606,7 +718,7 @@ export class WebGpuRiverSolver implements IRiverSolver {
       layout,
       entries: [
         { binding: 0, resource: { buffer: this.uniformBuffer } },
-        { binding: 1, resource: { buffer: cellStaticBuf } },
+        { binding: 1, resource: { buffer: this.cellStaticBuf } },
         { binding: 2, resource: { buffer: faceDataBuf } },
         { binding: 3, resource: { buffer: this.stateBufB } },
         { binding: 4, resource: { buffer: this.stateBufA } },
@@ -615,18 +727,80 @@ export class WebGpuRiverSolver implements IRiverSolver {
     });
   }
 
+  private applyReadbackToHostAndStepCoupledPhysics(): void {
+    if (!this.stagingBuffer || !this.hydro) return;
+    const n = this.numCells;
+
+    const mapped = this.stagingBuffer.getMappedRange();
+    const stateF32 = new Float32Array(mapped, 0, n * 4);
+    const diagF32 = new Float32Array(mapped, n * 16, n * 4);
+    const diagU32 = new Uint32Array(mapped, n * 16, n * 4);
+
+    const depth = this.hydro.depth;
+    const u = this.hydro.u;
+    const v = this.hydro.v;
+    const wse = this.hydro.wse;
+    const velMag = this.hydro.velocityMag;
+    const froude = this.hydro.froude;
+    const shear = this.hydro.shearStress;
+    const isWet = this.hydro.isWet;
+
+    for (let c = 0; c < n; c++) {
+      const off = c * 4;
+      depth[c] = stateF32[off + 0];
+      u[c] = stateF32[off + 1];
+      v[c] = stateF32[off + 2];
+      wse[c] = stateF32[off + 3];
+
+      velMag[c] = diagF32[off + 0];
+      froude[c] = diagF32[off + 1];
+      shear[c] = diagF32[off + 2];
+      isWet[c] = diagU32[off + 3];
+    }
+
+    this.stagingBuffer.unmap();
+    this.dirtyGpuSteps = false;
+
+    const syncDt = this.accumulatedPhysicsDtSec;
+    this.accumulatedPhysicsDtSec = 0;
+
+    if (syncDt > 0 && this.mesh) {
+      if (this.turbParams && this.turb) {
+        stepTurbulenceModel(this.mesh, this.hydro, this.turb, this.turbParams, syncDt);
+        this.staticDirty = true;
+      }
+      if (this.sedParams && this.sed && this.turb) {
+        const isMorpho = this.sedParams.enabled && this.stepCount % (this.sedParams.decoupledIntervalSteps || 1) === 0;
+        stepSedimentTransport(
+          syncDt,
+          this.mesh,
+          this.hydro,
+          this.turb,
+          this.sed,
+          this.sedParams,
+          this.turbParams || ({} as any),
+          isMorpho
+        );
+        if (isMorpho) this.staticDirty = true;
+      }
+    }
+  }
+
   public step(dtSec: number): void {
     if (!this.isReady || !this.device || !this.boundaries || !this.mesh || !this.hydro) {
       return;
     }
 
-    const qIn = this.boundaries.upstreamDischargeM3s || 0;
+    if (this.staticDirty && this.cellStaticBuf) {
+      this.device.queue.writeBuffer(this.cellStaticBuf, 0, this.buildCellStaticBufferData());
+      this.staticDirty = false;
+    }
+
+    const qIn = interpolateUpstreamDischarge(this.boundaries, this.hydro.timeSec);
     const initH = Math.max(0.01, this.boundaries.initialWaterDepthM || 1.0);
-    const estWidth = Math.max(5.0, this.mesh.meanWidthM || 20.0);
-    const meanInflowVel = qIn > 0 ? qIn / (estWidth * initH) : 0.0;
     const rainfallRate = (this.boundaries.rainfallMmPerHour || 0) / (3600.0 * 1000.0);
 
-    // Update Uniform parameters
+    // Update Uniform parameters (48 bytes inside 64B uniform buffer)
     const paramBuf = new ArrayBuffer(48);
     const f32View = new Float32Array(paramBuf);
     const u32View = new Uint32Array(paramBuf);
@@ -635,14 +809,19 @@ export class WebGpuRiverSolver implements IRiverSolver {
     f32View[1] = rainfallRate;
     f32View[2] = qIn;
     f32View[3] = initH;
-    f32View[4] = meanInflowVel;
-    f32View[5] = this.boundaries.downstreamStageM || 100.0;
-    u32View[6] = this.boundaries.downstreamType === 'fixed-stage' ? 1 : 0;
+    f32View[4] = this.parabolicNormDenomM;
+    f32View[5] = this.boundaries.downstreamStageM ?? 100.0;
+    u32View[6] =
+      this.boundaries.downstreamType === 'fixed-stage'
+        ? 1
+        : this.boundaries.downstreamType === 'critical-depth'
+          ? 2
+          : 0;
     u32View[7] = this.numCells;
     u32View[8] = this.mesh.ny;
     f32View[9] = 9.81;
     u32View[10] = this.stepCount;
-    f32View[11] = estWidth;
+    f32View[11] = Math.max(0.0, this.boundaries.downstreamSlope ?? 0.0);
 
     this.device.queue.writeBuffer(this.uniformBuffer, 0, paramBuf);
 
@@ -657,6 +836,9 @@ export class WebGpuRiverSolver implements IRiverSolver {
     const activeStateOut = this.pingPong === 0 ? this.stateBufB : this.stateBufA;
     const n = this.numCells;
 
+    this.accumulatedPhysicsDtSec += dtSec;
+    this.dirtyGpuSteps = true;
+
     // Asynchronous double-buffered staging buffer readback
     if (!this.isReadbackPending && this.stagingBuffer) {
       this.isReadbackPending = true;
@@ -665,52 +847,12 @@ export class WebGpuRiverSolver implements IRiverSolver {
       this.device.queue.submit([commandEncoder.finish()]);
 
       this.pendingReadPromise = this.stagingBuffer.mapAsync(1 /* GPUMapMode.READ */).then(() => {
-        if (!this.stagingBuffer || !this.hydro) {
-          this.isReadbackPending = false;
-          return;
-        }
         try {
-          const mapped = this.stagingBuffer.getMappedRange();
-          const stateF32 = new Float32Array(mapped, 0, n * 4);
-          const diagF32 = new Float32Array(mapped, n * 16, n * 4);
-          const diagU32 = new Uint32Array(mapped, n * 16, n * 4);
-
-          const depth = this.hydro.depth;
-          const u = this.hydro.u;
-          const v = this.hydro.v;
-          const wse = this.hydro.wse;
-          const velMag = this.hydro.velocityMag;
-          const froude = this.hydro.froude;
-          const shear = this.hydro.shearStress;
-          const isWet = this.hydro.isWet;
-
-          for (let c = 0; c < n; c++) {
-            const off = c * 4;
-            depth[c] = stateF32[off + 0];
-            u[c] = stateF32[off + 1];
-            v[c] = stateF32[off + 2];
-            wse[c] = stateF32[off + 3];
-
-            velMag[c] = diagF32[off + 0];
-            froude[c] = diagF32[off + 1];
-            shear[c] = diagF32[off + 2];
-            isWet[c] = diagU32[off + 3];
-          }
-
-          this.stagingBuffer.unmap();
+          this.applyReadbackToHostAndStepCoupledPhysics();
         } catch (err) {
           console.warn('Staging unmap/read error:', err);
         } finally {
           this.isReadbackPending = false;
-        }
-
-        // Advance coupled turbulence and sediment models using freshly synced hydro
-        if (this.turbParams && this.turb && this.mesh) {
-          stepTurbulenceModel(this.mesh, this.hydro, this.turb, this.turbParams, dtSec);
-        }
-        if (this.sedParams && this.sed && this.turb && this.mesh) {
-          const isMorpho = this.sedParams.enabled && this.stepCount % (this.sedParams.decoupledIntervalSteps || 1) === 0;
-          stepSedimentTransport(dtSec, this.mesh, this.hydro, this.turb, this.sed, this.sedParams, this.turbParams || ({} as any), isMorpho);
         }
       }).catch((err: any) => {
         this.isReadbackPending = false;
@@ -731,6 +873,16 @@ export class WebGpuRiverSolver implements IRiverSolver {
     if (this.isReadbackPending && this.pendingReadPromise) {
       await this.pendingReadPromise;
     }
+    if (this.dirtyGpuSteps && this.isReady && this.device && this.stagingBuffer && this.diagBuf) {
+      const n = this.numCells;
+      const latestStateBuf = this.pingPong === 1 ? this.stateBufB : this.stateBufA;
+      const enc = this.device.createCommandEncoder({ label: 'Tensora Final Readback' });
+      enc.copyBufferToBuffer(latestStateBuf, 0, this.stagingBuffer, 0, n * 16);
+      enc.copyBufferToBuffer(this.diagBuf, 0, this.stagingBuffer, n * 16, n * 16);
+      this.device.queue.submit([enc.finish()]);
+      await this.stagingBuffer.mapAsync(1);
+      this.applyReadbackToHostAndStepCoupledPhysics();
+    }
   }
 
   public getState(): {
@@ -750,10 +902,12 @@ export class WebGpuRiverSolver implements IRiverSolver {
 
   public setStructures(structures: RiverHydraulicStructure[]): void {
     this.structures = structures;
+    this.staticDirty = true;
   }
 
   public setBoundaries(boundaries: RiverBoundaryConditions): void {
     this.boundaries = boundaries;
+    this.staticDirty = true;
   }
 
   public setTurbulenceParams(params: TurbulenceParameters): void {
@@ -787,6 +941,7 @@ export class WebGpuRiverSolver implements IRiverSolver {
     this.bindGroupA = null;
     this.bindGroupB = null;
     this.uniformBuffer = null;
+    this.cellStaticBuf = null;
     this.stateBufA = null;
     this.stateBufB = null;
     this.diagBuf = null;

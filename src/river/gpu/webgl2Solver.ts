@@ -21,8 +21,14 @@ import {
 import { TurbulenceParameters, TurbulenceState } from '../types/turbulence';
 import { SedimentParameters, SedimentState } from '../types/sediment';
 import { RiverHydraulicStructure } from '../structures/structureTypes';
+import { computeStructureFluxModifier } from '../structures/structureFlux';
 import { IRiverSolver } from './solverFactory';
-import { createInitialHydroState } from './cpuSolver';
+import {
+  buildStructureSolidMask,
+  computeUpstreamInletMetrics,
+  createInitialHydroState,
+  interpolateUpstreamDischarge,
+} from './cpuSolver';
 import { createInitialTurbulenceState, stepTurbulenceModel } from '../turbulence/turbulenceModels';
 import { createInitialSedimentState, stepSedimentTransport } from '../sediment/sedimentTransport';
 
@@ -46,21 +52,29 @@ uniform sampler2D u_geomTex;  // RGBA32F: R=bedElevation, G=manningN, B=area, A=
 uniform sampler2D u_faceNormals01Tex; // RGBA32F: R=nx0, G=ny0, B=nx1, A=ny1
 uniform sampler2D u_faceNormals23Tex; // RGBA32F: R=nx2, G=ny2, B=nx3, A=ny3
 uniform sampler2D u_faceLengthsTex;   // RGBA32F: R=len0, G=len1, B=len2, A=len3
+uniform sampler2D u_extraTex;         // RGBA32F: R=tribRateMs, G=nuT, B=structOpenFrac, A=structCrestElev
+uniform sampler2D u_centersTex;       // RGBA32F: R=centerX, G=centerY, B=0, A=0
 uniform ivec2 u_gridSize;     // (nx, ny)
 
 uniform float u_dt;
 uniform float u_rainfall;
 uniform float u_upstreamQ;
 uniform float u_upstreamH;
-uniform float u_meanInflowVel;
+uniform float u_parabolicNorm;
 uniform float u_downstreamStage;
-uniform int u_downstreamType;
-uniform float u_estWidth;
+uniform int u_downstreamType; // 0 = normal-depth, 1 = fixed-stage, 2 = critical-depth
+uniform float u_downstreamSlope;
 
 layout(location = 0) out vec4 fragState; // (newH, newU, newV, newWse)
 
 const float G = 9.81;
 const float H_DRY = 0.001;
+
+vec2 reflectWall(float uL, float vL, float nxVal, float nyVal) {
+  float vnL = uL * nxVal + vL * nyVal;
+  float vtL = -uL * nyVal + vL * nxVal;
+  return vec2((-vnL) * nxVal - vtL * nyVal, (-vnL) * nyVal + vtL * nxVal);
+}
 
 void main() {
   ivec2 coord = ivec2(gl_FragCoord.xy);
@@ -81,6 +95,8 @@ void main() {
   }
 
   vec4 state = texelFetch(u_stateTex, coord, 0);
+  vec4 extra = texelFetch(u_extraTex, coord, 0);
+  vec2 cPos = texelFetch(u_centersTex, coord, 0).xy;
   float hL = state.r;
   float uL = state.g;
   float vL = state.b;
@@ -88,6 +104,8 @@ void main() {
   float fluxSumH = 0.0;
   float fluxSumHu = 0.0;
   float fluxSumHv = 0.0;
+  float diffSumHu = 0.0;
+  float diffSumHv = 0.0;
   float sBx = 0.0;
   float sBy = 0.0;
 
@@ -131,38 +149,64 @@ void main() {
     float zR = zL;
 
     bool isInside = (nCoord.x >= 0 && nCoord.x < nx && nCoord.y >= 0 && nCoord.y < ny);
+    float redFactor = 1.0;
 
     if (isInside) {
       vec4 nGeom = texelFetch(u_geomTex, nCoord, 0);
       if (nGeom.a > 0.5) {
-        // Solid wall
-        uR = -uL;
-        vR = -vL;
+        vec2 rw = reflectWall(uL, vL, nxVal, nyVal);
+        uR = rw.x;
+        vR = rw.y;
         hR = hL;
         zR = zL;
+
+        float dWall = 0.5 * max(1.0, sqrt(area));
+        float nuEff = 1.0e-4 + extra.g;
+        diffSumHu += nuEff * hL * ((0.0 - uL) / dWall) * faceLen;
+        diffSumHv += nuEff * hL * ((0.0 - vL) / dWall) * faceLen;
       } else {
         vec4 nState = texelFetch(u_stateTex, nCoord, 0);
+        vec4 nExtra = texelFetch(u_extraTex, nCoord, 0);
+        vec2 nPos = texelFetch(u_centersTex, nCoord, 0).xy;
         hR = nState.r;
         uR = nState.g;
         vR = nState.b;
         zR = nGeom.r;
+
+        float dist = max(0.5, length(nPos - cPos));
+        float hFace = 0.5 * (hL + hR);
+        float nuEffFace = 1.0e-4 + 0.5 * (extra.g + nExtra.g);
+        diffSumHu += nuEffFace * hFace * ((uR - uL) / dist) * faceLen;
+        diffSumHv += nuEffFace * hFace * ((vR - vL) / dist) * faceLen;
+
+        float etaMax = max(hL + zL, hR + zR);
+        if ((extra.a > -1.0e8 && etaMax <= extra.a) || (nExtra.a > -1.0e8 && etaMax <= nExtra.a)) {
+          redFactor = 0.0;
+        } else {
+          redFactor = min(extra.b, nExtra.b);
+        }
       }
     } else {
       // Boundary
       if (f == 3) { // Upstream
         if (u_upstreamQ > 0.0) {
           float eta = (float(j) + 0.5) / float(ny);
-          float prof = 1.5 * 4.0 * eta * (1.0 - eta);
-          float inflowVel = min(15.0, u_meanInflowVel * prof);
-          hR = u_upstreamH;
+          float rawProf = max(0.05, 1.5 * 4.0 * eta * (1.0 - eta));
+          float qUnit = u_upstreamQ * (rawProf / max(1.0e-4, u_parabolicNorm));
+          float hCrit = pow((qUnit * qUnit) / G, 0.3333333);
+          if (hL > max(0.05, hCrit)) {
+            hR = hL;
+          } else {
+            hR = max(0.05, max(u_upstreamH, hCrit * 1.05));
+          }
+          float inflowVel = min(15.0, qUnit / max(H_DRY, hR));
           uR = -inflowVel * nxVal;
           vR = -inflowVel * nyVal;
           zR = zL;
         } else {
-          float vnL = uL * nxVal + vL * nyVal;
-          float vtL = -uL * nyVal + vL * nxVal;
-          uR = (-vnL) * nxVal - vtL * nyVal;
-          vR = (-vnL) * nyVal + vtL * nxVal;
+          vec2 rw = reflectWall(uL, vL, nxVal, nyVal);
+          uR = rw.x;
+          vR = rw.y;
           hR = hL;
           zR = zL;
         }
@@ -172,19 +216,43 @@ void main() {
           uR = uL;
           vR = vL;
           zR = zL;
-        } else {
+        } else if (u_downstreamType == 2) {
           hR = hL;
-          uR = uL;
-          vR = vL;
+          if (hL > H_DRY) {
+            float vCrit = sqrt(G * hL);
+            uR = vCrit * nxVal;
+            vR = vCrit * nyVal;
+          } else {
+            uR = 0.0;
+            vR = 0.0;
+          }
+          zR = zL;
+        } else {
+          float s0 = max(0.0, u_downstreamSlope);
+          hR = hL;
+          if (s0 > 0.0 && hL > H_DRY) {
+            float vNorm = (1.0 / max(0.01, n)) * pow(hL, 0.6666667) * sqrt(s0);
+            float vnCur = max(0.0, uL * nxVal + vL * nyVal);
+            float outVel = max(vnCur, vNorm);
+            uR = outVel * nxVal;
+            vR = outVel * nyVal;
+          } else {
+            uR = uL;
+            vR = vL;
+          }
           zR = zL;
         }
       } else { // Bank
-        float vnL = uL * nxVal + vL * nyVal;
-        float vtL = -uL * nyVal + vL * nxVal;
-        uR = (-vnL) * nxVal - vtL * nyVal;
-        vR = (-vnL) * nyVal + vtL * nxVal;
+        vec2 rw = reflectWall(uL, vL, nxVal, nyVal);
+        uR = rw.x;
+        vR = rw.y;
         hR = hL;
         zR = zL;
+
+        float dWall = 0.5 * max(1.0, sqrt(area));
+        float nuEff = 1.0e-4 + extra.g;
+        diffSumHu += nuEff * hL * ((0.0 - uL) / dWall) * faceLen;
+        diffSumHv += nuEff * hL * ((0.0 - vL) / dWall) * faceLen;
       }
     }
 
@@ -195,6 +263,10 @@ void main() {
 
     float hStarL = max(0.0, etaL - zMax);
     float hStarR = max(0.0, etaR - zMax);
+
+    float fNormH = 0.0;
+    float fNormU = 0.0;
+    float fNormV = 0.0;
 
     if (hStarL > H_DRY || hStarR > H_DRY) {
       float vnL = uL * nxVal + vL * nyVal;
@@ -238,10 +310,6 @@ void main() {
       float fluxNormR_u = hStarR * vnR * vnR + 0.5 * G * hStarR * hStarR;
       float fluxNormR_v = hStarR * vnR * vtR;
 
-      float fNormH = 0.0;
-      float fNormU = 0.0;
-      float fNormV = 0.0;
-
       if (sL >= 0.0) {
         fNormH = fluxNormL_h;
         fNormU = fluxNormL_u;
@@ -263,29 +331,35 @@ void main() {
         fNormU = fluxNormR_u + sR * (hStarRRegion * sStar - hStarR * vnR);
         fNormV = fluxNormR_v + sR * (hStarRRegion * vtR - hStarR * vtR);
       }
-
-      float fluxHu = fNormU * nxVal - fNormV * nyVal;
-      float fluxHv = fNormU * nyVal + fNormV * nxVal;
-
-      fluxSumH += fNormH * faceLen;
-      fluxSumHu += fluxHu * faceLen;
-      fluxSumHv += fluxHv * faceLen;
     }
 
-    // Audusse bed slope source term (well-balanced C-property preserving)
+    float fluxHu = fNormU * nxVal - fNormV * nyVal;
+    float fluxHv = fNormU * nyVal + fNormV * nxVal;
+    if (redFactor < 1.0) {
+      float wallP = 0.5 * G * hL * hL;
+      fNormH = redFactor * fNormH;
+      fluxHu = redFactor * fluxHu + (1.0 - redFactor) * wallP * nxVal;
+      fluxHv = redFactor * fluxHv + (1.0 - redFactor) * wallP * nyVal;
+    }
+
+    fluxSumH += fNormH * faceLen;
+    fluxSumHu += fluxHu * faceLen;
+    fluxSumHv += fluxHv * faceLen;
+
+    // Audusse bed slope source term weighted by open conveyance (exact C-property with structures)
     float zStar = max(zL, zR);
     float hStarFace = max(0.0, hL + zL - zStar);
-    float sourceP = 0.5 * G * (hStarFace * hStarFace - hL * hL);
+    float sourceP = redFactor * 0.5 * G * (hStarFace * hStarFace - hL * hL);
     sBx += sourceP * nxVal * faceLen;
     sBy += sourceP * nyVal * faceLen;
   }
 
-  // Advance cell
-  float dH = (-fluxSumH / area + u_rainfall) * u_dt;
+  // Advance cell with rain & tributary inflows
+  float dH = (-fluxSumH / area + u_rainfall + extra.r) * u_dt;
   float newH = max(0.0, hL + dH);
 
-  float newHu = (hL * uL) + (-fluxSumHu / area + sBx / area) * u_dt;
-  float newHv = (hL * vL) + (-fluxSumHv / area + sBy / area) * u_dt;
+  float newHu = (hL * uL) + (-fluxSumHu / area + sBx / area + diffSumHu / area) * u_dt;
+  float newHv = (hL * vL) + (-fluxSumHv / area + sBy / area + diffSumHv / area) * u_dt;
 
   // Semi-implicit bed friction
   if (newH > H_DRY) {
@@ -329,10 +403,16 @@ export class WebGl2RiverSolver implements IRiverSolver {
   private fn01Texture: WebGLTexture | null = null;
   private fn23Texture: WebGLTexture | null = null;
   private flenTexture: WebGLTexture | null = null;
+  private extraTexture: WebGLTexture | null = null;
+  private centersTexture: WebGLTexture | null = null;
 
   private currentReadIndex = 0;
   private readbackBuffer: Float32Array | null = null;
   private stepCount = 0;
+  private accumulatedPhysicsDtSec = 0;
+  private gpuStateDirty = false;
+  private texturesDirty = false;
+  private parabolicNormDenomM = 20.0;
 
   public static isSupported(): boolean {
     if (typeof document === 'undefined') return false;
@@ -444,6 +524,86 @@ export class WebGl2RiverSolver implements IRiverSolver {
     gl.bindVertexArray(null);
   }
 
+  private buildDynamicTextureArrays(): { geomData: Float32Array; extraData: Float32Array } {
+    const { nx, ny } = this.mesh!;
+    const boundaries = this.boundaries!;
+    const n = nx * ny;
+
+    const solidMaskArr = buildStructureSolidMask(n, this.structures);
+    this.parabolicNormDenomM = computeUpstreamInletMetrics(this.mesh!, solidMaskArr).parabolicNormDenomM;
+
+    const tribInflowMap = new Map<number, number>();
+    if (boundaries.tributaryInflows && boundaries.tributaryInflows.length > 0) {
+      for (const trib of boundaries.tributaryInflows) {
+        if (trib.cellIndices && trib.cellIndices.length > 0) {
+          const qPerCell = trib.dischargeM3s / trib.cellIndices.length;
+          for (const idx of trib.cellIndices) {
+            tribInflowMap.set(idx, (tribInflowMap.get(idx) || 0) + qPerCell);
+          }
+        }
+      }
+    }
+
+    const structOpenFrac = new Float32Array(n);
+    const structCrestElev = new Float32Array(n);
+    structOpenFrac.fill(1.0);
+    structCrestElev.fill(-1.0e9);
+
+    for (const s of this.structures) {
+      if (!s.enabled || !s.cellIndices) continue;
+      for (const idx of s.cellIndices) {
+        if (idx < 0 || idx >= n) continue;
+        const cell = this.mesh!.cells[idx];
+        const refLen = cell.faceLengths[1] ?? Math.sqrt(cell.areaM2);
+        const hRef = Math.max(0.25, boundaries.initialWaterDepthM || 1.0);
+        const mod = computeStructureFluxModifier(s, hRef, cell.bedElevation, hRef, cell.bedElevation, refLen);
+        structOpenFrac[idx] = Math.min(structOpenFrac[idx], mod.fluxReductionFactor);
+        if (s.type === 'gate' && s.openingM <= 0.01) {
+          structOpenFrac[idx] = 0.0;
+        } else if ('crestElevationM' in s && typeof s.crestElevationM === 'number' && !s.permeability) {
+          structCrestElev[idx] = Math.max(structCrestElev[idx], s.crestElevationM);
+        }
+      }
+    }
+
+    const geomData = new Float32Array(n * 4);
+    const extraData = new Float32Array(n * 4);
+    for (let i = 0; i < nx; i++) {
+      for (let j = 0; j < ny; j++) {
+        const c = i * ny + j;
+        const cell = this.mesh!.cells[c];
+        const offset = (j * nx + i) * 4;
+
+        geomData[offset + 0] = cell.bedElevation;
+        geomData[offset + 1] = cell.manningN;
+        geomData[offset + 2] = cell.areaM2;
+        geomData[offset + 3] = solidMaskArr[c] === 1 ? 1.0 : 0.0;
+
+        extraData[offset + 0] = (tribInflowMap.get(c) || 0) / Math.max(0.1, cell.areaM2);
+        extraData[offset + 1] = this.turb?.nuT ? this.turb.nuT[c] : 0.0;
+        extraData[offset + 2] = structOpenFrac[c];
+        extraData[offset + 3] = structCrestElev[c];
+      }
+    }
+    return { geomData, extraData };
+  }
+
+  private uploadDynamicTextures(): void {
+    if (!this.gl || !this.mesh || !this.geomTexture || !this.extraTexture) return;
+    const gl = this.gl;
+    const { nx, ny } = this.mesh;
+    const { geomData, extraData } = this.buildDynamicTextureArrays();
+
+    gl.bindTexture(gl.TEXTURE_2D, this.geomTexture);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, nx, ny, gl.RGBA, gl.FLOAT, geomData);
+
+    gl.bindTexture(gl.TEXTURE_2D, this.extraTexture);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, nx, ny, gl.RGBA, gl.FLOAT, extraData);
+
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    this.texturesDirty = false;
+  }
+
   private initTexturesAndFbos(): void {
     const gl = this.gl!;
     const { nx, ny } = this.mesh!;
@@ -461,48 +621,17 @@ export class WebGl2RiverSolver implements IRiverSolver {
       }
     }
 
-    // Initial Geometry Data (bedElevation, manningN, area, solidMask)
-    const solidMaskArr = new Uint8Array(nx * ny);
-    for (const s of this.structures) {
-      if (s.enabled && s.cellIndices) {
-        const isSolid =
-          (s as any).solidMasking === true ||
-          (s.type === 'obstacle' && (s as any).solidMasking !== false) ||
-          (s.type === 'circle' && (s as any).solidMasking !== false) ||
-          (s.type === 'bridge-pier' && (s as any).solidMasking !== false) ||
-          (s.type === 'spurdike' && (s as any).solidMasking !== false && (s.permeability === undefined || s.permeability < 0.2)) ||
-          ((s.type === 'polygon' ||
-            s.type === 'rectangle' ||
-            s.type === 'line' ||
-            s.type === 'polyline' ||
-            s.type === 'levee' ||
-            s.type === 'custom-deflector' ||
-            s.type === 'gate' ||
-            s.type === 'weir') &&
-            (s as any).solidMasking);
-        if (isSolid) {
-          for (const idx of s.cellIndices) {
-            if (idx >= 0 && idx < nx * ny) solidMaskArr[idx] = 1;
-          }
-        }
-      }
-    }
-
-    const geomData = new Float32Array(nx * ny * 4);
+    const { geomData, extraData } = this.buildDynamicTextureArrays();
     const fn01Data = new Float32Array(nx * ny * 4);
     const fn23Data = new Float32Array(nx * ny * 4);
     const flenData = new Float32Array(nx * ny * 4);
+    const centersData = new Float32Array(nx * ny * 4);
 
     for (let i = 0; i < nx; i++) {
       for (let j = 0; j < ny; j++) {
         const c = i * ny + j;
         const cell = this.mesh!.cells[c];
         const offset = (j * nx + i) * 4;
-
-        geomData[offset + 0] = cell.bedElevation;
-        geomData[offset + 1] = cell.manningN;
-        geomData[offset + 2] = cell.areaM2;
-        geomData[offset + 3] = solidMaskArr[c] === 1 ? 1.0 : 0.0;
 
         // Face Normals 0 and 1
         fn01Data[offset + 0] = cell.faceNormals[0]?.[0] ?? 0.0;
@@ -521,6 +650,9 @@ export class WebGl2RiverSolver implements IRiverSolver {
         flenData[offset + 1] = cell.faceLengths[1] ?? 1.0;
         flenData[offset + 2] = cell.faceLengths[2] ?? 1.0;
         flenData[offset + 3] = cell.faceLengths[3] ?? 1.0;
+
+        centersData[offset + 0] = cell.centerX;
+        centersData[offset + 1] = cell.centerY;
       }
     }
 
@@ -541,6 +673,8 @@ export class WebGl2RiverSolver implements IRiverSolver {
     this.fn01Texture = createFloatTexture(fn01Data);
     this.fn23Texture = createFloatTexture(fn23Data);
     this.flenTexture = createFloatTexture(flenData);
+    this.extraTexture = createFloatTexture(extraData);
+    this.centersTexture = createFloatTexture(centersData);
 
     for (let k = 0; k < 2; k++) {
       const fbo = gl.createFramebuffer()!;
@@ -556,6 +690,10 @@ export class WebGl2RiverSolver implements IRiverSolver {
   public step(dtSec: number): void {
     if (!this.isReady || !this.gl || !this.program || !this.mesh || !this.boundaries || !this.hydro) {
       return;
+    }
+
+    if (this.texturesDirty) {
+      this.uploadDynamicTextures();
     }
 
     const gl = this.gl;
@@ -577,7 +715,7 @@ export class WebGl2RiverSolver implements IRiverSolver {
     gl.bindTexture(gl.TEXTURE_2D, this.geomTexture);
     gl.uniform1i(gl.getUniformLocation(this.program, 'u_geomTex'), 1);
 
-    // Bind Face Normal and Length textures to units 2, 3, 4
+    // Bind Face Normal, Length, Extra & Centers textures to units 2..6
     gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, this.fn01Texture);
     gl.uniform1i(gl.getUniformLocation(this.program, 'u_faceNormals01Tex'), 2);
@@ -590,10 +728,16 @@ export class WebGl2RiverSolver implements IRiverSolver {
     gl.bindTexture(gl.TEXTURE_2D, this.flenTexture);
     gl.uniform1i(gl.getUniformLocation(this.program, 'u_faceLengthsTex'), 4);
 
-    const qIn = this.boundaries.upstreamDischargeM3s || 0;
+    gl.activeTexture(gl.TEXTURE5);
+    gl.bindTexture(gl.TEXTURE_2D, this.extraTexture);
+    gl.uniform1i(gl.getUniformLocation(this.program, 'u_extraTex'), 5);
+
+    gl.activeTexture(gl.TEXTURE6);
+    gl.bindTexture(gl.TEXTURE_2D, this.centersTexture);
+    gl.uniform1i(gl.getUniformLocation(this.program, 'u_centersTex'), 6);
+
+    const qIn = interpolateUpstreamDischarge(this.boundaries, this.hydro.timeSec);
     const initH = Math.max(0.01, this.boundaries.initialWaterDepthM || 1.0);
-    const estWidth = Math.max(5.0, this.mesh.meanWidthM || 20.0);
-    const meanInflowVel = qIn > 0 ? qIn / (estWidth * initH) : 0.0;
     const rainfallRate = (this.boundaries.rainfallMmPerHour || 0) / (3600.0 * 1000.0);
 
     gl.uniform2i(gl.getUniformLocation(this.program, 'u_gridSize'), nx, ny);
@@ -601,10 +745,17 @@ export class WebGl2RiverSolver implements IRiverSolver {
     gl.uniform1f(gl.getUniformLocation(this.program, 'u_rainfall'), rainfallRate);
     gl.uniform1f(gl.getUniformLocation(this.program, 'u_upstreamQ'), qIn);
     gl.uniform1f(gl.getUniformLocation(this.program, 'u_upstreamH'), initH);
-    gl.uniform1f(gl.getUniformLocation(this.program, 'u_meanInflowVel'), meanInflowVel);
-    gl.uniform1f(gl.getUniformLocation(this.program, 'u_downstreamStage'), this.boundaries.downstreamStageM || 100.0);
-    gl.uniform1i(gl.getUniformLocation(this.program, 'u_downstreamType'), this.boundaries.downstreamType === 'fixed-stage' ? 1 : 0);
-    gl.uniform1f(gl.getUniformLocation(this.program, 'u_estWidth'), estWidth);
+    gl.uniform1f(gl.getUniformLocation(this.program, 'u_parabolicNorm'), this.parabolicNormDenomM);
+    gl.uniform1f(gl.getUniformLocation(this.program, 'u_downstreamStage'), this.boundaries.downstreamStageM ?? 100.0);
+    gl.uniform1i(
+      gl.getUniformLocation(this.program, 'u_downstreamType'),
+      this.boundaries.downstreamType === 'fixed-stage'
+        ? 1
+        : this.boundaries.downstreamType === 'critical-depth'
+          ? 2
+          : 0
+    );
+    gl.uniform1f(gl.getUniformLocation(this.program, 'u_downstreamSlope'), Math.max(0.0, this.boundaries.downstreamSlope ?? 0.0));
 
     // Draw fullscreen quad
     gl.bindVertexArray(this.quadVao);
@@ -614,13 +765,15 @@ export class WebGl2RiverSolver implements IRiverSolver {
     // Ping-pong flip
     this.currentReadIndex = writeIdx;
     this.stepCount++;
+    this.accumulatedPhysicsDtSec += dtSec;
+    this.gpuStateDirty = true;
 
     this.hydro.timeSec += dtSec;
     this.hydro.stepCount += 1;
   }
 
   public syncHydroState(): void {
-    if (!this.gl || !this.hydro || !this.mesh || !this.readbackBuffer) return;
+    if (!this.gl || !this.hydro || !this.mesh || !this.readbackBuffer || !this.gpuStateDirty) return;
 
     const gl = this.gl;
     const { nx, ny } = this.mesh;
@@ -670,13 +823,30 @@ export class WebGl2RiverSolver implements IRiverSolver {
       }
     }
 
-    // Coupled turbulence & sediment model step on newly synced state
-    if (this.turbParams && this.turb) {
-      stepTurbulenceModel(this.mesh, this.hydro, this.turb, this.turbParams, 0.05);
-    }
-    if (this.sedParams && this.sed && this.turb) {
-      const isMorpho = this.sedParams.enabled && this.stepCount % (this.sedParams.decoupledIntervalSteps || 1) === 0;
-      stepSedimentTransport(0.05, this.mesh, this.hydro, this.turb, this.sed, this.sedParams, this.turbParams || ({} as any), isMorpho);
+    this.gpuStateDirty = false;
+    const syncDt = this.accumulatedPhysicsDtSec;
+    this.accumulatedPhysicsDtSec = 0;
+
+    // Coupled turbulence & sediment model step using true elapsed delta t
+    if (syncDt > 0) {
+      if (this.turbParams && this.turb) {
+        stepTurbulenceModel(this.mesh, this.hydro, this.turb, this.turbParams, syncDt);
+        this.texturesDirty = true;
+      }
+      if (this.sedParams && this.sed && this.turb) {
+        const isMorpho = this.sedParams.enabled && this.stepCount % (this.sedParams.decoupledIntervalSteps || 1) === 0;
+        stepSedimentTransport(
+          syncDt,
+          this.mesh,
+          this.hydro,
+          this.turb,
+          this.sed,
+          this.sedParams,
+          this.turbParams || ({} as any),
+          isMorpho
+        );
+        if (isMorpho) this.texturesDirty = true;
+      }
     }
   }
 
@@ -693,8 +863,6 @@ export class WebGl2RiverSolver implements IRiverSolver {
       throw new Error('WebGL2 solver not initialized');
     }
 
-    this.syncHydroState();
-
     return {
       hydro: this.hydro,
       turb: this.turb!,
@@ -704,10 +872,12 @@ export class WebGl2RiverSolver implements IRiverSolver {
 
   public setStructures(structures: RiverHydraulicStructure[]): void {
     this.structures = structures;
+    this.texturesDirty = true;
   }
 
   public setBoundaries(boundaries: RiverBoundaryConditions): void {
     this.boundaries = boundaries;
+    this.texturesDirty = true;
   }
 
   public setTurbulenceParams(params: TurbulenceParameters): void {
@@ -738,6 +908,8 @@ export class WebGl2RiverSolver implements IRiverSolver {
       if (this.fn01Texture) this.gl.deleteTexture(this.fn01Texture);
       if (this.fn23Texture) this.gl.deleteTexture(this.fn23Texture);
       if (this.flenTexture) this.gl.deleteTexture(this.flenTexture);
+      if (this.extraTexture) this.gl.deleteTexture(this.extraTexture);
+      if (this.centersTexture) this.gl.deleteTexture(this.centersTexture);
       if (this.fbos[0]) this.gl.deleteFramebuffer(this.fbos[0]);
       if (this.fbos[1]) this.gl.deleteFramebuffer(this.fbos[1]);
       if (this.program) this.gl.deleteProgram(this.program);

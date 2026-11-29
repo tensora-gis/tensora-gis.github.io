@@ -5,12 +5,14 @@ import {
   simulateCatchmentHydrographAndCulvertRating,
   CatchmentHydrographResult,
 } from '../utils/delineationEngine';
-import { UsdaSoilTexture, USDA_SOIL_TEXTURE_PARAMETERS } from '../utils/greenAmpt';
+import { UsdaSoilTexture, USDA_SOIL_TEXTURE_PARAMETERS } from '../utils/greenAmptInfiltration';
+import { solveCulvertRating } from '../utils/culvertRatingHds5';
 import {
   getGlobalDesignStandard,
   setGlobalDesignStandard,
   subscribeDesignStandard,
   DprDesignStandard,
+  StormwaterDesignOptions,
 } from '../utils/dprExcelBase';
 import { prewarmExcelJS } from '../utils/excelLoader';
 import {
@@ -38,6 +40,9 @@ interface ReportCardProps {
   alignment?: CorridorAlignment | null;
   isLoading?: boolean;
   onUpdateReport?: (updated: HydrologyReport) => void;
+  stormwaterOptions?: StormwaterDesignOptions;
+  onStormwaterOptionsChange?: (opts: StormwaterDesignOptions) => void;
+  onHydrographComputed?: (res: CatchmentHydrographResult | null) => void;
 }
 
 const numberFmt = (v: number | null | undefined, digits = 2): string =>
@@ -48,6 +53,9 @@ export const ReportCard: React.FC<ReportCardProps> = ({
   alignment,
   isLoading,
   onUpdateReport,
+  stormwaterOptions,
+  onStormwaterOptionsChange,
+  onHydrographComputed,
 }) => {
   const [isCalibrating, setIsCalibrating] = useState(false);
   const [calibOrigin, setCalibOrigin] = useState('');
@@ -65,12 +73,29 @@ export const ReportCard: React.FC<ReportCardProps> = ({
     });
   }, []);
 
-  // Hydrograph & Culvert Rating state
-  const [soilTexture, setSoilTexture] = useState<UsdaSoilTexture>('Sandy Loam');
-  const [stormIntensityMmHr, setStormIntensityMmHr] = useState<number>(65.0);
-  const [stormDurationHours, setStormDurationHours] = useState<number>(2.0);
-  const [culvertDiameterM, setCulvertDiameterM] = useState<number>(1.2);
+  // Hydrograph & Culvert Rating state (seeded from lifted state if supplied)
+  const [soilTexture, setSoilTexture] = useState<UsdaSoilTexture>(
+    (stormwaterOptions?.soilTexture as UsdaSoilTexture) ?? 'Sandy Loam'
+  );
+  const [stormIntensityMmHr, setStormIntensityMmHr] = useState<number>(
+    stormwaterOptions?.stormIntensityMmHr ?? 65.0
+  );
+  const [stormDurationHours, setStormDurationHours] = useState<number>(
+    stormwaterOptions?.stormDurationHours ?? 2.0
+  );
+  const [culvertDiameterM, setCulvertDiameterM] = useState<number>(
+    stormwaterOptions?.culvertDiameterM ?? 1.2
+  );
   const [hoveredHydroIndex, setHoveredHydroIndex] = useState<number | null>(null);
+
+  useEffect(() => {
+    onStormwaterOptionsChange?.({
+      soilTexture,
+      stormIntensityMmHr,
+      stormDurationHours,
+      culvertDiameterM,
+    });
+  }, [soilTexture, stormIntensityMmHr, stormDurationHours, culvertDiameterM, onStormwaterOptionsChange]);
 
   const handleApplyCalibration = (e: React.FormEvent) => {
     e.preventDefault();
@@ -147,27 +172,33 @@ export const ReportCard: React.FC<ReportCardProps> = ({
     }
   }, [report, stormDurationHours, stormIntensityMmHr, soilTexture, culvertDiameterM]);
 
-  // Codal Provisions Hydrology & Regional Flood Metrics
+  useEffect(() => {
+    onHydrographComputed?.(catchmentHydrograph);
+  }, [catchmentHydrograph, onHydrographComputed]);
+
+  // Codal Provisions Hydrology & Regional Flood Metrics (unified units with Excel DPR)
   const codalMetrics = useMemo(() => {
     if (!report) return null;
     const A = Math.max(0.001, report.catchmentAreaKm2);
+    const A_ha = A * 100;
     const L = Math.max(0.05, report.lengthOfStreamKm);
     const H = Math.max(0.1, report.elevationDropM);
     // Kirpich time of concentration in hours
     const tc =
       report.timeOfConcentrationHours ??
       Math.round(Math.pow((0.87 * Math.pow(L, 3)) / H, 0.385) * 100) / 100;
-    // Critical rainfall intensity Ic (mm/h) for 50-year frequency (IRC Cl. 4.4.3: Ic = 50 / (tc + 0.5)^0.75)
-    const Ic = Math.round((50 / Math.pow(Math.max(0.1, tc) + 0.5, 0.75)) * 100) / 100;
+    // Unified IRC Cl. 4.4.3 / IDF critical rainfall intensity Ic (mm/hr) matching user storm settings
+    const T_storm = Math.max(0.25, stormDurationHours);
+    const F_rain = Math.max(1.0, stormIntensityMmHr) * T_storm;
+    const Ic = Math.round(((F_rain / T_storm) * ((T_storm + 1) / (Math.max(0.05, tc) + 1))) * 100) / 100;
 
-    // 1. Rational Peak Discharge
-    // IRC:SP:13: Qr = 0.028 * P * f * A * Ic (P = 0.50, f = 1.0)
-    const Qr_irc = Math.round(0.028 * 0.5 * 1.0 * A * Ic * 100) / 100;
-    // AASHTO / FHWA: Qr = 0.00278 * C * A * Ic (C = 0.50)
-    const Qr_fhwa = Math.round(0.00278 * 0.5 * A * Ic * 100) / 100;
+    // 1. Rational Peak Discharge (consistent units: A in ha, Ic in mm/hr -> cm/hr = Ic / 10 for IRC 0.028)
+    // IRC:SP:13: Qr = 0.028 * P * f * A_ha * (Ic / 10) (P = 0.50, f = 1.0)
+    const Qr_irc = Math.round(0.028 * 0.5 * 1.0 * A_ha * (Ic / 10) * 100) / 100;
+    // AASHTO / FHWA: Qr = 0.00278 * C * A_ha * Ic (C = 0.50)
+    const Qr_fhwa = Math.round(0.00278 * 0.5 * A_ha * Ic * 100) / 100;
 
     // 2. Regional Flood Estimates
-    // Indian: Dickens, Ryves, Inglis
     const Qd_dickens = Math.round(16.75 * Math.pow(A, 0.75) * 100) / 100;
     const Qy_ryves = Math.round(8.5 * Math.pow(A, 2 / 3) * 100) / 100;
     const Qi_inglis = Math.round(((124 * A) / Math.sqrt(A + 10.4)) * 100) / 100;
@@ -180,12 +211,18 @@ export const ReportCard: React.FC<ReportCardProps> = ({
     const Q_design = isIndian ? Math.max(Qr_irc, Q_emp_irc_max) : Math.max(Qr_fhwa, Q_usgs);
 
     // 4. Regime Waterway Width
-    // IRC Lacey: W = 4.825 * sqrt(Q)
     const W_lacey = Math.round(4.825 * Math.sqrt(Math.max(0.01, Q_design)) * 100) / 100;
-    // FHWA Envelope: W = 3.65 * sqrt(Q)
     const W_fhwa = Math.round(3.65 * Math.sqrt(Math.max(0.01, Q_design)) * 100) / 100;
+    const W_active = isIndian ? W_lacey : W_fhwa;
 
-    // 5. Permissible Threshold Limits
+    // 5. Regime Scour Depth matching Excel Sheet 03 Steps 2.4a/2.4b
+    const qUnit = Q_design / Math.max(1.0, W_active);
+    const dsm = isIndian
+      ? 1.34 * Math.pow((qUnit * qUnit) / 1.0, 1 / 3)
+      : 0.55 * Math.pow(qUnit, 0.65);
+    const dmax = (isIndian ? 2.0 : 1.5) * dsm;
+
+    // 6. Permissible Threshold Limits
     const vMin = isIndian ? 0.6 : 0.9;
     const vMax = isIndian ? 3.0 : 4.5;
     const haMax = isIndian ? 0.3 : 0.15;
@@ -209,21 +246,38 @@ export const ReportCard: React.FC<ReportCardProps> = ({
       Q_design,
       W_lacey,
       W_fhwa,
-      W_active: isIndian ? W_lacey : W_fhwa,
+      W_active,
+      dsm: Math.round(dsm * 100) / 100,
+      dmax: Math.round(dmax * 100) / 100,
       vMin,
       vMax,
       haMax,
       hwDMax,
     };
-  }, [report, isIndian]);
+  }, [report, isIndian, stormIntensityMmHr, stormDurationHours]);
 
-  // Culvert Rating & Codal Hydraulic Compliance Metrics
+  // Culvert Rating & Codal Hydraulic Compliance Metrics (FHWA HDS-5 part/full barrel consistent)
   const culvertMetrics = useMemo(() => {
     if (!report || !catchmentHydrograph) return null;
     const barrelArea = Math.PI * Math.pow(culvertDiameterM / 2, 2);
     const peakQ = catchmentHydrograph.peakDischargeM3s;
-    const velocity = barrelArea > 0 ? Math.round((peakQ / barrelArea) * 100) / 100 : 0;
-    const afflux = Math.round((Math.pow(velocity, 2) / 19.62) * 1000) / 1000;
+    const slopeMPerM = Math.max(0.002, report.elevationDropM / Math.max(10, report.lengthOfStreamKm * 1000));
+    const ratingAtPeak = solveCulvertRating(
+      {
+        shape: 'circular',
+        material: 'concrete-pipe',
+        diameterM: culvertDiameterM,
+        numberOfBarrels: 1,
+        lengthM: 24.0,
+        slopeMPerM,
+        invertInletElevM: report.levelStreamOriginM,
+        invertOutletElevM: report.levelStreamOriginM - 24.0 * slopeMPerM,
+      },
+      peakQ,
+      0.3
+    );
+    const velocity = Math.round(ratingAtPeak.barrelVelocityMPerSec * 100) / 100;
+    const afflux = Math.round(((Math.pow(velocity, 2) / 19.62) * 1.1) * 1000) / 1000;
     const hwDepth = Math.max(0, catchmentHydrograph.maxHeadwaterElevM - report.levelStreamOriginM);
     const hwRatio = culvertDiameterM > 0 ? Math.round((hwDepth / culvertDiameterM) * 100) / 100 : 0;
 
@@ -290,7 +344,12 @@ export const ReportCard: React.FC<ReportCardProps> = ({
     setIsExportingExcel(true);
     setExportError(null);
     try {
-      await exportExcelReport(report, alignment || undefined, designStandard);
+      await exportExcelReport(report, alignment || undefined, designStandard, {
+        soilTexture,
+        stormIntensityMmHr,
+        stormDurationHours,
+        culvertDiameterM,
+      });
     } catch (err) {
       console.error('Excel export failed:', err);
       setExportError(
@@ -1122,12 +1181,12 @@ export const ReportCard: React.FC<ReportCardProps> = ({
                   <td className="py-2.5 px-3 text-[11px] text-[#aaa] border-r border-[#222]">
                     {isIndian ? (
                       <div>
-                        <div className="font-mono text-amber-300">Qr = 0.028 · P · f · A · Ic</div>
+                        <div className="font-mono text-amber-300">Qr = 0.028 · P · f · A_ha · (Ic / 10)</div>
                         <div className="text-[10px] text-[#737373]">IRC:SP:13 Cl. 4.4.2 (P=0.50, f=1.00)</div>
                       </div>
                     ) : (
                       <div>
-                        <div className="font-mono text-cyan-300">Q = 0.00278 · C · A · Ic</div>
+                        <div className="font-mono text-cyan-300">Q = 0.00278 · C · A_ha · Ic</div>
                         <div className="text-[10px] text-[#737373]">AASHTO / FHWA HDS-2 SI Eq. (C=0.50)</div>
                       </div>
                     )}
@@ -1331,7 +1390,11 @@ export const ReportCard: React.FC<ReportCardProps> = ({
                     )}
                   </td>
                   <td className="py-2.5 px-3 font-mono text-xs text-[#ccc] border-r border-[#222]">
-                    {isIndian ? 'Lacey Ksf = 1.00' : 'HEC-18 SF = 1.50'}
+                    {codalMetrics
+                      ? `d_max = ${codalMetrics.dmax.toFixed(2)} m (d_sm = ${codalMetrics.dsm.toFixed(2)} m)`
+                      : isIndian
+                        ? 'Lacey Ksf = 1.00'
+                        : 'HEC-18 K2 = 1.00'}
                   </td>
                   <td className="py-2.5 px-3">
                     <span className="text-[9px] px-1.5 py-0.5 rounded font-bold uppercase bg-emerald-950/80 text-emerald-300 border border-emerald-800">
@@ -1407,7 +1470,7 @@ export const ReportCard: React.FC<ReportCardProps> = ({
               {report.flowArrivalBearingDeg !== null && (
                 <> from bearing {report.flowArrivalBearingDeg}°</>
               )}
-              . The head of the watercourse is the highest ground within 1 km that drains
+              . The head of the watercourse is the highest ground within {report.scopeAppliedM.toLocaleString()} m that drains
               here — {report.streamHeadElevationM} m MSL, {report.headDistanceM} m away.
               {report.contributingCells} natural-ground cells at {report.analysisCellSizeM} m
               spacing contribute; the formation is excluded because it is impervious.

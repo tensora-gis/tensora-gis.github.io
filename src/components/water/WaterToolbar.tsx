@@ -40,7 +40,9 @@ interface WaterToolbarProps {
   onClear: () => void;
   onApplyAutoDesign?: () => void;
   epsHour?: number;
+  epsScrubActive?: boolean;
   onSelectEpsHour?: (hour: number) => void;
+  onExitEpsView?: () => void;
   simulationSummary: SimulationSummary | null;
   isSimulating: boolean;
   isSamplingElevation: boolean;
@@ -71,7 +73,9 @@ export const WaterToolbar: React.FC<WaterToolbarProps> = ({
   onClear,
   onApplyAutoDesign,
   epsHour = 12,
+  epsScrubActive = false,
   onSelectEpsHour,
+  onExitEpsView,
   simulationSummary,
   isSimulating,
   isSamplingElevation,
@@ -121,9 +125,17 @@ export const WaterToolbar: React.FC<WaterToolbarProps> = ({
       <div className="flex items-center gap-1.5">
         <button
           onClick={onRunSimulation}
-          disabled={isSimulating || (elementCounts.junctions === 0 && elementCounts.pipes === 0)}
+          disabled={
+            isSimulating ||
+            (elementCounts.junctions === 0 && elementCounts.pipes === 0) ||
+            (elementCounts.reservoirs === 0 && elementCounts.tanks === 0)
+          }
           className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow-md disabled:opacity-50 transition-all cursor-pointer"
-          title="Compute EPANET GGA hydraulics, fire flow, water quality, and transient surge calculations"
+          title={
+            elementCounts.reservoirs === 0 && elementCounts.tanks === 0
+              ? 'Add at least 1 Reservoir or Tank source to run hydraulics'
+              : 'Compute EPANET GGA hydraulics, fire flow, water quality, and transient surge calculations'
+          }
         >
           <Play className="w-3.5 h-3.5 fill-current" />
           <span>{isSimulating ? 'Computing...' : 'Compute Hydraulics'}</span>
@@ -167,9 +179,11 @@ export const WaterToolbar: React.FC<WaterToolbarProps> = ({
         {onSelectEpsHour && simulationSummary && (
           <div className="flex items-center gap-1.5 bg-[#0a0a0a] px-2.5 py-1 rounded-lg border border-[#222] text-xs">
             <Clock className="w-3.5 h-3.5 text-cyan-400" />
-            <span className="text-[10px] text-[#737373] uppercase font-tech">EPS Hour:</span>
+            <span className="text-[10px] text-[#737373] uppercase font-tech">
+              {epsScrubActive ? 'EPS:' : 'Steady'}
+            </span>
             <span className="text-cyan-300 font-mono font-bold text-[11px] w-10 text-right">
-              {String(epsHour).padStart(2, '0')}:00
+              {epsScrubActive ? `${String(epsHour).padStart(2, '0')}:00` : 'Base'}
             </span>
             <input
               type="range"
@@ -181,6 +195,15 @@ export const WaterToolbar: React.FC<WaterToolbarProps> = ({
               className="w-16 accent-cyan-400 h-1 bg-[#222] rounded cursor-pointer"
               title="Extended Period Simulation 24-Hour Diurnal Scrubber"
             />
+            {epsScrubActive && onExitEpsView && (
+              <button
+                onClick={onExitEpsView}
+                className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-[#181818] border border-[#333] text-[#aaa] hover:text-white cursor-pointer"
+                title="Return map/tables to Steady-State base view"
+              >
+                Reset
+              </button>
+            )}
           </div>
         )}
       </div>

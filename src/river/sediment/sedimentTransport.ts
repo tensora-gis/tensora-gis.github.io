@@ -137,9 +137,12 @@ export function stepSedimentTransport(
       const length = cell.faceLengths[f];
       const [nx, ny] = cell.faceNormals[f];
 
-      if (nbr >= 0) {
-        // Internal face between cell and nbr
+      if (nbr >= 0 && nbr < numCells) {
         const hNbr = hydro.depth[nbr];
+        if (hNbr <= 0.005) {
+          // Dry or solid-masked neighbor: impermeable wall boundary (no sediment lost into dry cell)
+          continue;
+        }
         const uNbr = hydro.u[nbr];
         const vNbr = hydro.v[nbr];
         const cNbr = sed.concentrationKgM3[nbr];
@@ -164,23 +167,22 @@ export function stepSedimentTransport(
         const diffFlux = -gammaT * hFace * ((cNbr - C) / dist) * length;
 
         fluxSum += -(advFlux + diffFlux);
-      } else {
-        // Boundary face
-        if (cell.isBoundary === 'upstream') {
-          // Inflowing boundary: slight ambient concentration or equilibrium
-          const vn = u * nx + v * ny;
-          if (vn < 0) {
-            const advFlux = vn * h * cEq * length;
-            fluxSum += -advFlux;
-          }
-        } else if (cell.isBoundary === 'downstream') {
-          const vn = u * nx + v * ny;
-          if (vn > 0) {
-            const advFlux = vn * h * C * length;
-            fluxSum += -advFlux;
-          }
+      } else if (nbr === -1) {
+        // Explicit upstream inlet face (never fires across lateral corner walls)
+        const vn = u * nx + v * ny;
+        if (vn < 0) {
+          const advFlux = vn * h * cEq * length;
+          fluxSum += -advFlux;
+        }
+      } else if (nbr === -2) {
+        // Explicit downstream outlet face
+        const vn = u * nx + v * ny;
+        if (vn > 0) {
+          const advFlux = vn * h * C * length;
+          fluxSum += -advFlux;
         }
       }
+      // Bank walls (nbr === -3, -4): zero normal sediment flux
     }
 
     // Source/sink term: E - D = ws * (C_eq - C)
@@ -222,18 +224,26 @@ export function stepSedimentTransport(
         const length = cell.faceLengths[f];
         const [nx, ny] = cell.faceNormals[f];
 
-        // Alignment of flow with face outward normal
-        const flowDotN = dirX * nx + dirY * ny;
+        // Impermeable bank walls (nbr === -3, -4) and dry/solid neighbor walls have zero bedload flux
+        if (nbr === -3 || nbr === -4) continue;
 
-        // Mask impermeable bank walls (zero sediment flux through solid river banks)
-        if (nbr < 0 && cell.isBoundary !== 'upstream' && cell.isBoundary !== 'downstream') {
-          continue;
+        let uFace = u;
+        let vFace = v;
+        let qsFace = qsC;
+
+        if (nbr >= 0 && nbr < numCells) {
+          if (hydro.depth[nbr] <= 0.005) continue;
+          uFace = 0.5 * (u + hydro.u[nbr]);
+          vFace = 0.5 * (v + hydro.v[nbr]);
         }
 
-        let qsFace = qsC;
-        if (nbr >= 0) {
+        const faceSpeed = Math.hypot(uFace, vFace);
+        const fDirX = faceSpeed > 0.001 ? uFace / faceSpeed : dirX;
+        const fDirY = faceSpeed > 0.001 ? vFace / faceSpeed : dirY;
+        const flowDotN = fDirX * nx + fDirY * ny;
+
+        if (nbr >= 0 && nbr < numCells) {
           const qsNbr = sed.transportRateM2s[nbr];
-          // Upwind transport rate
           qsFace = flowDotN >= 0 ? qsC : qsNbr;
         }
 
@@ -241,9 +251,11 @@ export function stepSedimentTransport(
         netSedFluxOut += faceFlux;
       }
 
-      // Delta z_b = - morphDt / (1 - p) * (div q_s)
-      const divQs = netSedFluxOut / cell.areaM2;
-      let dzB = -(morphDtSec / (1.0 - porosity)) * divQs;
+      // Delta z_b = morphDt / (1 - p) * (-div(q_b) + ws*(C - C_eq)/rhoS)
+      const cEqExner = velMag > 0.01 ? Math.min(100.0, (qsC * rhoS) / (h * velMag)) : 0.0;
+      const netDepoRate = (ws * (sed.concentrationKgM3[c] - cEqExner)) / rhoS;
+      const divQs = netSedFluxOut / Math.max(cell.areaM2, 1e-3);
+      let dzB = (morphDtSec / (1.0 - porosity)) * (-divQs + netDepoRate);
 
       // Numerical bed change cap: max 5% of local depth per step
       const maxDz = Math.max(0.0001, h * sedParams.bedChangeCapPct);
@@ -324,8 +336,13 @@ export function applyAngleOfReposeAvalanching(
           sed.bedElevationChangeM[c] += dzC;
           sed.bedElevationChangeM[nbr] += dzNbr;
 
-          hydro.depth[c] = Math.max(0.0, hydro.depth[c] - dzC);
-          hydro.depth[nbr] = Math.max(0.0, hydro.depth[nbr] - dzNbr);
+          // Only adjust water depth on already-wet cells so dry banks never invent phantom water
+          if (hydro.depth[c] > 0.005) {
+            hydro.depth[c] = Math.max(0.0, hydro.depth[c] - dzC);
+          }
+          if (hydro.depth[nbr] > 0.005) {
+            hydro.depth[nbr] = Math.max(0.0, hydro.depth[nbr] - dzNbr);
+          }
 
           totalVolumeMovedM3 += Math.abs(dzC * aC);
           affectedCells.add(c);

@@ -25,11 +25,12 @@ export function useGoogleAuth() {
   const signIn = useCallback(
     async (credential: string): Promise<AuthSession | null> => {
       const existing = loadSession();
-      const session = sessionFromCredential(
-        { credential },
-        existing?.sub ? existing.firstSeenAt : undefined
-      );
-      if (!session) return null;
+      const baseSession = sessionFromCredential({ credential });
+      if (!baseSession) return null;
+      const session: AuthSession =
+        existing && existing.sub === baseSession.sub
+          ? { ...baseSession, firstSeenAt: existing.firstSeenAt }
+          : baseSession;
 
       // Registration completes before the session is granted, and the
       // outcome is surfaced (see recordingWarning) so a sheet-recorder
@@ -44,11 +45,25 @@ export function useGoogleAuth() {
     []
   );
 
+  const continueLocalDemo = useCallback(() => {
+    const now = new Date().toISOString();
+    const demoSession: AuthSession = {
+      sub: 'local-demo-engineer',
+      name: 'Local Engineering Session',
+      email: 'local@tensora-gis.invalid',
+      firstSeenAt: now,
+      signedInAt: now,
+    };
+    saveSession(demoSession);
+    setRecordingWarning(null);
+    setUser(demoSession);
+  }, []);
+
   const signOut = useCallback(() => {
     clearSession();
     setRecordingWarning(null);
     setUser(null);
   }, []);
 
-  return { user, signIn, signOut, recordingWarning };
+  return { user, signIn, signOut, continueLocalDemo, recordingWarning };
 }

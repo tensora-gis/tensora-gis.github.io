@@ -76,9 +76,17 @@ export async function buildWaterExcelWorkbook(
   titleCell.alignment = { vertical: 'middle' };
   sumSheet.getRow(1).height = 28;
 
+  const formulaMode = network.headlossFormula || 'H-W';
+  const formulaLabel =
+    formulaMode === 'D-W'
+      ? 'Darcy-Weisbach Formulation (Swamee-Jain f)'
+      : formulaMode === 'C-M'
+      ? 'Chezy-Manning Formulation (n = 2.0)'
+      : 'Hazen-Williams Formulation (n = 1.852)';
+
   sumSheet.mergeCells('A2:D2');
   const subCell = sumSheet.getCell('A2');
-  subCell.value = `Project Network: ${network.name} | Standard Hazen-Williams Formulation | Metric (SI) Units`;
+  subCell.value = `Project Network: ${network.name} | ${formulaLabel} | Metric (SI) Units`;
   subCell.font = { name: 'Segoe UI', size: 10, italic: true, color: { argb: 'FF64748B' } };
 
   sumSheet.addRow([]);
@@ -92,10 +100,10 @@ export async function buildWaterExcelWorkbook(
   sumSheet.getCell('D4').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } };
 
   sumSheet.addRow(['Hydraulic Engine:', 'EPANET 2.2 / GGA Solver', 'Total System Demand:', `${summary.totalDemandLs} L/s (${(summary.totalDemandLs * 3.6).toFixed(1)} m³/h)`]);
-  sumSheet.addRow(['Friction Loss Formulation:', 'Hazen-Williams (n = 1.852)', 'Total Supply Inflow:', `${summary.totalSupplyLs} L/s (${(summary.totalSupplyLs * 3.6).toFixed(1)} m³/h)`]);
+  sumSheet.addRow(['Friction Loss Formulation:', formulaLabel, 'Total Supply Inflow:', `${summary.totalSupplyLs} L/s (${(summary.totalSupplyLs * 3.6).toFixed(1)} m³/h)`]);
   sumSheet.addRow(['Algorithm Convergence:', summary.converged ? 'Converged' : 'Exceeded Max Iterations', 'Mass Imbalance:', `${summary.flowImbalanceLs} L/s`]);
   sumSheet.addRow(['Convergence Iterations:', summary.iterations, 'Relative Flow Residual:', `${summary.relativeFlowError} L/s`]);
-  sumSheet.addRow(['Elevation Datum Source:', 'Copernicus GLO-30 / SRTM 30m DEM', 'Calculation Timestamp:', summary.runTimestamp]);
+  sumSheet.addRow(['Elevation Datum Source:', 'Copernicus GLO-30 / SRTM / Survey Elevation', 'Calculation Timestamp:', summary.runTimestamp]);
 
   sumSheet.addRow([]);
 
@@ -107,13 +115,13 @@ export async function buildWaterExcelWorkbook(
   sumSheet.getCell('C11').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } };
   sumSheet.getCell('D11').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } };
 
-  sumSheet.addRow(['Minimum Service Pressure:', `${summary.minPressureM} m H2O (${(summary.minPressureM * 1.42).toFixed(1)} psi)`, 'Total Junction Nodes:', network.junctions.length]);
+  sumSheet.addRow(['Minimum Service Pressure:', `${summary.minPressureM} m H2O (${(summary.minPressureM * 1.42233).toFixed(1)} psi)`, 'Total Junction Nodes:', network.junctions.length]);
   sumSheet.addRow(['Minimum Pressure Location:', `Node ${summary.minPressureNodeId || 'N/A'}`, 'Total Pipe Links:', network.pipes.length]);
-  sumSheet.addRow(['Maximum Service Pressure:', `${summary.maxPressureM} m H2O (${(summary.maxPressureM * 1.42).toFixed(1)} psi)`, 'Storage Tanks:', network.tanks.length]);
+  sumSheet.addRow(['Maximum Service Pressure:', `${summary.maxPressureM} m H2O (${(summary.maxPressureM * 1.42233).toFixed(1)} psi)`, 'Storage Tanks:', network.tanks.length]);
   sumSheet.addRow(['Maximum Pressure Location:', `Node ${summary.maxPressureNodeId || 'N/A'}`, 'Intake Reservoirs:', network.reservoirs.length]);
   sumSheet.addRow(['Maximum Pipe Velocity:', `${summary.maxVelocityMs} m/s`, 'Booster Pump Stations:', network.pumps.length]);
   sumSheet.addRow(['Maximum Velocity Location:', `Pipe ${summary.maxVelocityPipeId || 'N/A'}`, 'Pressure / Control Valves:', (network.valves || []).length]);
-  sumSheet.addRow(['Total Pump Power:', `${summary.totalPumpPowerKw} kW`, 'Daily Energy Consumption:', `${summary.dailyEnergyKwh || (summary.totalPumpPowerKw * 18).toFixed(1)} kWh/day`]);
+  sumSheet.addRow(['Total Pump Power:', `${summary.totalPumpPowerKw} kW`, 'Daily Energy Consumption:', `${summary.dailyEnergyKwh ?? 0} kWh/day`]);
 
   sumSheet.addRow([]);
 
@@ -189,7 +197,8 @@ export async function buildWaterExcelWorkbook(
     cell.alignment = { vertical: 'middle', horizontal: 'center' };
   });
 
-  network.junctions.forEach((j) => {
+  network.junctions.forEach((j, idx) => {
+    const rowIdx = idx + 2;
     const head = j.head ?? j.elevation;
     const pM = j.pressure ?? 0;
     const pBar = pM * 0.0980665;
@@ -207,11 +216,11 @@ export async function buildWaterExcelWorkbook(
       lng: Math.round(j.lng * 1e6) / 1e6,
       elevation: j.elevation,
       demandLs: j.baseDemand,
-      demandM3h: Math.round(j.baseDemand * 3.6 * 100) / 100,
+      demandM3h: { formula: `ROUND(F${rowIdx}*3.6,2)`, result: Math.round(j.baseDemand * 3.6 * 100) / 100 },
       head: Math.round(head * 100) / 100,
-      pressureM: Math.round(pM * 100) / 100,
-      pressureBar: Math.round(pBar * 100) / 100,
-      pressurePsi: Math.round(pPsi * 10) / 10,
+      pressureM: { formula: `ROUND(H${rowIdx}-E${rowIdx},2)`, result: Math.round(pM * 100) / 100 },
+      pressureBar: { formula: `ROUND(I${rowIdx}*0.0980665,2)`, result: Math.round(pBar * 100) / 100 },
+      pressurePsi: { formula: `ROUND(I${rowIdx}*1.42233,1)`, result: Math.round(pPsi * 10) / 10 },
       status: statusText,
     });
 
@@ -227,6 +236,8 @@ export async function buildWaterExcelWorkbook(
           cell.font = { ...regularFont, color: { argb: 'FFDC2626' }, bold: true };
         } else if (statusText === 'LOW PRESSURE') {
           cell.font = { ...regularFont, color: { argb: 'FFD97706' }, bold: true };
+        } else if (statusText === 'HIGH PRESSURE') {
+          cell.font = { ...regularFont, color: { argb: 'FF9333EA' }, bold: true };
         }
       }
     });
@@ -246,14 +257,14 @@ export async function buildWaterExcelWorkbook(
     { header: 'End Node', key: 'end', width: 14 },
     { header: 'Length (m)', key: 'length', width: 14 },
     { header: 'Diameter (mm)', key: 'diameter', width: 16 },
-    { header: 'Roughness (C)', key: 'roughness', width: 14 },
+    { header: 'Roughness (C / mm / n)', key: 'roughness', width: 20 },
     { header: 'Status', key: 'status', width: 12 },
     { header: 'Flow Rate (L/s)', key: 'flowLs', width: 16 },
     { header: 'Flow Rate (m³/h)', key: 'flowM3h', width: 16 },
     { header: 'Velocity (m/s)', key: 'velocity', width: 16 },
     { header: 'Headloss (m/km)', key: 'unitLoss', width: 16 },
     { header: 'Total Loss (m)', key: 'totalLoss', width: 16 },
-    { header: 'Velocity Regime', key: 'regime', width: 18 },
+    { header: 'Velocity Regime', key: 'regime', width: 24 },
   ];
 
   const pipeHeaderRow = pipeSheet.getRow(1);
@@ -264,14 +275,16 @@ export async function buildWaterExcelWorkbook(
     cell.alignment = { vertical: 'middle', horizontal: 'center' };
   });
 
-  network.pipes.forEach((p) => {
+  network.pipes.forEach((p, idx) => {
+    const rowIdx = idx + 2;
     const flow = p.flow ?? 0;
     const v = p.velocity ?? 0;
     const unitLoss = p.unitHeadloss ?? 0;
     const totalLoss = p.totalHeadloss ?? 0;
 
     let regime = 'OPTIMAL (0.6 - 1.5 m/s)';
-    if (v < 0.6) regime = 'LOW (< 0.6 m/s)';
+    if (p.status === 'CLOSED') regime = 'CLOSED (ISOLATED)';
+    else if (v < 0.6) regime = 'LOW (< 0.6 m/s)';
     else if (v > 2.0) regime = 'HIGH VELOCITY (> 2.0 m/s)';
 
     const row = pipeSheet.addRow({
@@ -284,7 +297,7 @@ export async function buildWaterExcelWorkbook(
       roughness: p.roughness,
       status: p.status,
       flowLs: flow,
-      flowM3h: Math.round(flow * 3.6 * 100) / 100,
+      flowM3h: { formula: `ROUND(I${rowIdx}*3.6,2)`, result: Math.round(flow * 3.6 * 100) / 100 },
       velocity: v,
       unitLoss: unitLoss,
       totalLoss: totalLoss,
@@ -315,13 +328,13 @@ export async function buildWaterExcelWorkbook(
     { header: 'Description', key: 'label', width: 26 },
     { header: 'Suction Node', key: 'start', width: 16 },
     { header: 'Discharge Node', key: 'end', width: 16 },
-    { header: 'Operating Status', key: 'status', width: 18 },
+    { header: 'Operating Status', key: 'status', width: 20 },
     { header: 'Design Flow (L/s)', key: 'desFlow', width: 18 },
     { header: 'Design Head (m)', key: 'desHead', width: 18 },
     { header: 'Operating Flow (L/s)', key: 'opFlow', width: 20 },
     { header: 'Operating Head (m)', key: 'opHead', width: 20 },
     { header: 'Motor Power (kW)', key: 'powerKw', width: 18 },
-    { header: 'Daily Energy (kWh)', key: 'dailyKwh', width: 20 },
+    { header: 'Daily Energy (kWh/24h)', key: 'dailyKwh', width: 22 },
     { header: 'Est. Power Cost ($/day)', key: 'costDay', width: 22 },
   ];
 
@@ -333,10 +346,11 @@ export async function buildWaterExcelWorkbook(
     cell.alignment = { vertical: 'middle', horizontal: 'center' };
   });
 
-  network.pumps.forEach((pmp) => {
+  network.pumps.forEach((pmp, idx) => {
+    const rowIdx = idx + 2;
     const isRunning = pmp.status === 'OPEN';
-    const kw = isRunning ? (pmp.powerKw ?? 0) : 0;
-    const dailyKwh = Math.round(kw * 18 * 10) / 10;
+    const kw = isRunning ? (pmp.operatingPowerKw ?? pmp.powerKw ?? 0) : 0;
+    const dailyKwh = Math.round(kw * 24 * 10) / 10;
     const cost = Math.round(dailyKwh * 0.12 * 100) / 100; // $0.12/kWh industrial tariff
     const row = pumpSheet.addRow({
       id: pmp.id,
@@ -348,10 +362,11 @@ export async function buildWaterExcelWorkbook(
       desHead: pmp.designHead,
       opFlow: isRunning ? (pmp.operatingFlow ?? '—') : 0,
       opHead: isRunning ? (pmp.operatingHead ?? '—') : 0,
-      powerKw: kw,
-      dailyKwh,
-      costDay: `$${cost.toFixed(2)}`,
+      powerKw: Math.round(kw * 100) / 100,
+      dailyKwh: { formula: `ROUND(J${rowIdx}*24,1)`, result: dailyKwh },
+      costDay: { formula: `ROUND(K${rowIdx}*0.12,2)`, result: cost },
     });
+    row.getCell('costDay').numFmt = '$#,##0.00';
     row.eachCell((cell) => {
       cell.font = regularFont;
       cell.border = thinBorder;
@@ -367,7 +382,7 @@ export async function buildWaterExcelWorkbook(
 
   valveSheet.columns = [
     { header: 'Valve ID', key: 'id', width: 14 },
-    { header: 'Valve Type', key: 'type', width: 18 },
+    { header: 'Valve Type', key: 'type', width: 24 },
     { header: 'Description', key: 'label', width: 26 },
     { header: 'Inlet Node', key: 'start', width: 16 },
     { header: 'Outlet Node', key: 'end', width: 16 },
@@ -387,14 +402,27 @@ export async function buildWaterExcelWorkbook(
   });
 
   (network.valves || []).forEach((v) => {
+    const settingUnit = v.valveType === 'FCV' ? 'L/s' : v.valveType === 'TCV' ? 'K' : v.valveType === 'GPV' ? 'curve' : 'm';
+    const typeDesc =
+      v.valveType === 'PRV'
+        ? 'Pressure Reducing'
+        : v.valveType === 'PSV'
+        ? 'Pressure Sustaining'
+        : v.valveType === 'PBV'
+        ? 'Pressure Breaker'
+        : v.valveType === 'FCV'
+        ? 'Flow Control'
+        : v.valveType === 'TCV'
+        ? 'Throttle Control'
+        : 'General Purpose';
     const row = valveSheet.addRow({
       id: v.id,
-      type: `${v.valveType} (Pressure/Flow)`,
+      type: `${v.valveType} (${typeDesc})`,
       label: v.label || v.id,
       start: v.startNodeId,
       end: v.endNodeId,
       diameter: v.diameter || 150,
-      setting: `${v.setting} ${v.valveType === 'FCV' ? 'L/s' : 'm'}`,
+      setting: `${v.setting} ${settingUnit}`,
       status: v.status,
       flow: v.flow ?? '—',
       headloss: v.headloss ?? '—',
@@ -441,7 +469,7 @@ export async function buildWaterExcelWorkbook(
       lng: Math.round(r.lng * 1e6) / 1e6,
       elevation: r.elevation,
       head: r.totalHead,
-      depth: (r.totalHead - r.elevation).toFixed(1),
+      depth: Math.round((r.totalHead - r.elevation) * 10) / 10,
       flow: r.netFlow ?? '—',
     });
     row.eachCell((cell) => {
@@ -458,7 +486,7 @@ export async function buildWaterExcelWorkbook(
       lat: Math.round(t.lat * 1e6) / 1e6,
       lng: Math.round(t.lng * 1e6) / 1e6,
       elevation: t.elevation,
-      head: (t.elevation + t.initialLevel).toFixed(2),
+      head: Math.round((t.elevation + t.initialLevel) * 100) / 100,
       depth: t.initialLevel,
       flow: t.netFlow ?? '—',
     });
@@ -493,15 +521,16 @@ export async function buildWaterExcelWorkbook(
     cell.alignment = { vertical: 'middle', horizontal: 'center' };
   });
 
-  (summary.hourlyEpsPoints || []).forEach((pt) => {
+  (summary.hourlyEpsPoints || []).forEach((pt, idx) => {
+    const rowIdx = idx + 2;
     const row = epsSheet.addRow({
       hour: pt.hour,
       time: pt.timeLabel,
-      mult: pt.demandMultiplier.toFixed(2),
-      demandLs: pt.totalDemandLs.toFixed(1),
-      demandM3h: (pt.totalDemandLs * 3.6).toFixed(1),
-      minP: pt.minPressureM.toFixed(2),
-      maxP: pt.maxPressureM.toFixed(2),
+      mult: Math.round(pt.demandMultiplier * 100) / 100,
+      demandLs: Math.round(pt.totalDemandLs * 10) / 10,
+      demandM3h: { formula: `ROUND(D${rowIdx}*3.6,1)`, result: Math.round(pt.totalDemandLs * 3.6 * 10) / 10 },
+      minP: Math.round(pt.minPressureM * 100) / 100,
+      maxP: Math.round(pt.maxPressureM * 100) / 100,
     });
     row.eachCell((cell) => {
       cell.font = regularFont;
@@ -526,7 +555,7 @@ export async function buildWaterExcelWorkbook(
     { header: 'Residual Pressure (m H2O)', key: 'resP', width: 24 },
     { header: 'Residual Pressure (psi)', key: 'resPsi', width: 22 },
     { header: 'Min System Residual (m)', key: 'sysMin', width: 22 },
-    { header: 'Standard Compliance', key: 'compliance', width: 22 },
+    { header: 'Standard Compliance', key: 'compliance', width: 28 },
   ];
 
   const ffHeaderRow = ffSheet.getRow(1);
@@ -537,17 +566,18 @@ export async function buildWaterExcelWorkbook(
     cell.alignment = { vertical: 'middle', horizontal: 'center' };
   });
 
-  (summary.fireFlowResults || []).forEach((ff) => {
+  (summary.fireFlowResults || []).forEach((ff, idx) => {
+    const rowIdx = idx + 2;
     const row = ffSheet.addRow({
       id: ff.junctionId,
       label: ff.label,
       elevation: ff.elevation,
       baseDemand: ff.baseDemand,
-      fireFlowLs: ff.availableFireFlowLs.toFixed(1),
-      fireFlowGpm: Math.round(ff.availableFireFlowLs * 15.85),
-      resP: ff.residualPressureM.toFixed(2),
-      resPsi: (ff.residualPressureM * 1.42).toFixed(1),
-      sysMin: ff.systemMinResidualM.toFixed(2),
+      fireFlowLs: Math.round(ff.availableFireFlowLs * 10) / 10,
+      fireFlowGpm: { formula: `ROUND(E${rowIdx}*15.8503,0)`, result: Math.round(ff.availableFireFlowLs * 15.8503) },
+      resP: Math.round(ff.residualPressureM * 100) / 100,
+      resPsi: { formula: `ROUND(G${rowIdx}*1.42233,1)`, result: Math.round(ff.residualPressureM * 1.42233 * 10) / 10 },
+      sysMin: Math.round(ff.systemMinResidualM * 100) / 100,
       compliance: ff.isAdequate ? 'PASS: Municipal Adequate' : 'DEFICIENT: Residual Below 15m',
     });
     row.eachCell((cell) => {
@@ -585,8 +615,8 @@ export async function buildWaterExcelWorkbook(
     else if (wq.qualityStatus === 'Stagnant') action = 'Periodic main flushing recommended';
     const row = wqSheet.addRow({
       id: wq.nodeId,
-      age: wq.waterAgeHours.toFixed(1),
-      chlorine: wq.chlorineResidualMgL.toFixed(2),
+      age: Math.round(wq.waterAgeHours * 10) / 10,
+      chlorine: Math.round(wq.chlorineResidualMgL * 100) / 100,
       status: wq.qualityStatus,
       action,
     });
@@ -626,8 +656,8 @@ export async function buildWaterExcelWorkbook(
       id: opt.pipeId,
       curDia: opt.currentDiameterMm,
       recDia: `DN${opt.recommendedDiameterMm}`,
-      vel: opt.velocityMs.toFixed(2),
-      hl: opt.unitHeadlossMkm.toFixed(2),
+      vel: Math.round(opt.velocityMs * 100) / 100,
+      hl: Math.round(opt.unitHeadlossMkm * 100) / 100,
       reason: opt.reason,
       benefit: opt.estimatedCostSavingOrUpgrade,
     });
@@ -680,13 +710,20 @@ export async function buildWaterExcelWorkbook(
     let maxCavityL = 0.0;
 
     if (moc) {
-      if (moc.envelopeMaxHeadM && typeof moc.envelopeMaxHeadM.get === 'function') {
-        const h = moc.envelopeMaxHeadM.get(t.pipeId);
-        if (h !== undefined) mocHMax = h;
+      const pipe = network.pipes.find((p) => p.id === t.pipeId);
+      if (pipe && moc.envelopeMaxHeadM && typeof moc.envelopeMaxHeadM.get === 'function') {
+        const hs = moc.envelopeMaxHeadM.get(pipe.startNodeId);
+        const he = moc.envelopeMaxHeadM.get(pipe.endNodeId);
+        if (hs !== undefined || he !== undefined) {
+          mocHMax = Math.max(hs ?? -Infinity, he ?? -Infinity);
+        }
       }
-      if (moc.envelopeMinHeadM && typeof moc.envelopeMinHeadM.get === 'function') {
-        const h = moc.envelopeMinHeadM.get(t.pipeId);
-        if (h !== undefined) mocHMin = h;
+      if (pipe && moc.envelopeMinHeadM && typeof moc.envelopeMinHeadM.get === 'function') {
+        const hs = moc.envelopeMinHeadM.get(pipe.startNodeId);
+        const he = moc.envelopeMinHeadM.get(pipe.endNodeId);
+        if (hs !== undefined || he !== undefined) {
+          mocHMin = Math.min(hs ?? Infinity, he ?? Infinity);
+        }
       }
       if (moc.maxCavityVolM3 && typeof moc.maxCavityVolM3.get === 'function') {
         const vol = moc.maxCavityVolM3.get(t.pipeId);
@@ -698,15 +735,15 @@ export async function buildWaterExcelWorkbook(
       id: t.pipeId,
       mat: t.pipeMaterial,
       a: t.waveSpeedMs,
-      tc: t.acousticPeriodSec.toFixed(2),
-      v0: t.initialVelocityMs.toFixed(2),
-      surge: t.joukowskySurgeM.toFixed(1),
-      steady: t.steadyPressureM.toFixed(1),
-      hMax: mocHMax.toFixed(2),
-      pMax: t.maxTransientPressureBar.toFixed(2),
-      hMin: mocHMin.toFixed(2),
-      pMin: t.minTransientPressureBar.toFixed(2),
-      cavVol: maxCavityL > 0 ? maxCavityL.toFixed(3) : '0.000',
+      tc: Math.round(t.acousticPeriodSec * 100) / 100,
+      v0: Math.round(t.initialVelocityMs * 100) / 100,
+      surge: Math.round(t.joukowskySurgeM * 10) / 10,
+      steady: Math.round(t.steadyPressureM * 10) / 10,
+      hMax: Math.round(mocHMax * 100) / 100,
+      pMax: Math.round(t.maxTransientPressureBar * 100) / 100,
+      hMin: Math.round(mocHMin * 100) / 100,
+      pMin: Math.round(t.minTransientPressureBar * 100) / 100,
+      cavVol: Math.round(maxCavityL * 1000) / 1000,
       pn: t.pressureRatingPnBar,
       overP: t.overpressureRisk,
       cav: t.cavitationRisk,
@@ -735,12 +772,12 @@ export async function buildWaterExcelWorkbook(
 
     const waveHeaderRow = surgeSheet.addRow([
       'Time (s)',
-      'Step',
-      'Valve Tau',
-      'Discharge (m³/s)',
+      'Sample Index',
+      'Peak Pipe Flow (L/s)',
+      'Peak Pipe Flow (m³/s)',
       'Max Transient Head (m MSL)',
       'Min Transient Head (m MSL)',
-      'Cavity Vol (m³)',
+      'Max Cavity Vol (m³)',
     ]);
     waveHeaderRow.height = 20;
     waveHeaderRow.eachCell((cell) => {
@@ -759,35 +796,29 @@ export async function buildWaterExcelWorkbook(
       const pt = moc.timeSeries[i];
       let maxH = -Infinity;
       let minH = Infinity;
-      let qVal = 0;
-      let cavVol = 0;
+      let peakFlowLps = 0;
 
-      if (pt.heads && typeof pt.heads.forEach === 'function') {
-        pt.heads.forEach((h: number) => {
+      if (pt.nodeHeads && typeof pt.nodeHeads.forEach === 'function') {
+        pt.nodeHeads.forEach((h: number) => {
           if (h > maxH) maxH = h;
           if (h < minH) minH = h;
         });
       }
-      if (pt.discharges && typeof pt.discharges.values === 'function') {
-        for (const q of pt.discharges.values()) {
-          qVal = q;
-          break;
+      if (pt.nodeDischarges && typeof pt.nodeDischarges.values === 'function') {
+        for (const qLps of pt.nodeDischarges.values()) {
+          if (Math.abs(qLps) > Math.abs(peakFlowLps)) peakFlowLps = qLps;
         }
       }
-      if (pt.cavities && typeof pt.cavities.values === 'function') {
-        for (const c of pt.cavities.values()) {
-          cavVol += c;
-        }
-      }
+      const cavVol = pt.maxCavityVolumeM3 ?? 0;
 
       const waveRow = surgeSheet.addRow([
-        pt.timeSec.toFixed(3),
-        pt.step,
-        pt.valveTau !== undefined ? pt.valveTau.toFixed(3) : '—',
-        qVal.toFixed(3),
-        isFinite(maxH) ? maxH.toFixed(2) : '—',
-        isFinite(minH) ? minH.toFixed(2) : '—',
-        cavVol.toFixed(5),
+        Math.round(pt.timeSec * 1000) / 1000,
+        i,
+        Math.round(peakFlowLps * 10) / 10,
+        Math.round((peakFlowLps / 1000) * 10000) / 10000,
+        isFinite(maxH) ? Math.round(maxH * 100) / 100 : '—',
+        isFinite(minH) ? Math.round(minH * 100) / 100 : '—',
+        Math.round(cavVol * 100000) / 100000,
       ]);
       waveRow.eachCell((cell) => {
         cell.font = regularFont;

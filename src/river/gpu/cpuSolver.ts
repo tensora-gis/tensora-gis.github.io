@@ -19,13 +19,17 @@ import {
 import {
   TurbulenceParameters,
   TurbulenceState,
+  DEFAULT_TURBULENCE_PARAMETERS,
 } from '../types/turbulence';
 import {
   SedimentParameters,
   SedimentState,
 } from '../types/sediment';
 import { RiverHydraulicStructure } from '../structures/structureTypes';
-import { computeStructureFluxModifier } from '../structures/structureFlux';
+import {
+  computeStructureFluxModifier,
+  evaluateStructureInteraction,
+} from '../structures/structureFlux';
 import { stepTurbulenceModel } from '../turbulence/turbulenceModels';
 import { stepSedimentTransport } from '../sediment/sedimentTransport';
 
@@ -42,6 +46,112 @@ export interface CpuSolverContext {
   turbParams: TurbulenceParameters;
   sedParams: SedimentParameters;
   stepCount: number;
+  lastStepInflowVolM3?: number;
+  lastStepOutflowVolM3?: number;
+  lastStepSourceVolM3?: number;
+}
+
+/**
+ * Shared solid obstacle mask builder for CPU/GPU parity
+ */
+export function buildStructureSolidMask(
+  numCells: number,
+  structures?: RiverHydraulicStructure[]
+): Uint8Array {
+  const solidMask = new Uint8Array(numCells);
+  if (!structures || structures.length === 0) return solidMask;
+
+  for (const s of structures) {
+    if (!s.enabled || !s.cellIndices) continue;
+    const isSolid =
+      (s as any).solidMasking === true ||
+      (s.type === 'obstacle' && (s as any).solidMasking !== false) ||
+      (s.type === 'circle' && (s as any).solidMasking !== false) ||
+      (s.type === 'bridge-pier' && (s as any).solidMasking !== false) ||
+      (s.type === 'spurdike' &&
+        (s as any).solidMasking !== false &&
+        (s.permeability === undefined || s.permeability < 0.2)) ||
+      ((s.type === 'polygon' ||
+        s.type === 'rectangle' ||
+        s.type === 'line' ||
+        s.type === 'polyline' ||
+        s.type === 'levee' ||
+        s.type === 'custom-deflector' ||
+        s.type === 'gate' ||
+        s.type === 'weir') &&
+        Boolean((s as any).solidMasking));
+    if (isSolid) {
+      for (const idx of s.cellIndices) {
+        if (idx >= 0 && idx < numCells) solidMask[idx] = 1;
+      }
+    }
+  }
+  return solidMask;
+}
+
+/**
+ * Evaluates time-varying upstream inflow discharge from hydrograph or constant Q
+ */
+export function interpolateUpstreamDischarge(
+  boundaries: RiverBoundaryConditions,
+  timeSec: number
+): number {
+  if (
+    boundaries.upstreamType === 'hydrograph' &&
+    boundaries.upstreamHydrograph &&
+    boundaries.upstreamHydrograph.length > 0
+  ) {
+    const pts = boundaries.upstreamHydrograph;
+    if (pts.length === 1 || timeSec <= pts[0].timeSec) {
+      return Math.max(0.0, pts[0].dischargeM3s || 0.0);
+    }
+    const last = pts[pts.length - 1];
+    if (timeSec >= last.timeSec) {
+      return Math.max(0.0, last.dischargeM3s || 0.0);
+    }
+    for (let i = 0; i < pts.length - 1; i++) {
+      const p0 = pts[i];
+      const p1 = pts[i + 1];
+      if (timeSec >= p0.timeSec && timeSec <= p1.timeSec) {
+        const dt = Math.max(1e-9, p1.timeSec - p0.timeSec);
+        const frac = (timeSec - p0.timeSec) / dt;
+        return Math.max(0.0, p0.dischargeM3s + frac * (p1.dischargeM3s - p0.dischargeM3s));
+      }
+    }
+  }
+  return Math.max(0.0, boundaries.upstreamDischargeM3s || 0.0);
+}
+
+/**
+ * Computes actual open inlet width across upstream boundary cells (i === 0)
+ * and parabolic-profile normalization denominator so integrated Q_in matches Q exactly.
+ */
+export function computeUpstreamInletMetrics(
+  mesh: RiverGridMesh,
+  solidMask?: Uint8Array
+): { inletWidthM: number; parabolicNormDenomM: number } {
+  const ny = Math.max(1, mesh.ny);
+  let inletWidthM = 0.0;
+  let parabolicNormDenomM = 0.0;
+
+  for (let j = 0; j < ny; j++) {
+    const cell = mesh.cells[j];
+    if (!cell || (solidMask && solidMask[j] === 1)) continue;
+    const faceLen = cell.faceLengths[3] ?? Math.sqrt(cell.areaM2);
+    const eta = (j + 0.5) / ny;
+    const rawProf = Math.max(0.05, 1.5 * 4.0 * eta * (1.0 - eta));
+    inletWidthM += faceLen;
+    parabolicNormDenomM += rawProf * faceLen;
+  }
+
+  if (inletWidthM <= 0) {
+    const fallbackW = Math.max(5.0, mesh.meanWidthM || 20.0);
+    return { inletWidthM: fallbackW, parabolicNormDenomM: fallbackW };
+  }
+  return {
+    inletWidthM,
+    parabolicNormDenomM: parabolicNormDenomM > 0 ? parabolicNormDenomM : inletWidthM,
+  };
 }
 
 export function createInitialHydroState(
@@ -59,39 +169,11 @@ export function createInitialHydroState(
   const shearStress = new Float32Array(numCells);
   const isWet = new Uint8Array(numCells);
 
+  const solidMask = buildStructureSolidMask(numCells, structures);
   const initH = Math.max(0.01, boundaries.initialWaterDepthM || 1.0);
-  const qIn = boundaries.upstreamDischargeM3s || 0;
-  const estWidth = Math.max(5.0, mesh.meanWidthM || 20.0);
-  const meanVel = qIn > 0 ? Math.min(5.0, qIn / (estWidth * initH)) : 0.0;
+  const qIn = interpolateUpstreamDischarge(boundaries, 0);
+  const { parabolicNormDenomM } = computeUpstreamInletMetrics(mesh, solidMask);
   const ny = Math.max(1, mesh.ny);
-
-  const solidMask = new Uint8Array(numCells);
-  if (structures && structures.length > 0) {
-    for (const s of structures) {
-      if (s.enabled && s.cellIndices) {
-        const isSolid =
-          (s as any).solidMasking === true ||
-          (s.type === 'obstacle' && (s as any).solidMasking !== false) ||
-          (s.type === 'circle' && (s as any).solidMasking !== false) ||
-          (s.type === 'bridge-pier' && (s as any).solidMasking !== false) ||
-          (s.type === 'spurdike' && (s as any).solidMasking !== false && (s.permeability === undefined || s.permeability < 0.2)) ||
-          ((s.type === 'polygon' ||
-            s.type === 'rectangle' ||
-            s.type === 'line' ||
-            s.type === 'polyline' ||
-            s.type === 'levee' ||
-            s.type === 'custom-deflector' ||
-            s.type === 'gate' ||
-            s.type === 'weir') &&
-            (s as any).solidMasking);
-        if (isSolid) {
-          for (const idx of s.cellIndices) {
-            if (idx >= 0 && idx < numCells) solidMask[idx] = 1;
-          }
-        }
-      }
-    }
-  }
 
   for (let c = 0; c < numCells; c++) {
     const cell = mesh.cells[c];
@@ -110,10 +192,10 @@ export function createInitialHydroState(
     depth[c] = initH;
     wse[c] = cell.bedElevation + initH;
 
-    if (meanVel > 0) {
-      // Parabolic boundary layer across channel width
+    if (qIn > 0) {
+      // Normalized parabolic velocity profile across channel width
       const eta = (cell.j + 0.5) / ny;
-      const prof = 1.5 * 4.0 * eta * (1.0 - eta);
+      const prof = Math.max(0.05, 1.5 * 4.0 * eta * (1.0 - eta));
 
       // Streamwise unit tangent vector
       let dirX = 1.0;
@@ -140,7 +222,8 @@ export function createInitialHydroState(
         }
       }
 
-      const cellVel = meanVel * prof;
+      const qUnit = qIn * (prof / parabolicNormDenomM);
+      const cellVel = Math.min(8.0, qUnit / initH);
       u[c] = cellVel * dirX;
       v[c] = cellVel * dirY;
       velocityMag[c] = cellVel;
@@ -233,7 +316,8 @@ export function vanLeer(a: number, b: number): number {
 export function reconstructMusclFaceStates(
   mesh: RiverGridMesh,
   hydro: HydrodynamicsState,
-  dtSec: number
+  dtSec: number,
+  solidMask?: Uint8Array
 ): {
   faceHL: Float32Array;
   faceUL: Float32Array;
@@ -256,7 +340,7 @@ export function reconstructMusclFaceStates(
     const uC = hydro.u[c];
     const vC = hydro.v[c];
 
-    if (hC <= H_DRY) {
+    if (hC <= H_DRY || (solidMask && solidMask[c] === 1)) {
       for (let f = 0; f < 4; f++) {
         const baseIdx = c * 4 + f;
         faceHL[baseIdx] = hC;
@@ -267,76 +351,175 @@ export function reconstructMusclFaceStates(
       continue;
     }
 
-    const nbrLeft = cell.neighbors[0];   // face 0: -y
-    const nbrFwd = cell.neighbors[1];    // face 1: +x
-    const nbrRight = cell.neighbors[2];  // face 2: +y
-    const nbrBack = cell.neighbors[3];   // face 3: -x
+    const nbr0 = cell.neighbors[0]; // -eta (right bank / transverse)
+    const nbr1 = cell.neighbors[1]; // +xi  (downstream)
+    const nbr2 = cell.neighbors[2]; // +eta (left bank / transverse)
+    const nbr3 = cell.neighbors[3]; // -xi  (upstream)
 
-    // Along-stream x-direction slope
+    const isWetFluid = (idx: number) =>
+      idx >= 0 && hydro.depth[idx] > H_DRY && !(solidMask && solidMask[idx] === 1);
+
+    // 1. Directional metric derivatives [units/m] along local xi (3 -> 1)
     let dEtaBack = 0.0;
     let dEtaFwd = 0.0;
+    let dHBack = 0.0;
+    let dHFwd = 0.0;
     let dUBack = 0.0;
     let dUFwd = 0.0;
     let dVBack = 0.0;
     let dVFwd = 0.0;
+    let xiVecX = 0.0;
+    let xiVecY = 0.0;
 
-    if (nbrBack >= 0 && hydro.depth[nbrBack] > H_DRY) {
-      dEtaBack = etaC - (hydro.depth[nbrBack] + mesh.cells[nbrBack].bedElevation);
-      dUBack = uC - hydro.u[nbrBack];
-      dVBack = vC - hydro.v[nbrBack];
+    if (isWetFluid(nbr3)) {
+      const nCell = mesh.cells[nbr3];
+      const dx = cell.centerX - nCell.centerX;
+      const dy = cell.centerY - nCell.centerY;
+      const ds = Math.max(0.25, Math.hypot(dx, dy));
+      const hN = hydro.depth[nbr3];
+      const etaN = hN + nCell.bedElevation;
+      dEtaBack = (etaC - etaN) / ds;
+      dHBack = (hC - hN) / ds;
+      dUBack = (uC - hydro.u[nbr3]) / ds;
+      dVBack = (vC - hydro.v[nbr3]) / ds;
+      xiVecX += dx / ds;
+      xiVecY += dy / ds;
     }
-    if (nbrFwd >= 0 && hydro.depth[nbrFwd] > H_DRY) {
-      dEtaFwd = (hydro.depth[nbrFwd] + mesh.cells[nbrFwd].bedElevation) - etaC;
-      dUFwd = hydro.u[nbrFwd] - uC;
-      dVFwd = hydro.v[nbrFwd] - vC;
+    if (isWetFluid(nbr1)) {
+      const nCell = mesh.cells[nbr1];
+      const dx = nCell.centerX - cell.centerX;
+      const dy = nCell.centerY - cell.centerY;
+      const ds = Math.max(0.25, Math.hypot(dx, dy));
+      const hN = hydro.depth[nbr1];
+      const etaN = hN + nCell.bedElevation;
+      dEtaFwd = (etaN - etaC) / ds;
+      dHFwd = (hN - hC) / ds;
+      dUFwd = (hydro.u[nbr1] - uC) / ds;
+      dVFwd = (hydro.v[nbr1] - vC) / ds;
+      xiVecX += dx / ds;
+      xiVecY += dy / ds;
     }
 
-    const sEtaX = minmod(dEtaBack, dEtaFwd);
-    const sUX = minmod(dUBack, dUFwd);
-    const sVX = minmod(dVBack, dVFwd);
+    const dEta_dXi = minmod(dEtaBack, dEtaFwd);
+    const dH_dXi = minmod(dHBack, dHFwd);
+    const dU_dXi = minmod(dUBack, dUFwd);
+    const dV_dXi = minmod(dVBack, dVFwd);
 
-    // Cross-stream y-direction slope
+    // 2. Directional metric derivatives [units/m] along local eta (0 -> 2)
     let dEtaLeft = 0.0;
     let dEtaRight = 0.0;
+    let dHLeft = 0.0;
+    let dHRight = 0.0;
     let dULeft = 0.0;
     let dURight = 0.0;
     let dVLeft = 0.0;
     let dVRight = 0.0;
+    let etaVecX = 0.0;
+    let etaVecY = 0.0;
 
-    if (nbrLeft >= 0 && hydro.depth[nbrLeft] > H_DRY) {
-      dEtaLeft = etaC - (hydro.depth[nbrLeft] + mesh.cells[nbrLeft].bedElevation);
-      dULeft = uC - hydro.u[nbrLeft];
-      dVLeft = vC - hydro.v[nbrLeft];
+    if (isWetFluid(nbr0)) {
+      const nCell = mesh.cells[nbr0];
+      const dx = cell.centerX - nCell.centerX;
+      const dy = cell.centerY - nCell.centerY;
+      const ds = Math.max(0.25, Math.hypot(dx, dy));
+      const hN = hydro.depth[nbr0];
+      const etaN = hN + nCell.bedElevation;
+      dEtaLeft = (etaC - etaN) / ds;
+      dHLeft = (hC - hN) / ds;
+      dULeft = (uC - hydro.u[nbr0]) / ds;
+      dVLeft = (vC - hydro.v[nbr0]) / ds;
+      etaVecX += dx / ds;
+      etaVecY += dy / ds;
     }
-    if (nbrRight >= 0 && hydro.depth[nbrRight] > H_DRY) {
-      dEtaRight = (hydro.depth[nbrRight] + mesh.cells[nbrRight].bedElevation) - etaC;
-      dURight = hydro.u[nbrRight] - uC;
-      dVRight = hydro.v[nbrRight] - vC;
+    if (isWetFluid(nbr2)) {
+      const nCell = mesh.cells[nbr2];
+      const dx = nCell.centerX - cell.centerX;
+      const dy = nCell.centerY - cell.centerY;
+      const ds = Math.max(0.25, Math.hypot(dx, dy));
+      const hN = hydro.depth[nbr2];
+      const etaN = hN + nCell.bedElevation;
+      dEtaRight = (etaN - etaC) / ds;
+      dHRight = (hN - hC) / ds;
+      dURight = (hydro.u[nbr2] - uC) / ds;
+      dVRight = (hydro.v[nbr2] - vC) / ds;
+      etaVecX += dx / ds;
+      etaVecY += dy / ds;
     }
 
-    const sEtaY = minmod(dEtaLeft, dEtaRight);
-    const sUY = minmod(dULeft, dURight);
-    const sVY = minmod(dVLeft, dVRight);
+    const dEta_dEta = minmod(dEtaLeft, dEtaRight);
+    const dH_dEta = minmod(dHLeft, dHRight);
+    const dU_dEta = minmod(dULeft, dURight);
+    const dV_dEta = minmod(dVLeft, dVRight);
 
-    // Hancock half-step centroid predictor
-    const etaPred = etaC - halfDt * (uC * sEtaX + vC * sEtaY);
-    const uPred = uC - halfDt * (uC * sUX + G * sEtaX);
-    const vPred = vC - halfDt * (vC * sVY + G * sEtaY);
+    // 3. Transform local curvilinear (d/dXi, d/dEta) into global Cartesian (d/dx, d/dy)
+    const xiLen = Math.hypot(xiVecX, xiVecY);
+    const etaLen = Math.hypot(etaVecX, etaVecY);
+    let eXiX = xiLen > 1e-6 ? xiVecX / xiLen : (cell.faceNormals[1]?.[0] ?? 1.0);
+    let eXiY = xiLen > 1e-6 ? xiVecY / xiLen : (cell.faceNormals[1]?.[1] ?? 0.0);
+    let eEtaX = etaLen > 1e-6 ? etaVecX / etaLen : (cell.faceNormals[2]?.[0] ?? 0.0);
+    let eEtaY = etaLen > 1e-6 ? etaVecY / etaLen : (cell.faceNormals[2]?.[1] ?? 1.0);
 
+    const det = eXiX * eEtaY - eXiY * eEtaX;
+    let dEtaX = 0.0;
+    let dEtaY = 0.0;
+    let dHX = 0.0;
+    let dHY = 0.0;
+    let dUX = 0.0;
+    let dUY = 0.0;
+    let dVX = 0.0;
+    let dVY = 0.0;
+
+    if (Math.abs(det) > 1e-4) {
+      const invDet = 1.0 / det;
+      dEtaX = invDet * (eEtaY * dEta_dXi - eXiY * dEta_dEta);
+      dEtaY = invDet * (-eEtaX * dEta_dXi + eXiX * dEta_dEta);
+      dHX = invDet * (eEtaY * dH_dXi - eXiY * dH_dEta);
+      dHY = invDet * (-eEtaX * dH_dXi + eXiX * dH_dEta);
+      dUX = invDet * (eEtaY * dU_dXi - eXiY * dU_dEta);
+      dUY = invDet * (-eEtaX * dU_dXi + eXiX * dU_dEta);
+      dVX = invDet * (eEtaY * dV_dXi - eXiY * dV_dEta);
+      dVY = invDet * (-eEtaX * dV_dXi + eXiX * dV_dEta);
+    }
+
+    // 4. Full 2D Hancock half-step centroid predictor (preserving lake-at-rest C-property)
+    const etaPred = etaC - halfDt * (hC * (dUX + dVY) + uC * dHX + vC * dHY);
+    const uPred = uC - halfDt * (uC * dUX + vC * dUY + G * dEtaX);
+    const vPred = vC - halfDt * (uC * dVX + vC * dVY + G * dEtaY);
+
+    // 5. Extrapolate to each face using true physical metric half-width [m]
     for (let f = 0; f < 4; f++) {
       const baseIdx = c * 4 + f;
-      const signX = f === 1 ? 0.5 : (f === 3 ? -0.5 : 0.0);
-      const signY = f === 2 ? 0.5 : (f === 0 ? -0.5 : 0.0);
+      const nbr = cell.neighbors[f];
+      if (!isWetFluid(nbr)) {
+        // Fallback to well-balanced 1st-order state at domain boundaries & wet-dry fronts
+        faceHL[baseIdx] = hC;
+        faceUL[baseIdx] = uC;
+        faceVL[baseIdx] = vC;
+        faceEtaL[baseIdx] = etaC;
+        continue;
+      }
 
-      const etaFace = etaPred + signX * sEtaX + signY * sEtaY;
-      const uFace = uPred + signX * sUX + signY * sUY;
-      const vFace = vPred + signX * sVX + signY * sVY;
+      const [nx, ny] = cell.faceNormals[f];
+      const fLen = Math.max(0.25, cell.faceLengths[f] ?? Math.sqrt(cell.areaM2));
+      const nbrCell = mesh.cells[nbr];
+      const centroidDist = Math.max(0.25, Math.hypot(nbrCell.centerX - cell.centerX, nbrCell.centerY - cell.centerY));
+      const halfDist = Math.min(0.5 * (cell.areaM2 / fLen), 0.5 * centroidDist);
+      const dfx = halfDist * nx;
+      const dfy = halfDist * ny;
+
+      const etaFace = etaPred + dEtaX * dfx + dEtaY * dfy;
       const hFace = Math.max(0.0, etaFace - zC);
-
-      faceHL[baseIdx] = hFace;
-      faceUL[baseIdx] = uFace;
-      faceVL[baseIdx] = vFace;
-      faceEtaL[baseIdx] = etaFace;
+      if (hFace <= H_DRY) {
+        faceHL[baseIdx] = 0.0;
+        faceUL[baseIdx] = 0.0;
+        faceVL[baseIdx] = 0.0;
+        faceEtaL[baseIdx] = zC;
+      } else {
+        faceHL[baseIdx] = hFace;
+        faceUL[baseIdx] = uPred + dUX * dfx + dUY * dfy;
+        faceVL[baseIdx] = vPred + dVX * dfx + dVY * dfy;
+        faceEtaL[baseIdx] = etaFace;
+      }
     }
   }
 
@@ -407,22 +590,26 @@ export function computeCellLtsTiers(
 
 /**
  * Weakly Dispersive Non-Hydrostatic Dynamic Pressure Poisson Solve (Eq. 4.4)
+ * Solves: div(h grad q) - (4 / h) q = (rho / dt) * div(h u*)
+ * Velocity correction: u^{n+1} = u* - (dt / rho) * grad(q)
  */
 export function applyNonHydrostaticPressureCorrection(
   mesh: RiverGridMesh,
   hydro: HydrodynamicsState,
   dtSec: number,
   rhoWater: number = 1000.0,
-  maxIter: number = 10
+  maxIter: number = 25,
+  solidMask?: Uint8Array
 ): { maxDynamicPressurePa: number; meanCorrectionMs: number } {
   const numCells = mesh.cells.length;
   const qDynamic = new Float32Array(numCells);
   const rhsSource = new Float32Array(numCells);
+  const safeDt = Math.max(1e-4, dtSec);
 
   for (let c = 0; c < numCells; c++) {
     const cell = mesh.cells[c];
     const hC = hydro.depth[c];
-    if (hC <= 0.005) continue;
+    if (hC <= 0.005 || (solidMask && solidMask[c] === 1)) continue;
 
     let divHu = 0.0;
     const numFaces = cell.neighbors.length;
@@ -436,11 +623,22 @@ export function applyNonHydrostaticPressureCorrection(
       let vFace = hydro.v[c];
       let hFace = hC;
 
-      if (nbr >= 0 && hydro.depth[nbr] > 0.005) {
+      if (nbr >= 0 && hydro.depth[nbr] > 0.005 && !(solidMask && solidMask[nbr] === 1)) {
         uFace = 0.5 * (hydro.u[c] + hydro.u[nbr]);
         vFace = 0.5 * (hydro.v[c] + hydro.v[nbr]);
         hFace = 0.5 * (hC + hydro.depth[nbr]);
+      } else if (
+        nbr === -1 ||
+        nbr === -2 ||
+        (f === 3 && cell.isBoundary === 'upstream') ||
+        (f === 1 && cell.isBoundary === 'downstream')
+      ) {
+        // Open inlet/outlet: free outflow velocity continuity
+        uFace = hydro.u[c];
+        vFace = hydro.v[c];
+        hFace = hC;
       } else {
+        // Impermeable bank wall or solid obstacle: zero normal velocity
         const vn = uFace * nx + vFace * ny;
         uFace -= vn * nx;
         vFace -= vn * ny;
@@ -449,35 +647,52 @@ export function applyNonHydrostaticPressureCorrection(
       divHu += hFace * (uFace * nx + vFace * ny) * length;
     }
 
-    rhsSource[c] = ((2.0 * rhoWater) / dtSec) * (divHu / cell.areaM2);
+    rhsSource[c] = (rhoWater / safeDt) * (divHu / cell.areaM2);
   }
 
-  const omega = 0.85;
+  const omega = 0.9;
   for (let iter = 0; iter < maxIter; iter++) {
+    let maxDelta = 0.0;
     for (let c = 0; c < numCells; c++) {
       const cell = mesh.cells[c];
       const hC = hydro.depth[c];
-      if (hC <= 0.005) continue;
+      if (hC <= 0.005 || (solidMask && solidMask[c] === 1)) continue;
 
-      const charLen = Math.sqrt(cell.areaM2);
-      let diagCoeff = -(2.0 * rhoWater) / hC;
+      let diagCoeff = -4.0 / Math.max(0.05, hC);
       let offDiagSum = 0.0;
 
       const numFaces = cell.neighbors.length;
       for (let f = 0; f < numFaces; f++) {
         const nbr = cell.neighbors[f];
         const length = cell.faceLengths[f];
-        if (nbr >= 0 && hydro.depth[nbr] > 0.005) {
+        if (nbr >= 0 && hydro.depth[nbr] > 0.005 && !(solidMask && solidMask[nbr] === 1)) {
+          const nbrCell = mesh.cells[nbr];
+          const dist = Math.max(0.25, Math.hypot(nbrCell.centerX - cell.centerX, nbrCell.centerY - cell.centerY));
           const hFace = 0.5 * (hC + hydro.depth[nbr]);
-          const lapCoeff = (hFace * length) / Math.max(1.0, charLen);
+          const lapCoeff = (hFace * length) / (dist * cell.areaM2);
           diagCoeff -= lapCoeff;
           offDiagSum += lapCoeff * qDynamic[nbr];
+        } else if (
+          nbr === -1 ||
+          nbr === -2 ||
+          (f === 3 && cell.isBoundary === 'upstream') ||
+          (f === 1 && cell.isBoundary === 'downstream')
+        ) {
+          // Open boundary Dirichlet q = 0 (hydrostatic dynamic pressure relief)
+          const dOpen = Math.max(0.25, 0.5 * (cell.areaM2 / Math.max(length, 0.1)));
+          const lapOpen = (hC * length) / (dOpen * cell.areaM2);
+          diagCoeff -= lapOpen;
         }
       }
 
+      const qOld = qDynamic[c];
       const qTarget = (rhsSource[c] - offDiagSum) / diagCoeff;
-      qDynamic[c] = (1.0 - omega) * qDynamic[c] + omega * qTarget;
+      const qNew = (1.0 - omega) * qOld + omega * qTarget;
+      qDynamic[c] = qNew;
+      const d = Math.abs(qNew - qOld);
+      if (d > maxDelta) maxDelta = d;
     }
+    if (maxDelta < 1e-4) break;
   }
 
   let maxQ = 0.0;
@@ -487,7 +702,7 @@ export function applyNonHydrostaticPressureCorrection(
   for (let c = 0; c < numCells; c++) {
     const cell = mesh.cells[c];
     const hC = hydro.depth[c];
-    if (hC <= 0.005) continue;
+    if (hC <= 0.005 || (solidMask && solidMask[c] === 1)) continue;
 
     const qC = qDynamic[c];
     if (Math.abs(qC) > maxQ) maxQ = Math.abs(qC);
@@ -501,7 +716,18 @@ export function applyNonHydrostaticPressureCorrection(
       const length = cell.faceLengths[f];
       const [nx, ny] = cell.faceNormals[f];
 
-      const qFace = nbr >= 0 ? 0.5 * (qC + qDynamic[nbr]) : qC;
+      let qFace = qC;
+      if (nbr >= 0 && hydro.depth[nbr] > 0.005 && !(solidMask && solidMask[nbr] === 1)) {
+        qFace = 0.5 * (qC + qDynamic[nbr]);
+      } else if (
+        nbr === -1 ||
+        nbr === -2 ||
+        (f === 3 && cell.isBoundary === 'upstream') ||
+        (f === 1 && cell.isBoundary === 'downstream')
+      ) {
+        qFace = 0.0;
+      }
+
       gradQx += qFace * nx * length;
       gradQy += qFace * ny * length;
     }
@@ -509,13 +735,18 @@ export function applyNonHydrostaticPressureCorrection(
     gradQx /= cell.areaM2;
     gradQy /= cell.areaM2;
 
-    const corrCoeff = dtSec / rhoWater;
+    const corrCoeff = safeDt / rhoWater;
     const du = -corrCoeff * gradQx;
     const dv = -corrCoeff * gradQy;
 
     hydro.u[c] += du;
     hydro.v[c] += dv;
-    hydro.velocityMag[c] = Math.hypot(hydro.u[c], hydro.v[c]);
+    const velMag = Math.hypot(hydro.u[c], hydro.v[c]);
+    hydro.velocityMag[c] = velMag;
+    hydro.froude[c] = velMag / Math.sqrt(G * hC);
+    hydro.shearStress[c] =
+      (1000.0 * G * cell.manningN * cell.manningN * velMag * velMag) /
+      Math.max(Math.cbrt(hC), 0.05);
 
     totalCorr += Math.hypot(du, dv);
     wetCount++;
@@ -654,6 +885,12 @@ export function computeHllcFlux(
 
 const computeHllFlux = computeHllcFlux;
 
+function reflectWallVelocity(uL: number, vL: number, nx: number, ny: number): [number, number] {
+  const vnL = uL * nx + vL * ny;
+  const vtL = -uL * ny + vL * nx;
+  return [(-vnL) * nx - vtL * ny, (-vnL) * ny + vtL * nx];
+}
+
 /**
  * Advance the CPU 2D Shallow Water Solver by dtSec
  */
@@ -675,31 +912,12 @@ export function stepCpuSolver(ctx: CpuSolverContext, dtSec: number): void {
 
   // Pre-index structures by cell and build solid cell mask
   const structMap = new Map<number, RiverHydraulicStructure>();
-  const solidMask = new Uint8Array(numCells);
-
+  const solidMask = buildStructureSolidMask(numCells, structures);
   for (const s of structures) {
-    if (s.enabled) {
+    if (s.enabled && s.cellIndices) {
       for (const cellIdx of s.cellIndices) {
         if (cellIdx >= 0 && cellIdx < numCells) {
           structMap.set(cellIdx, s);
-          const isSolid =
-            (s as any).solidMasking === true ||
-            (s.type === 'obstacle' && (s as any).solidMasking !== false) ||
-            (s.type === 'circle' && (s as any).solidMasking !== false) ||
-            (s.type === 'bridge-pier' && (s as any).solidMasking !== false) ||
-            (s.type === 'spurdike' && (s as any).solidMasking !== false && (s.permeability === undefined || s.permeability < 0.2)) ||
-            ((s.type === 'polygon' ||
-              s.type === 'rectangle' ||
-              s.type === 'line' ||
-              s.type === 'polyline' ||
-              s.type === 'levee' ||
-              s.type === 'custom-deflector' ||
-              s.type === 'gate' ||
-              s.type === 'weir') &&
-              (s as any).solidMasking);
-          if (isSolid) {
-            solidMask[cellIdx] = 1;
-          }
         }
       }
     }
@@ -707,6 +925,12 @@ export function stepCpuSolver(ctx: CpuSolverContext, dtSec: number): void {
 
   // Rainfall source term (m/s)
   const rainfallRateMs = (boundaries.rainfallMmPerHour || 0) / (3600.0 * 1000.0);
+
+  // Time-interpolated upstream discharge (supports constant-discharge & hydrograph)
+  const qIn = interpolateUpstreamDischarge(boundaries, hydro.timeSec);
+  const { parabolicNormDenomM } = computeUpstreamInletMetrics(mesh, solidMask);
+  const hUpInit = Math.max(0.01, boundaries.initialWaterDepthM || 1.0);
+  const nyCount = Math.max(1, mesh.ny);
 
   // Map tributary confluences to cells
   const tribInflowMap = new Map<number, number>();
@@ -722,14 +946,24 @@ export function stepCpuSolver(ctx: CpuSolverContext, dtSec: number): void {
   }
 
   // Compute 2nd-order MUSCL-Hancock reconstructed space-time face states
-  const muscl = reconstructMusclFaceStates(mesh, hydro, dtSec);
+  const muscl = reconstructMusclFaceStates(mesh, hydro, dtSec, solidMask);
 
-  // Compute fluxes across all faces for each cell
+  // Pass 1: Evaluate fluxes & positivity-preserving donor limiters across all faces
+  const faceFluxH = new Float32Array(numCells * 4);
+  const faceFluxHu = new Float32Array(numCells * 4);
+  const faceFluxHv = new Float32Array(numCells * 4);
+  const faceNbrRef = new Int32Array(numCells * 4);
+  const faceIsOpenBoundary = new Int8Array(numCells * 4); // 1 = upstream, 2 = downstream, 0 = interior/wall
+  const cellSBx = new Float32Array(numCells);
+  const cellSBy = new Float32Array(numCells);
+  const cellDiffHu = new Float32Array(numCells);
+  const cellDiffHv = new Float32Array(numCells);
+  const donorAlpha = new Float32Array(numCells);
+  donorAlpha.fill(1.0);
+
   for (let c = 0; c < numCells; c++) {
     if (solidMask[c] === 1) {
-      nextH[c] = 0.0;
-      nextHu[c] = 0.0;
-      nextHv[c] = 0.0;
+      for (let f = 0; f < 4; f++) faceNbrRef[c * 4 + f] = -9;
       continue;
     }
 
@@ -739,16 +973,18 @@ export function stepCpuSolver(ctx: CpuSolverContext, dtSec: number): void {
     const vL = hydro.v[c];
     const zL = cell.bedElevation;
 
-    let fluxSumH = 0;
-    let fluxSumHu = 0;
-    let fluxSumHv = 0;
     let diffSumHu = 0;
     let diffSumHv = 0;
+    let sBx = 0;
+    let sBy = 0;
+    let outMassRate = 0;
 
     const numFaces = cell.neighbors.length;
 
     for (let f = 0; f < numFaces; f++) {
+      const idx = c * 4 + f;
       const nbr = cell.neighbors[f];
+      faceNbrRef[idx] = nbr;
       const length = cell.faceLengths[f];
       const [nx, ny] = cell.faceNormals[f];
 
@@ -758,13 +994,11 @@ export function stepCpuSolver(ctx: CpuSolverContext, dtSec: number): void {
       let zR = zL;
 
       if (nbr >= 0 && solidMask[nbr] === 1) {
-        // Internal solid obstacle: strict no-slip wall (u_wall = 0, v_wall = 0)
-        uR = -uL;
-        vR = -vL;
+        // Internal solid obstacle: pure normal reflection + viscous shear drag
+        [uR, vR] = reflectWallVelocity(uL, vL, nx, ny);
         hR = hL;
         zR = zL;
 
-        // No-slip wall viscous shear force
         const dWall = 0.5 * Math.max(1.0, Math.sqrt(cell.areaM2));
         const nuEff = 1e-4 + (ctx.turb?.nuT ? ctx.turb.nuT[c] : 0.0);
         diffSumHu += nuEff * hL * ((0.0 - uL) / dWall) * length;
@@ -776,7 +1010,6 @@ export function stepCpuSolver(ctx: CpuSolverContext, dtSec: number): void {
         vR = hydro.v[nbr];
         zR = mesh.cells[nbr].bedElevation;
 
-        // Fluid-fluid viscous & turbulent momentum diffusion
         const nbrCell = mesh.cells[nbr];
         const dist = Math.max(0.5, Math.hypot(nbrCell.centerX - cell.centerX, nbrCell.centerY - cell.centerY));
         const hFace = 0.5 * (hL + hR);
@@ -784,60 +1017,67 @@ export function stepCpuSolver(ctx: CpuSolverContext, dtSec: number): void {
         diffSumHu += nuEffFace * hFace * ((uR - uL) / dist) * length;
         diffSumHv += nuEffFace * hFace * ((vR - vL) / dist) * length;
       } else {
-        // Boundary face
+        // Domain boundary face
         if (nbr === -1 || (f === 3 && cell.isBoundary === 'upstream')) {
-          // Upstream discharge BC: Q_in = boundaries.upstreamDischargeM3s
-          const qIn = boundaries.upstreamDischargeM3s;
+          faceIsOpenBoundary[idx] = 1;
           if (qIn > 0) {
-            const hUp = Math.max(0.01, boundaries.initialWaterDepthM || 1.0);
-            let upWidth = 0;
-            for (let j = 0; j < mesh.ny; j++) {
-              if (mesh.cells[j]) upWidth += mesh.cells[j].faceLengths[3];
-            }
-            const estWidth = upWidth > 0 ? upWidth : Math.max(5.0, mesh.meanWidthM || 20.0);
-            const meanInflowVel = qIn / (estWidth * hUp);
-            // Parabolic profile across channel width (zero at banks, 1.5x at center)
-            const eta = (cell.j + 0.5) / Math.max(1, mesh.ny);
-            const prof = 1.5 * 4.0 * eta * (1.0 - eta);
-            const inflowVel = Math.min(15.0, meanInflowVel * prof);
+            const etaFrac = (cell.j + 0.5) / nyCount;
+            const rawProf = Math.max(0.05, 1.5 * 4.0 * etaFrac * (1.0 - etaFrac));
+            const qUnit = qIn * (rawProf / parabolicNormDenomM);
+            const hCrit = Math.cbrt((qUnit * qUnit) / G);
 
-            hR = hUp;
+            // Subcritical backwater-safe depth coupling vs supercritical / dry front inlet
+            if (hL > Math.max(0.05, hCrit)) {
+              hR = hL;
+            } else {
+              hR = Math.max(0.05, Math.max(hUpInit, hCrit * 1.05));
+            }
+            const inflowVel = Math.min(15.0, qUnit / Math.max(H_DRY, hR));
             uR = -inflowVel * nx;
             vR = -inflowVel * ny;
             zR = zL;
           } else {
-            // Lake-at-rest or closed upstream: reflective wall
-            const vnL = uL * nx + vL * ny;
-            const vtL = -uL * ny + vL * nx;
-            uR = (-vnL) * nx - vtL * ny;
-            vR = (-vnL) * ny + vtL * nx;
+            [uR, vR] = reflectWallVelocity(uL, vL, nx, ny);
             hR = hL;
             zR = zL;
           }
         } else if (nbr === -2 || (f === 1 && cell.isBoundary === 'downstream')) {
-          // Downstream stage or normal depth BC
+          faceIsOpenBoundary[idx] = 2;
           if (boundaries.downstreamType === 'fixed-stage') {
-            hR = Math.max(0.0, boundaries.downstreamStageM - zL);
+            const stage = boundaries.downstreamStageM ?? zL;
+            hR = Math.max(0.0, stage - zL);
             uR = uL;
             vR = vL;
             zR = zL;
-          } else {
-            // Normal depth / transmissive boundary:
-            // Non-reflective outflow based on bed friction slope
-            const s0 = Math.max(0.0001, boundaries.downstreamSlope || 0.001);
-            const vNormal = (1.0 / Math.max(0.01, cell.manningN)) * Math.pow(Math.max(hL, 0.01), 2.0 / 3.0) * Math.sqrt(s0);
+          } else if (boundaries.downstreamType === 'critical-depth') {
             hR = hL;
-            const outVel = Math.max(Math.hypot(uL, vL), vNormal);
-            uR = outVel * nx;
-            vR = outVel * ny;
+            if (hL > H_DRY) {
+              const vCrit = Math.sqrt(G * hL);
+              uR = vCrit * nx;
+              vR = vCrit * ny;
+            } else {
+              uR = 0.0;
+              vR = 0.0;
+            }
+            zR = zL;
+          } else {
+            const s0 = Math.max(0.0, boundaries.downstreamSlope ?? 0.0);
+            hR = hL;
+            if (s0 > 0.0 && hL > H_DRY) {
+              const vNormal = (1.0 / Math.max(0.01, cell.manningN)) * Math.pow(hL, 2.0 / 3.0) * Math.sqrt(s0);
+              const vnCur = Math.max(0.0, uL * nx + vL * ny);
+              const outVel = Math.max(vnCur, vNormal);
+              uR = outVel * nx;
+              vR = outVel * ny;
+            } else {
+              uR = uL;
+              vR = vL;
+            }
             zR = zL;
           }
         } else {
-          // Impermeable solid bank wall (no-slip / reflective wall BC)
-          const vnL = uL * nx + vL * ny;
-          const vtL = -uL * ny + vL * nx;
-          uR = (-vnL) * nx - vtL * ny;
-          vR = (-vnL) * ny + vtL * nx;
+          // Impermeable solid bank wall
+          [uR, vR] = reflectWallVelocity(uL, vL, nx, ny);
           hR = hL;
           zR = zL;
 
@@ -848,7 +1088,7 @@ export function stepCpuSolver(ctx: CpuSolverContext, dtSec: number): void {
         }
       }
 
-      // 2nd-order MUSCL reconstructed face states for fluid faces
+      // 2nd-order MUSCL reconstructed face states for internal wet fluid faces
       let hLFace = hL;
       let uLFace = uL;
       let vLFace = vL;
@@ -857,9 +1097,9 @@ export function stepCpuSolver(ctx: CpuSolverContext, dtSec: number): void {
       let vRFace = vR;
 
       if (hL > H_DRY && nbr >= 0 && solidMask[nbr] !== 1) {
-        hLFace = muscl.faceHL[c * 4 + f];
-        uLFace = muscl.faceUL[c * 4 + f];
-        vLFace = muscl.faceVL[c * 4 + f];
+        hLFace = muscl.faceHL[idx];
+        uLFace = muscl.faceUL[idx];
+        vLFace = muscl.faceVL[idx];
 
         const opp = mesh.cells[nbr].neighbors.indexOf(c);
         if (opp >= 0 && hydro.depth[nbr] > H_DRY) {
@@ -869,7 +1109,6 @@ export function stepCpuSolver(ctx: CpuSolverContext, dtSec: number): void {
         }
       }
 
-      // Compute exact HLLC flux with MUSCL-Hancock space-time reconstruction
       let { fluxH, fluxHu, fluxHv } = computeHllFlux(
         hLFace,
         uLFace,
@@ -883,49 +1122,140 @@ export function stepCpuSolver(ctx: CpuSolverContext, dtSec: number): void {
         ny
       );
 
-      // Check if this cell or neighbor has a custom CAD hydraulic structure (symmetric interface coupling)
+      // Symmetrically couple CAD hydraulic structures with well-balanced wall hydrostatic reaction
       const structC = structMap.get(c);
       const structN = nbr >= 0 ? structMap.get(nbr) : undefined;
-      if (structC || structN) {
+      let redFactor = 1.0;
+
+      if ((structC || structN) && nbr >= 0 && solidMask[nbr] !== 1) {
         const modC = structC ? computeStructureFluxModifier(structC, hL, zL, hR, zR, length).fluxReductionFactor : 1.0;
         const modN = structN ? computeStructureFluxModifier(structN, hL, zL, hR, zR, length).fluxReductionFactor : 1.0;
-        const redFactor = Math.min(modC, modN);
+        redFactor = Math.min(modC, modN);
+
+        const activeStruct = structC && modC <= modN ? structC : (structN || structC)!;
+        const evalRes = evaluateStructureInteraction(activeStruct, cell, mesh.cells[nbr], hL, hR, length);
+
+        if (evalRes.blocked) {
+          redFactor = 0.0;
+        } else {
+          if (evalRes.addedHeadlossM && evalRes.addedHeadlossM > 0) {
+            const avgH = Math.max(0.25, 0.5 * (hL + hR));
+            redFactor *= 1.0 / (1.0 + evalRes.addedHeadlossM / avgH);
+          }
+          if (evalRes.overrideDischargeM3s !== undefined && structC !== structN) {
+            let maxQPerFace = Math.abs(evalRes.overrideDischargeM3s);
+            if (activeStruct.type === 'weir') {
+              const crestL = Math.max(length, activeStruct.crestLengthM || length);
+              maxQPerFace *= length / crestL;
+            } else if (activeStruct.type === 'gate') {
+              const gateW = Math.max(length, activeStruct.gateWidthM || length);
+              maxQPerFace *= length / gateW;
+            } else if (activeStruct.type === 'culvert') {
+              const nStructCells = Math.max(1, Math.round(activeStruct.cellIndices.length / 2));
+              maxQPerFace /= nStructCells;
+            }
+            const rawQ = Math.abs(fluxH * length);
+            const expectedSign = (hL + zL) >= (hR + zR) ? 1 : -1;
+            if (rawQ > maxQPerFace && fluxH * expectedSign > 0) {
+              redFactor = Math.min(redFactor, maxQPerFace / Math.max(1e-9, rawQ));
+            }
+          }
+        }
+
         if (redFactor < 1.0) {
-          fluxH *= redFactor;
-          fluxHu *= redFactor;
-          fluxHv *= redFactor;
+          const [uWallR, vWallR] = reflectWallVelocity(uL, vL, nx, ny);
+          const wallFlux = computeHllFlux(hL, uL, vL, zL, hL, uWallR, vWallR, zL, nx, ny);
+          fluxH = redFactor * fluxH;
+          fluxHu = redFactor * fluxHu + (1.0 - redFactor) * wallFlux.fluxHu;
+          fluxHv = redFactor * fluxHv + (1.0 - redFactor) * wallFlux.fluxHv;
         }
       }
 
-      fluxSumH += fluxH * length;
-      fluxSumHu += fluxHu * length;
-      fluxSumHv += fluxHv * length;
-    }
+      const fH = fluxH * length;
+      faceFluxH[idx] = fH;
+      faceFluxHu[idx] = fluxHu * length;
+      faceFluxHv[idx] = fluxHv * length;
+      if (fH > 0.0) {
+        outMassRate += fH;
+      }
 
-    // Topographic bed slope source term (Audusse well-balanced C-property preserving)
-    // S_b = 0.5 * g * (hStarFace^2 - hL^2) * normal * length
-    let sBx = 0;
-    let sBy = 0;
-    for (let f = 0; f < numFaces; f++) {
-      const nbr = cell.neighbors[f];
-      const length = cell.faceLengths[f];
-      const [nx, ny] = cell.faceNormals[f];
+      // Audusse bed slope source term weighted by open conveyance fraction (exact C-property with blocked/partial structures)
       const zNbr = nbr >= 0 && solidMask[nbr] !== 1 ? mesh.cells[nbr].bedElevation : zL;
       const zStar = Math.max(zL, zNbr);
       const hStarFace = Math.max(0.0, hL + zL - zStar);
-      const sourceP = 0.5 * G * (hStarFace * hStarFace - hL * hL);
+      const sourceP = redFactor * 0.5 * G * (hStarFace * hStarFace - hL * hL);
       sBx += sourceP * nx * length;
       sBy += sourceP * ny * length;
     }
 
-    // Advance cell state
+    cellSBx[c] = sBx;
+    cellSBy[c] = sBy;
+    cellDiffHu[c] = diffSumHu;
+    cellDiffHv[c] = diffSumHv;
+
     const area = cell.areaM2;
     const tribQ = tribInflowMap.get(c) || 0;
-    const dH = (-fluxSumH / area + rainfallRateMs + tribQ / area) * dtSec;
+    const availVol = hL * area + Math.max(0.0, rainfallRateMs * area + tribQ) * dtSec;
+    if (outMassRate * dtSec > availVol && outMassRate > 1e-12) {
+      donorAlpha[c] = Math.max(0.0, (0.999 * availVol) / (outMassRate * dtSec));
+    }
+  }
+
+  // Pass 2: Accumulate positivity-preserving conservative fluxes & exact boundary mass accounting
+  let stepInflowVolM3 = 0.0;
+  let stepOutflowVolM3 = 0.0;
+  let stepSourceVolM3 = 0.0;
+
+  for (let c = 0; c < numCells; c++) {
+    if (solidMask[c] === 1) {
+      nextH[c] = 0.0;
+      nextHu[c] = 0.0;
+      nextHv[c] = 0.0;
+      continue;
+    }
+
+    const cell = mesh.cells[c];
+    const hL = hydro.depth[c];
+    const area = cell.areaM2;
+    const numFaces = cell.neighbors.length;
+
+    let fluxSumH = 0.0;
+    let fluxSumHu = 0.0;
+    let fluxSumHv = 0.0;
+
+    for (let f = 0; f < numFaces; f++) {
+      const idx = c * 4 + f;
+      const nbr = faceNbrRef[idx];
+      let fH = faceFluxH[idx];
+
+      if (fH > 0.0) {
+        fH *= donorAlpha[c];
+      } else if (fH < 0.0 && nbr >= 0 && solidMask[nbr] !== 1) {
+        fH *= donorAlpha[nbr];
+      }
+
+      if (faceIsOpenBoundary[idx] === 1) {
+        if (fH <= 0.0) stepInflowVolM3 += -fH * dtSec;
+        else stepOutflowVolM3 += fH * dtSec;
+      } else if (faceIsOpenBoundary[idx] === 2) {
+        if (fH >= 0.0) stepOutflowVolM3 += fH * dtSec;
+        else stepInflowVolM3 += -fH * dtSec;
+      }
+
+      fluxSumH += fH;
+      fluxSumHu += faceFluxHu[idx];
+      fluxSumHv += faceFluxHv[idx];
+    }
+
+    const tribQ = tribInflowMap.get(c) || 0;
+    const localSrcRate = rainfallRateMs * area + tribQ;
+    stepSourceVolM3 += localSrcRate * dtSec;
+
+    const dH = (-fluxSumH + localSrcRate) * (dtSec / area);
     const newH = Math.max(0.0, hL + dH);
 
-    let newHu = nextHu[c] + (-fluxSumHu / area + sBx / area + diffSumHu / area) * dtSec;
-    let newHv = nextHv[c] + (-fluxSumHv / area + sBy / area + diffSumHv / area) * dtSec;
+    let newHu = nextHu[c] + (-fluxSumHu / area + cellSBx[c] / area + cellDiffHu[c] / area) * dtSec;
+    let newHv = nextHv[c] + (-fluxSumHv / area + cellSBy[c] / area + cellDiffHv[c] / area) * dtSec;
 
     // Semi-implicit bed friction integration:
     // (hu)^(n+1) = (hu)^* / (1 + dt * g * n^2 * |V| / h^(4/3))
@@ -947,6 +1277,10 @@ export function stepCpuSolver(ctx: CpuSolverContext, dtSec: number): void {
     nextHu[c] = newHu;
     nextHv[c] = newHv;
   }
+
+  ctx.lastStepInflowVolM3 = stepInflowVolM3;
+  ctx.lastStepOutflowVolM3 = stepOutflowVolM3;
+  ctx.lastStepSourceVolM3 = stepSourceVolM3;
 
   // Update primary hydrodynamics state buffers
   for (let c = 0; c < numCells; c++) {
@@ -991,7 +1325,7 @@ export function stepCpuSolver(ctx: CpuSolverContext, dtSec: number): void {
   }
 
   // Weakly Dispersive Non-Hydrostatic Dynamic Pressure Projection Corrector (Eq. 4.4)
-  applyNonHydrostaticPressureCorrection(mesh, hydro, dtSec);
+  applyNonHydrostaticPressureCorrection(mesh, hydro, dtSec, 1000.0, 25, solidMask);
 
   // Compute power-of-two GPU Local Time-Stepping tiers (Eq. 4.2)
   hydro.ltsTier = computeCellLtsTiers(mesh, hydro).cellTiers;
@@ -1015,10 +1349,15 @@ export function stepCpuSolver(ctx: CpuSolverContext, dtSec: number): void {
       dtSec,
       mesh,
       hydro,
-      ctx.turb || { nuT: new Float32Array(mesh.cells.length), k: new Float32Array(mesh.cells.length), omega: new Float32Array(mesh.cells.length), epsilon: new Float32Array(mesh.cells.length) },
+      ctx.turb || {
+        nuT: new Float32Array(numCells),
+        k: new Float32Array(numCells),
+        epsOrOmega: new Float32Array(numCells),
+        pK: new Float32Array(numCells),
+      },
       ctx.sed,
       sedParams,
-      turbParams || ({} as any),
+      turbParams || DEFAULT_TURBULENCE_PARAMETERS,
       isMorpho
     );
   }

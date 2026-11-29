@@ -11,6 +11,7 @@
  * 7. 3D Legacy VTK Structured Grid generation for ParaView 3D vector fields
  */
 
+import JSZip from 'jszip';
 import { createRhineReach } from '../src/river/data/hydroRiversLoader';
 import { generateRiverGridMesh, translateMesh, rotateMesh } from '../src/river/geometry/meshGenerator';
 import {
@@ -190,14 +191,19 @@ async function main() {
   }
   console.log('✓ OpenFOAM controlDict generated for interFoam free-surface solver');
 
-  const stl = generateStructuresStl([spurdike, pier, deflector]);
+  const stl = generateStructuresStl([spurdike, pier, deflector], mesh);
   if (!stl.includes('solid civil_river_structures') || !stl.includes('endsolid civil_river_structures')) {
     throw new Error('STL generation invalid');
   }
-  console.log(`✓ 3D CAD Structures STL generated (${(stl.length / 1024).toFixed(1)} KB)`);
+  const facetNormals = Array.from(stl.matchAll(/facet normal\s+([-\d.e+]+)\s+([-\d.e+]+)\s+([-\d.e+]+)/g));
+  const zeroNormals = facetNormals.filter((m) => Math.hypot(Number(m[1]), Number(m[2]), Number(m[3])) < 1e-6);
+  if (facetNormals.length < 20 || zeroNormals.length > 0) {
+    throw new Error(`STL has invalid/degenerate facet normals: total=${facetNormals.length}, zero=${zeroNormals.length}`);
+  }
+  console.log(`✓ 3D CAD Structures STL generated (${(stl.length / 1024).toFixed(1)} KB, ${facetNormals.length} valid facets)`);
 
   // ==========================================
-  // 6. Test OpenFOAM Case ZIP Packaging
+  // 6. Test OpenFOAM Case ZIP Packaging & Coordinate-Frame Parity
   // ==========================================
   const zipBlob = await buildOpenFoamCaseZip({
     mesh,
@@ -215,7 +221,38 @@ async function main() {
   if (!zipBlob || zipBlob.size < 5000) {
     throw new Error(`OpenFOAM ZIP archive generation failed, size = ${zipBlob?.size}`);
   }
-  console.log(`✓ OpenFOAM 3D Case ZIP Archive packaged: ${(zipBlob.size / 1024).toFixed(1)} KB`);
+  const loadedZip = await JSZip.loadAsync(await zipBlob.arrayBuffer());
+  const allrunTxt = (await loadedZip.file('Allrun')?.async('string')) ?? '';
+  if (!allrunTxt || allrunTxt.includes('|| true')) {
+    throw new Error('OpenFOAM Allrun script missing or suppresses failures with `|| true`');
+  }
+  const surfFeatTxt = (await loadedZip.file('system/surfaceFeaturesDict')?.async('string')) ?? '';
+  if (!surfFeatTxt.includes('includedAngle')) {
+    throw new Error('OpenFOAM system/surfaceFeaturesDict missing includedAngle specification');
+  }
+  const bmdTxt = (await loadedZip.file('system/blockMeshDict')?.async('string')) ?? '';
+  const stlTxt = (await loadedZip.file('constant/triSurface/structures.stl')?.async('string')) ?? '';
+  const bmdVerts = Array.from(bmdTxt.matchAll(/\(\s*([-\d.e+]+)\s+([-\d.e+]+)\s+([-\d.e+]+)\s*\)/g)).map((m) => ({
+    x: Number(m[1]),
+    y: Number(m[2]),
+  }));
+  const stlVerts = Array.from(stlTxt.matchAll(/vertex\s+([-\d.e+]+)\s+([-\d.e+]+)\s+([-\d.e+]+)/g)).map((m) => ({
+    x: Number(m[1]),
+    y: Number(m[2]),
+  }));
+  if (bmdVerts.length === 0 || stlVerts.length === 0) {
+    throw new Error('OpenFOAM ZIP missing vertices in blockMeshDict or structures.stl');
+  }
+  const bMinX = Math.min(...bmdVerts.map((v) => v.x));
+  const bMaxX = Math.max(...bmdVerts.map((v) => v.x));
+  const bMinY = Math.min(...bmdVerts.map((v) => v.y));
+  const bMaxY = Math.max(...bmdVerts.map((v) => v.y));
+  const stlCentroidX = stlVerts.reduce((s, v) => s + v.x, 0) / stlVerts.length;
+  const stlCentroidY = stlVerts.reduce((s, v) => s + v.y, 0) / stlVerts.length;
+  if (stlCentroidX < bMinX || stlCentroidX > bMaxX || stlCentroidY < bMinY || stlCentroidY > bMaxY) {
+    throw new Error(`STL centroid (${stlCentroidX.toFixed(1)}, ${stlCentroidY.toFixed(1)}) lies outside blockMesh bounds [${bMinX.toFixed(1)}..${bMaxX.toFixed(1)}, ${bMinY.toFixed(1)}..${bMaxY.toFixed(1)}]`);
+  }
+  console.log(`✓ OpenFOAM 3D Case ZIP Archive packaged: ${(zipBlob.size / 1024).toFixed(1)} KB (STL & blockMesh coordinate frames aligned)`);
 
   // ==========================================
   // 7. Test 3D Legacy VTK Structured Grid Exporter

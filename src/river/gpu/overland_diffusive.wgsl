@@ -39,12 +39,12 @@ fn computeFaceDischarges(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let faceIdx = j * (params.nx + 1u) + (i + 1u);
 
     if (hFlow > params.hDryM) {
-      let dEtaDx = (etaR - etaL) / params.dxM;
+      let dEtaDx = (etaR - etaL) / max(params.dxM, 1.0e-3);
       let qxOld = qxM2PerSec[faceIdx];
       let nAvg = 0.5 * (manningN[leftCell] + manningN[rightCell]);
 
       let num = qxOld - params.g * hFlow * params.dtSec * dEtaDx;
-      let denom = 1.0 + (params.g * params.dtSec * nAvg * nAvg * abs(qxOld)) / max(1e-5, pow(hFlow, 7.0 / 3.0));
+      let denom = 1.0 + (params.g * params.dtSec * nAvg * nAvg * abs(qxOld)) / max(1.0e-5, pow(max(hFlow, 1.0e-5), 2.3333333));
       qxM2PerSec[faceIdx] = num / denom;
     } else {
       qxM2PerSec[faceIdx] = 0.0;
@@ -65,12 +65,12 @@ fn computeFaceDischarges(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let faceIdx = (j + 1u) * params.nx + i;
 
     if (hFlow > params.hDryM) {
-      let dEtaDy = (etaT - etaB) / params.dyM;
+      let dEtaDy = (etaT - etaB) / max(params.dyM, 1.0e-3);
       let qyOld = qyM2PerSec[faceIdx];
       let nAvg = 0.5 * (manningN[botCell] + manningN[topCell]);
 
       let num = qyOld - params.g * hFlow * params.dtSec * dEtaDy;
-      let denom = 1.0 + (params.g * params.dtSec * nAvg * nAvg * abs(qyOld)) / max(1e-5, pow(hFlow, 7.0 / 3.0));
+      let denom = 1.0 + (params.g * params.dtSec * nAvg * nAvg * abs(qyOld)) / max(1.0e-5, pow(max(hFlow, 1.0e-5), 2.3333333));
       qyM2PerSec[faceIdx] = num / denom;
     } else {
       qyM2PerSec[faceIdx] = 0.0;
@@ -93,8 +93,8 @@ fn updateCellDepths(@builtin(global_invocation_id) global_id: vec3<u32>) {
   let qySouth = qyM2PerSec[j * params.nx + i];
   let qyNorth = qyM2PerSec[(j + 1u) * params.nx + i];
 
-  let divQx = (qxEast - qxWest) / params.dxM;
-  let divQy = (qyNorth - qySouth) / params.dyM;
+  let divQx = (qxEast - qxWest) / max(params.dxM, 1.0e-3);
+  let divQy = (qyNorth - qySouth) / max(params.dyM, 1.0e-3);
 
   let dH = (params.rainExcessMPerSec - divQx - divQy) * params.dtSec;
   depthM[c] = max(0.0, depthM[c] + dH);

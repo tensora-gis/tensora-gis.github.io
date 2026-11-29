@@ -14,11 +14,12 @@ export interface GrwlRecord {
 }
 
 export function parseGrwlRecord(raw: any): GrwlRecord {
+  const lonVal = raw.lon ?? raw.lng;
   return {
-    segmentId: String(raw.segment_id || raw.id),
-    reachId: raw.reach_id ? String(raw.reach_id) : undefined,
-    widthM: Number(raw.width_m || 80),
+    segmentId: String(raw.segment_id ?? raw.id),
+    reachId: raw.reach_id != null ? String(raw.reach_id) : undefined,
+    widthM: raw.width_m != null && Number.isFinite(Number(raw.width_m)) ? Number(raw.width_m) : 0,
     lat: Number(raw.lat),
-    lng: Number(raw.lon || raw.lng),
+    lng: Number(lonVal),
   };
 }

@@ -70,10 +70,11 @@ fn evaluateTiers(@builtin(global_invocation_id) global_id: vec3<u32>) {
   let charLen = sqrt(stat.cellArea);
   let vel = sqrt(cur.u * cur.u + cur.v * cur.v);
   let celerity = sqrt(params.g * cur.depth);
+  let safeDtMin = max(1.0e-5, params.dtMinSec);
   let dtStable = (params.cflTarget * charLen) / max(0.1, vel + celerity);
 
   // Power-of-two binning: k = clamp(floor(log2(dtStable / dtMin)), 0, maxTier)
-  var ratio = dtStable / params.dtMinSec;
+  var ratio = dtStable / safeDtMin;
   var k: u32 = 0u;
   while (ratio >= 2.0 && k < params.maxTier) {
     ratio = ratio * 0.5;
@@ -86,7 +87,10 @@ fn evaluateTiers(@builtin(global_invocation_id) global_id: vec3<u32>) {
   var td: LtsTierData;
   td.tierIndex = k;
   td.subCyclePeriod = period;
-  td.localDt = params.dtMinSec * f32(period);
+  td.localDt = safeDtMin * f32(period);
   td.shouldUpdate = updateNow;
   ltsTiers[idx] = td;
+  fluxAccum[idx].accumH = vec4<f32>(0.0);
+  fluxAccum[idx].accumHu = vec4<f32>(0.0);
+  fluxAccum[idx].accumHv = vec4<f32>(0.0);
 }

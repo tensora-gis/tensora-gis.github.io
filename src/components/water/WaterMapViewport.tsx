@@ -14,8 +14,10 @@ interface WaterMapViewportProps {
   activeTool: ActiveTool;
   thematicDisplay: MapThematicDisplay;
   selectedElement: NetworkElement | null;
+  fitBoundsTrigger?: number;
   onSelectElement: (elem: NetworkElement | null) => void;
   onUpdateElement?: (updated: NetworkElement) => void;
+  onUpdateElementsBatch?: (updates: NetworkElement[]) => void;
   onAddJunction: (lat: number, lng: number) => void;
   onAddPipe: (startNodeId: string, endNodeId: string) => void;
   onAddReservoir: (lat: number, lng: number) => void;
@@ -28,13 +30,74 @@ interface WaterMapViewportProps {
   onProfileRouteSelected: (nodeIds: string[]) => void;
 }
 
+function findShortestNodePath(
+  network: WaterDistributionNetwork,
+  startId: string,
+  endId: string
+): string[] {
+  if (startId === endId) return [startId];
+  const adj = new Map<string, { neighbor: string; cost: number }[]>();
+  const addEdge = (u: string, v: string, cost: number) => {
+    const lu = adj.get(u) || [];
+    lu.push({ neighbor: v, cost });
+    adj.set(u, lu);
+    const lv = adj.get(v) || [];
+    lv.push({ neighbor: u, cost });
+    adj.set(v, lv);
+  };
+  for (const p of network.pipes) addEdge(p.startNodeId, p.endNodeId, Math.max(1, p.length));
+  for (const pmp of network.pumps) addEdge(pmp.startNodeId, pmp.endNodeId, 10);
+  for (const v of network.valves || []) addEdge(v.startNodeId, v.endNodeId, 10);
+
+  const dist = new Map<string, number>([[startId, 0]]);
+  const prev = new Map<string, string>();
+  const unvisited = new Set<string>([
+    ...network.junctions.map((j) => j.id),
+    ...network.reservoirs.map((r) => r.id),
+    ...network.tanks.map((t) => t.id),
+  ]);
+
+  while (unvisited.size > 0) {
+    let u: string | null = null;
+    let best = Infinity;
+    for (const id of unvisited) {
+      const d = dist.get(id) ?? Infinity;
+      if (d < best) {
+        best = d;
+        u = id;
+      }
+    }
+    if (!u || !isFinite(best) || u === endId) break;
+    unvisited.delete(u);
+    for (const edge of adj.get(u) || []) {
+      if (!unvisited.has(edge.neighbor)) continue;
+      const alt = best + edge.cost;
+      if (alt < (dist.get(edge.neighbor) ?? Infinity)) {
+        dist.set(edge.neighbor, alt);
+        prev.set(edge.neighbor, u);
+      }
+    }
+  }
+
+  if (!prev.has(endId)) return [startId, endId];
+  const path: string[] = [];
+  let cur: string | undefined = endId;
+  while (cur) {
+    path.unshift(cur);
+    cur = prev.get(cur);
+  }
+  return path;
+}
+
 export const WaterMapViewport: React.FC<WaterMapViewportProps> = ({
   network,
   activeTool,
   thematicDisplay,
   selectedElement,
+  fitBoundsTrigger = 0,
   onSelectElement,
   onUpdateElement,
+  onUpdateElementsBatch,
   onAddJunction,
   onAddPipe,
   onAddReservoir,
@@ -48,6 +111,7 @@ export const WaterMapViewport: React.FC<WaterMapViewportProps> = ({
 }) => {
   const mapContainerRef = useRef<HTMLDivElement>(null);
   const mapInstanceRef = useRef<L.Map | null>(null);
+  const [tilesOffline, setTilesOffline] = useState(false);
 
   const pipesLayerRef = useRef<L.LayerGroup | null>(null);
   const nodesLayerRef = useRef<L.LayerGroup | null>(null);
@@ -84,10 +148,19 @@ export const WaterMapViewport: React.FC<WaterMapViewportProps> = ({
     });
 
     // Base Imagery: Esri World Imagery (Satellite)
-    L.tileLayer(
+    const baseLayer = L.tileLayer(
       'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
       { maxZoom: 19, maxNativeZoom: 18, crossOrigin: 'anonymous' }
     ).addTo(map);
+
+    let errCount = 0;
+    baseLayer.on('tileerror', () => {
+      errCount += 1;
+      if (errCount >= 3) setTilesOffline(true);
+    });
+    baseLayer.on('tileload', () => {
+      setTilesOffline(false);
+    });
 
     // Place labels overlay
     L.tileLayer(
@@ -113,6 +186,21 @@ export const WaterMapViewport: React.FC<WaterMapViewportProps> = ({
       mapInstanceRef.current = null;
     };
   }, []);
+
+  // Auto fit map bounds when explicitly requested (import/demo load)
+  useEffect(() => {
+    if (fitBoundsTrigger <= 0) return;
+    const map = mapInstanceRef.current;
+    if (!map) return;
+    const allPts: [number, number][] = [
+      ...network.junctions.map((j): [number, number] => [j.lat, j.lng]),
+      ...network.reservoirs.map((r): [number, number] => [r.lat, r.lng]),
+      ...network.tanks.map((t): [number, number] => [t.lat, t.lng]),
+    ];
+    if (allPts.length > 0) {
+      map.fitBounds(L.latLngBounds(allPts), { padding: [40, 40] });
+    }
+  }, [fitBoundsTrigger]);
 
   // Map Click Handler for Adding Ground Elements
   useEffect(() => {
@@ -185,7 +273,8 @@ export const WaterMapViewport: React.FC<WaterMapViewportProps> = ({
         if (!pendingStartNode) {
           setPendingStartNode(nodeId);
         } else if (pendingStartNode !== nodeId) {
-          onProfileRouteSelected([pendingStartNode, nodeId]);
+          const path = findShortestNodePath(network, pendingStartNode, nodeId);
+          onProfileRouteSelected(path);
           setPendingStartNode(null);
         }
         return;
@@ -265,20 +354,23 @@ export const WaterMapViewport: React.FC<WaterMapViewportProps> = ({
         weight = Math.max(2, Math.min(8, (Math.abs(p.flow) / 50) * 5));
         pipeColor = '#06b6d4';
       } else if (thematicDisplay === 'transient-surge') {
-        const pnHead = (p.pressureRatingPnBar || 16) * 10;
-        const maxH = p.maxTransientHeadM ?? 0;
-        const minH = p.minTransientHeadM ?? 0;
-        if (minH < -10) {
+        const pnBar = p.pressureRatingPnBar || 16;
+        const pMaxBar = p.maxTransientPressureBar;
+        const pMinBar = p.minTransientPressureBar;
+        if (p.cavitationRisk?.includes('Severe') || (pMinBar !== undefined && pMinBar <= -0.98)) {
           pipeColor = '#dc2626'; // Column separation / vapor cavitation risk
           weight = 5.5;
-        } else if (maxH > pnHead) {
+        } else if (p.overpressureRisk?.includes('Severe') || (pMaxBar !== undefined && pMaxBar > pnBar * 1.25)) {
           pipeColor = '#f43f5e'; // Overpressure rupture risk vs PN rating
           weight = 5;
-        } else if (maxH > pnHead * 0.85) {
+        } else if (p.overpressureRisk?.includes('Warning') || (pMaxBar !== undefined && pMaxBar > pnBar * 0.95)) {
           pipeColor = '#f59e0b'; // Approaching PN rating limit
           weight = 4;
-        } else {
+        } else if (pMaxBar !== undefined) {
           pipeColor = '#10b981'; // Safe surge envelope
+          weight = 3.5;
+        } else {
+          pipeColor = '#64748b'; // Unsolved
           weight = 3.5;
         }
       }
@@ -325,12 +417,14 @@ export const WaterMapViewport: React.FC<WaterMapViewportProps> = ({
       if (p.flow !== undefined && Math.abs(p.flow) > 0.05) {
         const midLat = (c1[0] + c2[0]) / 2;
         const midLng = (c1[1] + c2[1]) / 2;
-        // Direction based on sign of flow
+        // Direction based on sign of flow; screen +X is East (+lng), +Y is South (-lat)
         const forward = p.flow >= 0;
         const fromPt = forward ? c1 : c2;
         const toPt = forward ? c2 : c1;
-        const angleDeg =
-          (Math.atan2(toPt[1] - fromPt[1], toPt[0] - fromPt[0]) * 180) / Math.PI;
+        const cosLat = Math.max(0.05, Math.cos((midLat * Math.PI) / 180));
+        const dLat = toPt[0] - fromPt[0];
+        const dLng = (toPt[1] - fromPt[1]) * cosLat;
+        const angleDeg = (Math.atan2(-dLat, dLng) * 180) / Math.PI;
 
         const arrowIcon = L.divIcon({
           className: 'flow-arrow-icon',
@@ -342,6 +436,11 @@ export const WaterMapViewport: React.FC<WaterMapViewportProps> = ({
         L.marker([midLat, midLng], { icon: arrowIcon, interactive: false }).addTo(arrowsLayer);
       }
     });
+
+    const findAnyNode = (id: string) =>
+      network.junctions.find((j) => j.id === id) ||
+      network.reservoirs.find((r) => r.id === id) ||
+      network.tanks.find((t) => t.id === id);
 
     // 2. Draw Pumps
     network.pumps.forEach((pmp) => {
@@ -406,11 +505,16 @@ export const WaterMapViewport: React.FC<WaterMapViewportProps> = ({
           const newPos = (e.target as L.Marker).getLatLng();
           const dLat = newPos.lat - midLat;
           const dLng = newPos.lng - midLng;
-          const n1 = network.junctions.find((j) => j.id === pmp.startNodeId);
-          const n2 = network.junctions.find((j) => j.id === pmp.endNodeId);
-          if (n1 && n2 && onUpdateElement) {
-            onUpdateElement({ ...n1, lat: Math.round((n1.lat + dLat) * 1000000) / 1000000, lng: Math.round((n1.lng + dLng) * 1000000) / 1000000 });
-            onUpdateElement({ ...n2, lat: Math.round((n2.lat + dLat) * 1000000) / 1000000, lng: Math.round((n2.lng + dLng) * 1000000) / 1000000 });
+          const n1 = findAnyNode(pmp.startNodeId);
+          const n2 = findAnyNode(pmp.endNodeId);
+          if (n1 && n2) {
+            const u1 = { ...n1, lat: Math.round((n1.lat + dLat) * 1000000) / 1000000, lng: Math.round((n1.lng + dLng) * 1000000) / 1000000 };
+            const u2 = { ...n2, lat: Math.round((n2.lat + dLat) * 1000000) / 1000000, lng: Math.round((n2.lng + dLng) * 1000000) / 1000000 };
+            if (onUpdateElementsBatch) onUpdateElementsBatch([u1, u2]);
+            else if (onUpdateElement) {
+              onUpdateElement(u1);
+              onUpdateElement(u2);
+            }
           }
         });
       }
@@ -428,13 +532,13 @@ export const WaterMapViewport: React.FC<WaterMapViewportProps> = ({
           Design: ${pmp.designFlow} L/s @ ${pmp.designHead} m<br/>
           ${pmp.operatingFlow !== undefined ? `Operating Flow: <strong>${pmp.operatingFlow} L/s</strong><br/>` : ''}
           ${pmp.operatingHead !== undefined ? `Operating Head: <strong>${pmp.operatingHead} m</strong><br/>` : ''}
-          Power: ${pmp.powerKw ?? 0} kW
+          Power: ${pmp.operatingPowerKw ?? pmp.powerKw ?? 0} kW
         </div>`,
         { sticky: true }
       );
     });
 
-    // 2.5 Draw Control Valves (PRV, PSV, PBV, FCV, TCV)
+    // 2.5 Draw Control Valves (PRV, PSV, PBV, FCV, TCV, GPV)
     (network.valves || []).forEach((v) => {
       const c1 = nodeCoords.get(v.startNodeId);
       const c2 = nodeCoords.get(v.endNodeId);
@@ -486,11 +590,16 @@ export const WaterMapViewport: React.FC<WaterMapViewportProps> = ({
           const newPos = (e.target as L.Marker).getLatLng();
           const dLat = newPos.lat - midLat;
           const dLng = newPos.lng - midLng;
-          const n1 = network.junctions.find((j) => j.id === v.startNodeId);
-          const n2 = network.junctions.find((j) => j.id === v.endNodeId);
-          if (n1 && n2 && onUpdateElement) {
-            onUpdateElement({ ...n1, lat: Math.round((n1.lat + dLat) * 1000000) / 1000000, lng: Math.round((n1.lng + dLng) * 1000000) / 1000000 });
-            onUpdateElement({ ...n2, lat: Math.round((n2.lat + dLat) * 1000000) / 1000000, lng: Math.round((n2.lng + dLng) * 1000000) / 1000000 });
+          const n1 = findAnyNode(v.startNodeId);
+          const n2 = findAnyNode(v.endNodeId);
+          if (n1 && n2) {
+            const u1 = { ...n1, lat: Math.round((n1.lat + dLat) * 1000000) / 1000000, lng: Math.round((n1.lng + dLng) * 1000000) / 1000000 };
+            const u2 = { ...n2, lat: Math.round((n2.lat + dLat) * 1000000) / 1000000, lng: Math.round((n2.lng + dLng) * 1000000) / 1000000 };
+            if (onUpdateElementsBatch) onUpdateElementsBatch([u1, u2]);
+            else if (onUpdateElement) {
+              onUpdateElement(u1);
+              onUpdateElement(u2);
+            }
           }
         });
       }
@@ -501,11 +610,12 @@ export const WaterMapViewport: React.FC<WaterMapViewportProps> = ({
         else onSelectElement(v);
       });
 
+      const settingUnit = v.valveType === 'FCV' ? 'L/s' : v.valveType === 'TCV' ? 'K' : v.valveType === 'GPV' ? 'curve' : 'm';
       valveMarker.bindTooltip(
         `<div style="font-family: monospace; font-size: 11px;">
           <strong>${v.valveType} Valve: ${v.label || v.id}</strong><br/>
           Status: <strong>${v.status}</strong><br/>
-          Setting: <strong>${v.setting} ${v.valveType === 'FCV' ? 'L/s' : 'm'}</strong><br/>
+          Setting: <strong>${v.setting} ${settingUnit}</strong><br/>
           ${v.flow !== undefined ? `Through Flow: <strong>${v.flow} L/s</strong><br/>` : ''}
           ${v.headloss !== undefined ? `Headloss: <strong>${v.headloss} m</strong>` : ''}
         </div>`,
@@ -547,12 +657,18 @@ export const WaterMapViewport: React.FC<WaterMapViewportProps> = ({
           const newPos = (e.target as L.Marker).getLatLng();
           const newLat = Math.round(newPos.lat * 1000000) / 1000000;
           const newLng = Math.round(newPos.lng * 1000000) / 1000000;
+          const headOffset = r.totalHead - r.elevation;
           if (onUpdateElement) {
-            onUpdateElement({ ...r, lat: newLat, lng: newLng });
+            const movedRes = { ...r, lat: newLat, lng: newLng };
+            onUpdateElement(movedRes);
             const newElev = await sampleGroundElevation(newLat, newLng);
             if (newElev !== null) {
               const rounded = Math.round(newElev * 10) / 10;
-              onUpdateElement({ ...r, lat: newLat, lng: newLng, elevation: rounded, totalHead: Math.round((rounded + 15) * 10) / 10 });
+              onUpdateElement({
+                ...movedRes,
+                elevation: rounded,
+                totalHead: Math.round((rounded + headOffset) * 10) / 10,
+              });
             }
           }
         });
@@ -636,6 +752,11 @@ export const WaterMapViewport: React.FC<WaterMapViewportProps> = ({
     });
 
     // 5. Draw Junctions
+    const elevVals = network.junctions.map((jj) => jj.elevation);
+    const minJElev = elevVals.length > 0 ? Math.min(...elevVals) : 0;
+    const maxJElev = elevVals.length > 0 ? Math.max(...elevVals) : 1;
+    const elevSpan = Math.max(0.5, maxJElev - minJElev);
+
     network.junctions.forEach((j) => {
       const isSelected = selectedElement?.id === j.id;
       const isPending = pendingStartNode === j.id;
@@ -663,18 +784,22 @@ export const WaterMapViewport: React.FC<WaterMapViewportProps> = ({
         else if (p <= 75) nodeColor = '#3b82f6'; // High
         else nodeColor = '#a855f7'; // Excessive
       } else if (thematicDisplay === 'water-age') {
-        const dist = Math.sqrt(Math.pow(j.lat - 27.247, 2) + Math.pow(j.lng - 77.825, 2)) * 111000;
-        const age = dist / 2200;
-        if (age > 48) nodeColor = '#dc2626';
+        const age = j.waterAgeHours;
+        if (age === undefined) nodeColor = '#64748b';
+        else if (age > 48) nodeColor = '#dc2626';
         else if (age > 24) nodeColor = '#f59e0b';
         else nodeColor = '#10b981';
       } else if (thematicDisplay === 'fire-flow') {
-        const p = j.pressure ?? 20;
-        if (p < 15) nodeColor = '#dc2626';
-        else if (p < 25) nodeColor = '#f59e0b';
+        const ff = j.actualFireFlowLs;
+        if (ff === undefined) nodeColor = '#64748b';
+        else if (ff < 20) nodeColor = '#dc2626';
+        else if (ff < 35) nodeColor = '#f59e0b';
         else nodeColor = '#10b981';
       } else if (thematicDisplay === 'elevation') {
-        nodeColor = '#f59e0b';
+        const norm = (j.elevation - minJElev) / elevSpan;
+        if (norm < 0.33) nodeColor = '#10b981';
+        else if (norm < 0.67) nodeColor = '#f59e0b';
+        else nodeColor = '#ef4444';
       }
 
       const size = isSelected || isPending ? 18 : isCavitationAlert ? 16 : 14;
@@ -713,10 +838,11 @@ export const WaterMapViewport: React.FC<WaterMapViewportProps> = ({
           const newLat = Math.round(newPos.lat * 1000000) / 1000000;
           const newLng = Math.round(newPos.lng * 1000000) / 1000000;
           if (onUpdateElement) {
-            onUpdateElement({ ...j, lat: newLat, lng: newLng });
+            const movedJ = { ...j, lat: newLat, lng: newLng };
+            onUpdateElement(movedJ);
             const newElev = await sampleGroundElevation(newLat, newLng);
             if (newElev !== null) {
-              onUpdateElement({ ...j, lat: newLat, lng: newLng, elevation: Math.round(newElev * 10) / 10 });
+              onUpdateElement({ ...movedJ, elevation: Math.round(newElev * 10) / 10 });
             }
           }
         });
@@ -734,7 +860,7 @@ export const WaterMapViewport: React.FC<WaterMapViewportProps> = ({
           Elevation: <strong>${j.elevation} m MSL</strong><br/>
           Demand: ${j.baseDemand} L/s<br/>
           ${j.head !== undefined ? `Head: ${j.head} m MSL<br/>` : ''}
-          ${j.pressure !== undefined ? `Pressure: <strong style="color: ${j.pressure < 0 ? '#ef4444' : j.pressure < 15 ? '#f59e0b' : '#10b981'};">${j.pressure} m H2O (${(j.pressure * 1.42).toFixed(1)} psi)</strong>` : ''}
+          ${j.pressure !== undefined ? `Pressure: <strong style="color: ${j.pressure < 0 ? '#ef4444' : j.pressure < 15 ? '#f59e0b' : '#10b981'};">${j.pressure} m H2O (${(j.pressure * 1.42233).toFixed(1)} psi)</strong>` : ''}
         </div>`,
         { sticky: true }
       );
@@ -749,6 +875,7 @@ export const WaterMapViewport: React.FC<WaterMapViewportProps> = ({
     onDeleteElement,
     onSelectElement,
     onUpdateElement,
+    onUpdateElementsBatch,
   ]);
 
   // Center on network elements if any exist
@@ -771,7 +898,26 @@ export const WaterMapViewport: React.FC<WaterMapViewportProps> = ({
   return (
     <div className="flex-1 h-full relative overflow-hidden bg-[#0a0a0a]">
       {/* Leaflet container */}
-      <div ref={mapContainerRef} className="w-full h-full" />
+      <div
+        ref={mapContainerRef}
+        className="w-full h-full"
+        style={
+          tilesOffline
+            ? {
+                backgroundImage:
+                  'linear-gradient(to right, rgba(38,38,42,0.5) 1px, transparent 1px), linear-gradient(to bottom, rgba(38,38,42,0.5) 1px, transparent 1px)',
+                backgroundSize: '36px 36px',
+                backgroundColor: '#090b10',
+              }
+            : undefined
+        }
+      />
+
+      {tilesOffline && (
+        <div className="absolute top-3 right-14 z-20 px-2.5 py-1 rounded bg-[#111]/90 border border-amber-500/40 text-[10px] font-mono text-amber-300 shadow">
+          Offline Satellite Fallback (CAD Grid)
+        </div>
+      )}
 
       {/* Mode / Pending Action Overlay Banner */}
       {activeTool === 'add-pump' && !pendingStartNode && (
@@ -910,6 +1056,76 @@ export const WaterMapViewport: React.FC<WaterMapViewportProps> = ({
             <span className="w-3 h-3 rounded-full bg-[#ef4444]" />
             <span>Deficient (&lt; 20 L/s)</span>
           </div>
+        </div>
+      )}
+
+      {thematicDisplay === 'transient-surge' && (
+        <div className="absolute bottom-4 left-4 z-20 bg-[#111]/95 border border-[#222] rounded-lg p-2.5 text-[11px] font-mono shadow-xl backdrop-blur flex flex-col gap-1">
+          <span className="text-[10px] uppercase font-tech text-[#737373] font-bold">
+            Transient Surge Risk
+          </span>
+          <div className="flex items-center gap-1.5 text-xs">
+            <span className="w-4 h-1 bg-[#10b981]" />
+            <span>Safe Within PN Rating</span>
+          </div>
+          <div className="flex items-center gap-1.5 text-xs">
+            <span className="w-4 h-1 bg-[#f59e0b]" />
+            <span>Warning (&gt; 95% PN Rating)</span>
+          </div>
+          <div className="flex items-center gap-1.5 text-xs">
+            <span className="w-4 h-1 bg-[#f43f5e]" />
+            <span>Severe Overpressure (&gt; 125% PN)</span>
+          </div>
+          <div className="flex items-center gap-1.5 text-xs">
+            <span className="w-4 h-1 bg-[#dc2626]" />
+            <span>Vapor Cavitation (&le; -10 m)</span>
+          </div>
+        </div>
+      )}
+
+      {(thematicDisplay === 'flow' || thematicDisplay === 'diameter' || thematicDisplay === 'elevation') && (
+        <div className="absolute bottom-4 left-4 z-20 bg-[#111]/95 border border-[#222] rounded-lg p-2.5 text-[11px] font-mono shadow-xl backdrop-blur flex flex-col gap-1">
+          <span className="text-[10px] uppercase font-tech text-[#737373] font-bold">
+            {thematicDisplay === 'flow'
+              ? 'Pipe Discharge Magnitude'
+              : thematicDisplay === 'diameter'
+              ? 'Pipe Diameter Class'
+              : 'Ground Elevation Band (DEM)'}
+          </span>
+          {thematicDisplay === 'flow' && (
+            <div className="flex items-center gap-1.5 text-xs">
+              <span className="w-4 h-1.5 bg-[#06b6d4]" />
+              <span>Width scaled by |Q| (L/s) &bull; ▶ Flow dir</span>
+            </div>
+          )}
+          {thematicDisplay === 'diameter' && (
+            <>
+              <div className="flex items-center gap-1.5 text-xs">
+                <span className="w-4 h-1.5 bg-[#f59e0b]" />
+                <span>Trunk Main (&ge; DN250)</span>
+              </div>
+              <div className="flex items-center gap-1.5 text-xs">
+                <span className="w-4 h-1 bg-[#38bdf8]" />
+                <span>Distribution (&lt; DN250)</span>
+              </div>
+            </>
+          )}
+          {thematicDisplay === 'elevation' && (
+            <>
+              <div className="flex items-center gap-1.5 text-xs">
+                <span className="w-3 h-3 rounded-full bg-[#10b981]" />
+                <span>Low Terrain Tercile</span>
+              </div>
+              <div className="flex items-center gap-1.5 text-xs">
+                <span className="w-3 h-3 rounded-full bg-[#f59e0b]" />
+                <span>Mid Terrain Tercile</span>
+              </div>
+              <div className="flex items-center gap-1.5 text-xs">
+                <span className="w-3 h-3 rounded-full bg-[#ef4444]" />
+                <span>High Ridge Tercile</span>
+              </div>
+            </>
+          )}
         </div>
       )}
     </div>

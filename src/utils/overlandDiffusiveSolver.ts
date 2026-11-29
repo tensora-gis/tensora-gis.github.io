@@ -116,39 +116,75 @@ export function computeOverlandCflTimestep(
  * Couples Green-Ampt infiltration, semi-implicit local inertial momentum fluxes,
  * and culvert hydraulics at the embankment crossing.
  */
+/**
+ * Advances the 2D diffusive overland simulation over the full targetDtSec
+ * via adaptive CFL sub-stepping.
+ */
 export function stepOverlandDiffusiveSimulation(
   grid: OverlandGridDefinition,
   state: OverlandSimulationState,
   rainfallIntensityMmPerHour: number,
   targetDtSec: number
 ): OverlandSimulationState {
+  if (targetDtSec <= 0) return state;
+
+  let current = state;
+  let elapsed = 0.0;
+  let subSteps = 0;
+  const MAX_SUBSTEPS = 1000;
+
+  while (elapsed < targetDtSec - 1e-9 && subSteps < MAX_SUBSTEPS) {
+    const remaining = targetDtSec - elapsed;
+    const cflDt = computeOverlandCflTimestep(current.depthM, grid.dxM, grid.dyM);
+    const dtSub = Math.min(remaining, cflDt);
+    current = stepOverlandDiffusiveSubstep(grid, current, rainfallIntensityMmPerHour, dtSub);
+    elapsed += dtSub;
+    subSteps++;
+  }
+
+  return current;
+}
+
+/**
+ * Advances a single CFL-stable substep dtSec of the 2D diffusive overland solver.
+ * Couples Green-Ampt infiltration, semi-implicit local inertial momentum fluxes,
+ * positive-depth flux limiting, and culvert hydraulics at the embankment crossing.
+ */
+function stepOverlandDiffusiveSubstep(
+  grid: OverlandGridDefinition,
+  state: OverlandSimulationState,
+  rainfallIntensityMmPerHour: number,
+  dtSec: number
+): OverlandSimulationState {
   const { nx, ny, dxM, dyM, bedElevation, manningN, soilParameters, initialMoisture } = grid;
   const numCells = nx * ny;
   const cellArea = dxM * dyM;
   const rainMPerSec = (rainfallIntensityMmPerHour / 1000.0) / 3600.0;
+  const rainDepthM = rainMPerSec * dtSec;
 
-  const dtSec = Math.min(targetDtSec, computeOverlandCflTimestep(state.depthM, dxM, dyM));
-
-  // 1. Advance Green-Ampt infiltration on all cells
+  // 1. Advance Green-Ampt infiltration bounded by available water (standing + rainfall)
   const nextGaStates = new Array<GreenAmptCellState>(numCells);
-  const excessRates = new Float32Array(numCells);
+  const availDepthAfterInfil = new Float32Array(numCells);
 
   let stepRainfallVolumeM3 = 0.0;
   let stepInfiltratedVolumeM3 = 0.0;
 
   for (let c = 0; c < numCells; c++) {
+    const availableSurfaceM = Math.max(0.0, state.depthM[c]) + rainDepthM;
     const gaRes = stepGreenAmptCell(
       state.greenAmptStates[c],
       soilParameters[c],
       initialMoisture[c],
       rainMPerSec,
-      dtSec
+      dtSec,
+      availableSurfaceM
     );
     nextGaStates[c] = gaRes;
-    excessRates[c] = gaRes.netExcessRainfallRateMPerSec;
+    const infilDepthM = Math.min(availableSurfaceM, gaRes.actualInfiltrationRateMPerSec * dtSec);
+    availDepthAfterInfil[c] = Math.max(0.0, availableSurfaceM - infilDepthM);
 
-    stepRainfallVolumeM3 += rainMPerSec * dtSec * cellArea;
-    stepInfiltratedVolumeM3 += gaRes.actualInfiltrationRateMPerSec * dtSec * cellArea;
+    stepRainfallVolumeM3 += rainDepthM * cellArea;
+    stepInfiltratedVolumeM3 += infilDepthM * cellArea;
   }
 
   // 2. Compute face discharges in X-direction (nx+1 faces per row, ny rows)
@@ -234,6 +270,48 @@ export function stepOverlandDiffusiveSimulation(
     }
   }
 
+  // 3b. Mass-conserving positive-depth outflow limiter per donor cell
+  const outflowScale = new Float32Array(numCells);
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      const c = j * nx + i;
+      const qxWest = nextQx[j * (nx + 1) + i];
+      const qxEast = nextQx[j * (nx + 1) + (i + 1)];
+      const qySouth = nextQy[j * nx + i];
+      const qyNorth = nextQy[(j + 1) * nx + i];
+
+      const outRateDepth =
+        (Math.max(0.0, -qxWest) + Math.max(0.0, qxEast)) / dxM +
+        (Math.max(0.0, -qySouth) + Math.max(0.0, qyNorth)) / dyM;
+      const outDepth = outRateDepth * dtSec;
+      const avail = availDepthAfterInfil[c];
+      if (outDepth <= 1e-12) {
+        outflowScale[c] = 1.0;
+      } else if (avail <= 1e-12) {
+        outflowScale[c] = 0.0;
+      } else {
+        outflowScale[c] = Math.min(1.0, avail / outDepth);
+      }
+    }
+  }
+
+  for (let j = 0; j < ny; j++) {
+    for (let i = 1; i < nx; i++) {
+      const f = j * (nx + 1) + i;
+      const q = nextQx[f];
+      if (q > 0) nextQx[f] = q * outflowScale[j * nx + (i - 1)];
+      else if (q < 0) nextQx[f] = q * outflowScale[j * nx + i];
+    }
+  }
+  for (let j = 1; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      const f = j * nx + i;
+      const q = nextQy[f];
+      if (q > 0) nextQy[f] = q * outflowScale[(j - 1) * nx + i];
+      else if (q < 0) nextQy[f] = q * outflowScale[j * nx + i];
+    }
+  }
+
   // 4. Update cell depths via 2D Mass Conservation (Eq. 1.5)
   const nextDepth = new Float32Array(numCells);
   const nextWse = new Float32Array(numCells);
@@ -252,23 +330,21 @@ export function stepOverlandDiffusiveSimulation(
       const divQx = (qxEast - qxWest) / dxM;
       const divQy = (qyNorth - qySouth) / dyM;
 
-      let netDepthChange = (excessRates[c] - divQx - divQy) * dtSec;
+      let updatedH = Math.max(0.0, availDepthAfterInfil[c] - (divQx + divQy) * dtSec);
 
       // 5. Culvert withdrawal if culvert sits on this cell (embankment crossing cut)
       if (grid.culvertLocation && grid.culvertLocation.cellIdx === c) {
-        const headwaterElev = bedElevation[c] + Math.max(0.0, state.depthM[c]);
+        const headwaterElev = bedElevation[c] + updatedH;
         const culvertQ = solveCulvertDischargeForHeadwater(
           grid.culvertLocation.culvert,
           headwaterElev,
-          grid.culvertLocation.tailwaterDepthM || 0.3
+          grid.culvertLocation.tailwaterDepthM ?? 0.3
         );
-        const maxWithdrawalDepth = Math.max(0.0, state.depthM[c] + netDepthChange);
-        const actualCulvertDepth = Math.min(maxWithdrawalDepth, (culvertQ * dtSec) / cellArea);
-        netDepthChange -= actualCulvertDepth;
+        const actualCulvertDepth = Math.min(updatedH, (culvertQ * dtSec) / cellArea);
+        updatedH -= actualCulvertDepth;
         stepCulvertDischargeM3 += actualCulvertDepth * cellArea;
       }
 
-      const updatedH = Math.max(0.0, state.depthM[c] + netDepthChange);
       nextDepth[c] = updatedH;
       nextWse[c] = bedElevation[c] + updatedH;
     }
@@ -303,45 +379,3 @@ export function stepOverlandDiffusiveSimulation(
     massConservationErrorPct: errorPct,
   };
 }
-
-/**
- * WGSL Shader source code for WebGPU acceleration of 2D overland diffusive routing
- */
-export const OVERLAND_DIFFUSIVE_WGSL = /* wgsl */ `
-struct GridParams {
-  nx: u32,
-  ny: u32,
-  dxM: f32,
-  dyM: f32,
-  dtSec: f32,
-  rainRateMPerSec: f32,
-  g: f32,
-  pad: f32,
-};
-
-@group(0) @binding(0) var<uniform> params: GridParams;
-@group(0) @binding(1) var<storage, read> bedElevation: array<f32>;
-@group(0) @binding(2) var<storage, read> manningN: array<f32>;
-@group(0) @binding(3) var<storage, read_write> depthM: array<f32>;
-@group(0) @binding(4) var<storage, read_write> qxM2PerSec: array<f32>;
-@group(0) @binding(5) var<storage, read_write> qyM2PerSec: array<f32>;
-
-@compute @workgroup_size(16, 16)
-fn computeOverlandStep(@builtin(global_invocation_id) global_id: vec3<u32>) {
-  let i = global_id.x;
-  let j = global_id.y;
-  if (i >= params.nx || j >= params.ny) {
-    return;
-  }
-
-  let cellIdx = j * params.nx + i;
-  let zb = bedElevation[cellIdx];
-  let h = depthM[cellIdx];
-  let eta = zb + h;
-
-  // Simple cell-centered local inertial flux integration
-  let n = manningN[cellIdx];
-  let netExcess = max(0.0, params.rainRateMPerSec);
-  depthM[cellIdx] = max(0.0, h + netExcess * params.dtSec);
-}
-`;

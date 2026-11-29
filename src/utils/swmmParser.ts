@@ -61,7 +61,9 @@ export function exportToSwmmInp(network: WastewaterNetwork): string {
   for (const o of network.outfalls) {
     const id = o.id.padEnd(16);
     const inv = o.invertElevation.toFixed(2).padStart(10);
-    lines.push(`${id} ${inv} FREE                        NO       ; ${o.label}`);
+    const isFixed = o.receivingWaterElevation > o.invertElevation + 0.01;
+    const stageStr = isFixed ? `FIXED      ${o.receivingWaterElevation.toFixed(2).padEnd(16)}` : 'FREE                        ';
+    lines.push(`${id} ${inv} ${stageStr} NO       ; ${o.label}`);
   }
   lines.push('');
 
@@ -72,7 +74,8 @@ export function exportToSwmmInp(network: WastewaterNetwork): string {
     const id = w.id.padEnd(16);
     const inv = w.floorElevation.toFixed(2).padStart(10);
     const depth = (w.rimElevation - w.floorElevation).toFixed(2).padStart(10);
-    lines.push(`${id} ${inv} ${depth} 1.0        FUNCTIONAL 1000 0 0 ; ${w.label}`);
+    const areaM2 = Math.max(0.5, (Math.PI * Math.pow(w.diameterM || 3.5, 2)) / 4);
+    lines.push(`${id} ${inv} ${depth} 1.0        FUNCTIONAL 0          0          ${areaM2.toFixed(2).padEnd(6)} ; ${w.label}`);
   }
   lines.push('');
 
@@ -103,8 +106,8 @@ export function exportToSwmmInp(network: WastewaterNetwork): string {
     const from = fm.startNodeId.padEnd(16);
     const to = fm.endNodeId.padEnd(16);
     const len = fm.lengthM.toFixed(1).padStart(10);
-    const roughness = (fm.cFactor || 130).toFixed(1).padStart(10);
-    lines.push(`${id} ${from} ${to} ${len} ${roughness} 0.00       0.00       0.0        0.0        ; ${fm.label}`);
+    const manningN = '    0.0120';
+    lines.push(`${id} ${from} ${to} ${len} ${manningN} 0.00       0.00       0.0        0.0        ; ${fm.label}`);
   }
   lines.push('');
 
@@ -136,7 +139,7 @@ export function exportToSwmmInp(network: WastewaterNetwork): string {
   }
   lines.push('');
 
-  // 6b. Pump Head-Discharge Curves
+  // 6b. Pump Head-Discharge Curves (SWMM5 PUMP3: increasing Head X-values -> Flow Y-values)
   lines.push('[CURVES]');
   lines.push(';;Name           Type       X-Value (Head)   Y-Value (Flow)');
   for (const p of network.pumps) {
@@ -145,19 +148,19 @@ export function exportToSwmmInp(network: WastewaterNetwork): string {
     const hRated = p.dynamicHeadM || 25;
     const qRated = p.ratedDischargeLs || 30;
     const qMax = p.maxFlowLs || qRated * 1.45;
-    lines.push(`${curveName} Pump1      ${h0.toFixed(2).padEnd(16)} 0.00`);
+    lines.push(`${curveName} PUMP3      ${(hRated * 0.5).toFixed(2).padEnd(16)} ${qMax.toFixed(2)}`);
     lines.push(`${curveName}            ${hRated.toFixed(2).padEnd(16)} ${qRated.toFixed(2)}`);
-    lines.push(`${curveName}            ${(hRated * 0.5).toFixed(2).padEnd(16)} ${qMax.toFixed(2)}`);
+    lines.push(`${curveName}            ${h0.toFixed(2).padEnd(16)} 0.00`);
   }
   lines.push('');
 
-  // 7. Dry Weather Sanitary Flows
+  // 7. Dry Weather Sanitary Flows (including nodal I&I metadata comment)
   lines.push('[DWF]');
   lines.push(';;Node           Constituent      Baseline   Patterns');
   for (const m of network.manholes) {
     const id = m.id.padEnd(16);
-    const baseFlow = (m.averageSanitaryFlowLs || (m.population * 135) / 86400).toFixed(2).padStart(10);
-    lines.push(`${id} FLOW             ${baseFlow} DIURNAL_SANITARY`);
+    const baseFlow = (m.averageSanitaryFlowLs ?? (m.population * (m.unitLoadingLpcd ?? 135)) / 86400 + (m.baseDryWeatherFlowLs || 0)).toFixed(3).padStart(10);
+    lines.push(`${id} FLOW             ${baseFlow} DIURNAL_SANITARY ; ii=${(m.inflowInfiltrationLs || 0).toFixed(2)}`);
   }
   lines.push('');
 
@@ -219,9 +222,24 @@ export function parseSwmmInp(text: string, filename = 'Imported_Sewer_Model.inp'
   const xsections = new Map<string, { shape: string; geom1: number; geom2: number }>();
   const patternMap = new Map<string, number[]>();
   const curves = new Map<string, Array<{ x: number; y: number }>>();
+  const dwfAssignedNodes = new Set<string>();
 
   let currentSection = '';
   let routingMethod: 'DYNAMICWAVE' | 'KINEMATIC' | 'STEADY' = 'DYNAMICWAVE';
+  let flowUnits = 'LPS';
+  let linkOffsets: 'DEPTH' | 'ELEVATION' = 'DEPTH';
+
+  const getFlowToLps = (u: string) => {
+    const k = u.toUpperCase();
+    if (k === 'CFS') return 28.3168466;
+    if (k === 'GPM') return 0.0630902;
+    if (k === 'MGD') return 43.8126364;
+    if (k === 'IMGD') return 52.6168;
+    if (k === 'CMS') return 1000.0;
+    if (k === 'MLD') return 11.574074;
+    return 1.0; // LPS
+  };
+  const isUsUnits = (u: string) => ['CFS', 'GPM', 'MGD'].includes(u.toUpperCase());
 
   for (const rawLine of lines) {
     let comment = '';
@@ -242,8 +260,16 @@ export function parseSwmmInp(text: string, filename = 'Imported_Sewer_Model.inp'
     const tokens = line.split(/\s+/);
     if (tokens.length < 2) continue;
 
+    const lenScale = isUsUnits(flowUnits) ? 0.3048 : 1.0;
+    const flowScale = getFlowToLps(flowUnits);
+
     if (currentSection === '[OPTIONS]') {
-      if (tokens[0].toUpperCase() === 'FLOW_ROUTING') {
+      const key = tokens[0].toUpperCase();
+      if (key === 'FLOW_UNITS') {
+        flowUnits = tokens[1].toUpperCase();
+      } else if (key === 'LINK_OFFSETS') {
+        linkOffsets = tokens[1].toUpperCase().includes('ELEV') ? 'ELEVATION' : 'DEPTH';
+      } else if (key === 'FLOW_ROUTING') {
         const method = tokens[1].toUpperCase();
         if (method.includes('KINEMATIC')) routingMethod = 'KINEMATIC';
         else if (method.includes('STEADY')) routingMethod = 'STEADY';
@@ -259,67 +285,82 @@ export function parseSwmmInp(text: string, filename = 'Imported_Sewer_Model.inp'
     } else if (currentSection === '[XSECTIONS]') {
       const conduitId = tokens[0];
       const shape = tokens[1].toUpperCase();
-      const geom1 = parseFloat(tokens[2]) || 0;
+      const geom1 = (parseFloat(tokens[2]) || 0) * lenScale;
       const geom2 = parseFloat(tokens[3]) || 0;
       xsections.set(conduitId, { shape, geom1, geom2 });
     } else if (currentSection === '[JUNCTIONS]') {
       const id = tokens[0];
-      const invert = parseFloat(tokens[1]) || 170.0;
-      const depth = parseFloat(tokens[2]) || 2.0;
+      const rawInv = parseFloat(tokens[1]);
+      const rawDepth = parseFloat(tokens[2]);
+      const invert = (Number.isFinite(rawInv) ? rawInv : 170.0) * lenScale;
+      const depth = (Number.isFinite(rawDepth) && rawDepth > 0 ? rawDepth : 2.0) * lenScale;
       manholes.push({
         id,
         label: comment || `Manhole ${id}`,
         type: 'manhole',
         lat: 27.244,
         lng: 77.825,
-        rimElevation: Math.round((invert + depth) * 10) / 10,
-        invertElevation: invert,
-        depth,
+        rimElevation: Math.round((invert + depth) * 100) / 100,
+        invertElevation: Math.round(invert * 1000) / 1000,
+        depth: Math.round(depth * 100) / 100,
         diameterMm: 1000,
-        population: 500,
+        population: 0,
         unitLoadingLpcd: 135,
-        peakingFormula: 'harmon',
+        peakingFormula: 'constant',
+        customPeakingFactor: 1.0,
         baseDryWeatherFlowLs: 0,
-        inflowInfiltrationLs: 0.5,
+        inflowInfiltrationLs: 0,
       });
     } else if (currentSection === '[OUTFALLS]') {
       const id = tokens[0];
-      const invert = parseFloat(tokens[1]) || 165.0;
+      const rawInv = parseFloat(tokens[1]);
+      const invert = (Number.isFinite(rawInv) ? rawInv : 165.0) * lenScale;
+      const outType = (tokens[2] || 'FREE').toUpperCase();
+      const stageRaw = parseFloat(tokens[3]);
+      const stage =
+        outType === 'FIXED' && Number.isFinite(stageRaw)
+          ? stageRaw * lenScale
+          : Math.round((invert + 0.25) * 100) / 100;
       outfalls.push({
         id,
         label: comment || `Outfall ${id}`,
         type: 'outfall',
         lat: 27.240,
         lng: 77.820,
-        invertElevation: invert,
-        receivingWaterElevation: Math.round((invert + 0.5) * 10) / 10,
+        invertElevation: Math.round(invert * 1000) / 1000,
+        receivingWaterElevation: Math.round(stage * 100) / 100,
       });
     } else if (currentSection === '[STORAGE]') {
       const id = tokens[0];
-      const floor = parseFloat(tokens[1]) || 165.0;
-      const depth = parseFloat(tokens[2]) || 4.0;
+      const rawFloor = parseFloat(tokens[1]);
+      const rawDepth = parseFloat(tokens[2]);
+      const floor = (Number.isFinite(rawFloor) ? rawFloor : 165.0) * lenScale;
+      const depth = (Number.isFinite(rawDepth) && rawDepth > 0 ? rawDepth : 4.0) * lenScale;
+      const a0Const = tokens[5] === 'FUNCTIONAL' ? parseFloat(tokens[8]) : NaN;
+      const areaM2 = Number.isFinite(a0Const) && a0Const > 0 ? a0Const * lenScale * lenScale : 9.6;
+      const diamM = Math.round(Math.sqrt((4 * areaM2) / Math.PI) * 100) / 100;
       wetWells.push({
         id,
         label: comment || `Wet Well ${id}`,
         type: 'wet-well',
         lat: 27.242,
         lng: 77.822,
-        rimElevation: Math.round((floor + depth) * 10) / 10,
-        floorElevation: floor,
-        diameterM: 3.5,
-        minWaterLevelM: floor + 0.8,
-        maxWaterLevelM: floor + 2.5,
-        alarmLevelM: floor + 3.2,
-        storageVolumeM3: 35.0,
+        rimElevation: Math.round((floor + depth) * 100) / 100,
+        floorElevation: Math.round(floor * 1000) / 1000,
+        diameterM: Math.max(1.0, diamM),
+        minWaterLevelM: Math.round((floor + Math.min(0.8, depth * 0.2)) * 100) / 100,
+        maxWaterLevelM: Math.round((floor + Math.min(2.5, depth * 0.65)) * 100) / 100,
+        alarmLevelM: Math.round((floor + Math.min(3.2, depth * 0.85)) * 100) / 100,
+        storageVolumeM3: Math.round(areaM2 * depth * 10) / 10,
       });
     } else if (currentSection === '[CONDUITS]') {
       const id = tokens[0];
       const startNodeId = tokens[1];
       const endNodeId = tokens[2];
-      const lengthM = parseFloat(tokens[3]) || 60.0;
+      const lengthM = (parseFloat(tokens[3]) || 60.0) * lenScale;
       const roughness = parseFloat(tokens[4]) || 0.012;
-      const inOffset = parseFloat(tokens[5]) || 0.0;
-      const outOffset = parseFloat(tokens[6]) || 0.0;
+      const inOffset = (parseFloat(tokens[5]) || 0.0) * lenScale;
+      const outOffset = (parseFloat(tokens[6]) || 0.0) * lenScale;
       rawConduits.push({
         id,
         label: comment || (id.startsWith('FM-') ? `Force Main ${id}` : `Conduit ${id}`),
@@ -349,11 +390,11 @@ export function parseSwmmInp(text: string, filename = 'Imported_Sewer_Model.inp'
       let x = 0;
       let y = 0;
       if (tokens.length >= 4 && isNaN(Number(tokens[1]))) {
-        x = parseFloat(tokens[2]);
-        y = parseFloat(tokens[3]);
+        x = parseFloat(tokens[2]) * lenScale;
+        y = parseFloat(tokens[3]) * flowScale;
       } else if (tokens.length >= 3) {
-        x = parseFloat(tokens[1]);
-        y = parseFloat(tokens[2]);
+        x = parseFloat(tokens[1]) * lenScale;
+        y = parseFloat(tokens[2]) * flowScale;
       }
       if (Number.isFinite(x) && Number.isFinite(y)) {
         if (!curves.has(name)) curves.set(name, []);
@@ -361,11 +402,18 @@ export function parseSwmmInp(text: string, filename = 'Imported_Sewer_Model.inp'
       }
     } else if (currentSection === '[DWF]') {
       const id = tokens[0];
-      const baseline = parseFloat(tokens[2]);
-      if (Number.isFinite(baseline)) {
+      const constituent = (tokens[1] || 'FLOW').toUpperCase();
+      if (constituent !== 'FLOW') continue;
+      const baselineRaw = parseFloat(tokens[2]);
+      if (Number.isFinite(baselineRaw)) {
         const mh = manholes.find((m) => m.id === id);
         if (mh) {
-          mh.baseDryWeatherFlowLs = baseline;
+          dwfAssignedNodes.add(id);
+          mh.baseDryWeatherFlowLs += Math.round(baselineRaw * flowScale * 1000) / 1000;
+          const iiMatch = comment.match(/ii=([\d.]+)/i);
+          if (iiMatch) {
+            mh.inflowInfiltrationLs = parseFloat(iiMatch[1]) || 0;
+          }
         }
       }
     } else if (currentSection === '[PATTERNS]') {
@@ -406,7 +454,7 @@ export function parseSwmmInp(text: string, filename = 'Imported_Sewer_Model.inp'
     }
   });
 
-  // Reconstruct pumps with attributes from curves
+  // Reconstruct pumps with attributes from curves (supports both increasing & decreasing X ordering)
   const pumps: WastewaterPump[] = rawPumps.map((rp) => {
     let ratedDischargeLs = 35.0;
     let dynamicHeadM = 22.0;
@@ -415,17 +463,18 @@ export function parseSwmmInp(text: string, filename = 'Imported_Sewer_Model.inp'
 
     const curvePts = rp.curveName ? curves.get(rp.curveName) : undefined;
     if (curvePts && curvePts.length > 0) {
-      const shutoffPt = curvePts.find((p) => p.y === 0) || curvePts[0];
-      shutoffHeadM = shutoffPt.x || shutoffPt.y || 33.0;
+      const sortedByFlow = [...curvePts].sort((a, b) => a.y - b.y);
+      const zeroFlowPt = sortedByFlow.find((p) => p.y <= 0.01);
+      if (zeroFlowPt) shutoffHeadM = zeroFlowPt.x || shutoffHeadM;
 
-      const flowPts = curvePts.filter((p) => p.y > 0);
-      if (flowPts.length > 0) {
-        const ratedPt = flowPts[0];
-        dynamicHeadM = ratedPt.x;
+      const positivePts = sortedByFlow.filter((p) => p.y > 0.01);
+      if (positivePts.length > 0) {
+        const midIdx = positivePts.length >= 2 ? Math.floor((positivePts.length - 1) / 2) : 0;
+        const ratedPt = positivePts[midIdx];
+        dynamicHeadM = ratedPt.x || dynamicHeadM;
         ratedDischargeLs = ratedPt.y;
-        if (flowPts.length > 1) {
-          maxFlowLs = flowPts[flowPts.length - 1].y;
-        }
+        maxFlowLs = positivePts[positivePts.length - 1].y;
+        if (!zeroFlowPt) shutoffHeadM = Math.round(dynamicHeadM * 1.33 * 10) / 10;
       }
     }
 
@@ -464,7 +513,7 @@ export function parseSwmmInp(text: string, filename = 'Imported_Sewer_Model.inp'
       rc.id.startsWith('FM-') ||
       rc.roughness > 2.0;
 
-    const diaMm = xs ? Math.round(xs.geom1 * 1000) : 250;
+    const diaMm = xs && xs.geom1 > 0 ? Math.round(xs.geom1 * 1000) : 250;
 
     if (isForceMain) {
       forceMains.push({
@@ -476,15 +525,20 @@ export function parseSwmmInp(text: string, filename = 'Imported_Sewer_Model.inp'
         diameterMm: diaMm || 200,
         material: 'DI',
         lengthM: rc.lengthM,
-        cFactor: xs?.geom2 || (rc.roughness > 2.0 ? rc.roughness : 130),
+        cFactor: xs && xs.geom2 > 0 ? xs.geom2 : (rc.roughness > 2.0 ? rc.roughness : 130),
       });
     } else {
       const upNodeInv = nodeInverts.get(rc.startNodeId) ?? 170.0;
       const dnNodeInv = nodeInverts.get(rc.endNodeId) ?? upNodeInv - 0.5;
-      const upInvert = Math.round((upNodeInv + rc.inOffset) * 1000) / 1000;
-      const dnInvert = Math.round((dnNodeInv + rc.outOffset) * 1000) / 1000;
+      const upInvert = linkOffsets === 'ELEVATION' && rc.inOffset > 0
+        ? rc.inOffset
+        : Math.round((upNodeInv + rc.inOffset) * 1000) / 1000;
+      const dnInvert = linkOffsets === 'ELEVATION' && rc.outOffset > 0
+        ? rc.outOffset
+        : Math.round((dnNodeInv + rc.outOffset) * 1000) / 1000;
       const drop = upInvert - dnInvert;
-      const slope = rc.lengthM > 0 ? (drop > 0 ? drop / rc.lengthM : 0.001) : 0.001;
+      // Preserve actual slope including flat/adverse slopes instead of clamping negative slope to +0.001
+      const slope = rc.lengthM > 0 ? Math.round((drop / rc.lengthM) * 10000) / 10000 : 0.0;
 
       conduits.push({
         id: rc.id,

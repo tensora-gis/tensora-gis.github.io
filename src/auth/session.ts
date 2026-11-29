@@ -12,9 +12,11 @@ export interface AuthSession {
   picture?: string;
   firstSeenAt: string;
   signedInAt: string;
+  expiresAt?: number;
 }
 
 const SESSION_KEY = 'tensora.auth.session';
+const DEFAULT_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 
 export function isAuthConfigured(): boolean {
   return Boolean(import.meta.env.VITE_GOOGLE_CLIENT_ID);
@@ -25,7 +27,12 @@ export function loadSession(): AuthSession | null {
     const raw = localStorage.getItem(SESSION_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as AuthSession;
-    return parsed?.sub && parsed?.email ? parsed : null;
+    if (!parsed?.sub || !parsed?.email) return null;
+    if (typeof parsed.expiresAt === 'number' && Date.now() > parsed.expiresAt) {
+      clearSession();
+      return null;
+    }
+    return parsed;
   } catch {
     return null;
   }
@@ -52,13 +59,24 @@ interface IdTokenPayload {
   name?: string;
   email?: string;
   picture?: string;
+  aud?: string;
+  iss?: string;
+  exp?: number;
 }
 
-/** Extracts the JWT payload without touching the network. */
+/** Extracts and UTF-8 decodes the JWT payload without touching the network. */
 export function decodeIdToken(credential: string): IdTokenPayload | null {
   try {
-    const payload = credential.split('.')[1];
-    const json = atob(payload.replace(/-/g, '+').replace(/_/g, '/'));
+    const parts = credential.split('.');
+    if (parts.length < 2) return null;
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), '=');
+    const binary = atob(padded);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    const json = new TextDecoder().decode(bytes);
     return JSON.parse(json) as IdTokenPayload;
   } catch {
     return null;
@@ -107,14 +125,27 @@ export async function registerSignIn(
   }
 }
 
-/** Builds the session record from a GIS credential response. */
+/** Builds and validates claims on a GIS credential response. */
 export function sessionFromCredential(
   response: { credential: string },
   firstSeenAt?: string
 ): AuthSession | null {
   const payload = decodeIdToken(response.credential);
   if (!payload?.sub || !payload.email) return null;
-  const now = new Date().toISOString();
+
+  const expectedClientId = import.meta.env.VITE_GOOGLE_CLIENT_ID;
+  if (expectedClientId && payload.aud && payload.aud !== expectedClientId) {
+    return null;
+  }
+  if (payload.iss && !['https://accounts.google.com', 'accounts.google.com'].includes(payload.iss)) {
+    return null;
+  }
+  const nowMs = Date.now();
+  if (typeof payload.exp === 'number' && payload.exp * 1000 <= nowMs) {
+    return null;
+  }
+
+  const now = new Date(nowMs).toISOString();
   return {
     sub: payload.sub,
     name: payload.name || payload.email.split('@')[0],
@@ -122,5 +153,6 @@ export function sessionFromCredential(
     picture: payload.picture,
     firstSeenAt: firstSeenAt ?? now,
     signedInAt: now,
+    expiresAt: typeof payload.exp === 'number' ? payload.exp * 1000 : nowMs + DEFAULT_SESSION_TTL_MS,
   };
 }

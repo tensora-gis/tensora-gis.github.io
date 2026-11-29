@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { CorridorAlignment, HydrologyReport, HydrologyRunFailure, ChainageRecord } from '../types/hydrology';
+import type { CatchmentHydrographResult } from '../utils/delineationEngine';
 import { ReportCard } from './ReportCard';
 import {
   readKmlOrKmzFile,
@@ -32,13 +33,14 @@ interface InputPanelProps {
   alignment: CorridorAlignment | null;
   onSelectChainage: (ch: number) => void;
   onSelectCoordinates: (lat: number, lng: number) => void;
-  onAlignmentUpdated: (alignment: CorridorAlignment) => void;
-  onChainagesUpdated: (records: ChainageRecord[], fileName?: string) => void;
+  onAlignmentUpdated: (alignment: CorridorAlignment) => Promise<void> | void;
+  onChainagesUpdated: (records: ChainageRecord[], fileName?: string) => Promise<void> | void;
   isLoading: boolean;
   onOpenRegister: () => void;
   onClearData: () => void;
   onLoadDemo: () => void;
   onUpdateReport?: (updated: HydrologyReport) => void;
+  onHydrographComputed?: (res: CatchmentHydrographResult | null) => void;
 }
 
 const MAX_CHIP_COUNT = 120;
@@ -56,6 +58,7 @@ export const InputPanel: React.FC<InputPanelProps> = ({
   onClearData,
   onLoadDemo,
   onUpdateReport,
+  onHydrographComputed,
 }) => {
   const [mode, setMode] = useState<TargetMode>('chainage');
   const [typedChainage, setTypedChainage] = useState<string>('');
@@ -235,11 +238,11 @@ export const InputPanel: React.FC<InputPanelProps> = ({
             <span className="text-[10px] text-[#737373] truncate max-w-[150px] mt-0.5">
               {alignment?.chainages?.length
                 ? `${alignment.chainages.length} stations loaded`
-                : 'CSV / XLSX / XLS'}
+                : 'CSV / XLSX / TSV'}
             </span>
             <input
               type="file"
-              accept=".csv,.xlsx,.xls,.tsv,.txt"
+              accept=".csv,.xlsx,.tsv,.txt"
               onChange={handleChainageFileUpload}
               className="sr-only"
               aria-label="Upload chainage CSV or XLSX file"
@@ -519,8 +522,10 @@ export const InputPanel: React.FC<InputPanelProps> = ({
             </div>
             <p className="mt-1 leading-relaxed">
               {report.scopeExpandedDueToFlatRelief
-                ? `Relief across the 500 m scope was ${report.reliefWithinScopeM} m, below the 5 m threshold, so the scope was automatically widened to ${report.scopeAppliedM} m.`
-                : `Relief across the ${report.scopeAppliedM} m scope was ${report.reliefWithinScopeM} m, meeting the 5 m threshold.`}
+                ? `Scope automatically widened from 500 m to ${report.scopeAppliedM} m to locate >= 5 m catchment relief; scope relief spanned ${report.reliefWithinScopeM} m.`
+                : report.meetsReliefThreshold
+                  ? `Relief across the ${report.scopeAppliedM} m scope was ${report.reliefWithinScopeM} m, meeting the 5 m threshold.`
+                  : `Relief across the ${report.scopeAppliedM} m scope was ${report.reliefWithinScopeM} m (below the 5 m threshold).`}
             </p>
             {!report.meetsReliefThreshold && (
               <p className="mt-1.5 pt-1.5 border-t border-[#78350f]/30 text-[#fdba74]/90">
@@ -537,6 +542,7 @@ export const InputPanel: React.FC<InputPanelProps> = ({
           alignment={alignment || undefined}
           isLoading={isLoading}
           onUpdateReport={onUpdateReport}
+          onHydrographComputed={onHydrographComputed}
         />
       </div>
     </div>

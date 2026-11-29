@@ -285,7 +285,15 @@ async function runSolidCfdMeshTestSuite() {
   assert(!!vMatch && vMatch[1].length > 0, 'blockMeshDict must contain vertices list');
   const vertLines = vMatch![1].trim().split('\n').map((l) => l.trim()).filter((l) => l.startsWith('('));
   assert(vertLines.length === 8, `blockMeshDict vertices list must contain exactly 8 hex corners, got ${vertLines.length}`);
-  assert(vertLines[0].startsWith('( 0 0 '), `Vertex 0 must be (0 0 minZ), got ${vertLines[0]}`);
+  const parsedVerts = vertLines.map((line) => {
+    const m = line.match(/\(\s*([-\d.e+]+)\s+([-\d.e+]+)\s+([-\d.e+]+)\s*\)/);
+    assert(!!m, `Invalid vertex line in blockMeshDict: ${line}`);
+    return { x: Number(m![1]), y: Number(m![2]), z: Number(m![3]) };
+  });
+  const [bMinX, bMaxX] = [parsedVerts[0].x, parsedVerts[6].x];
+  const [bMinY, bMaxY] = [parsedVerts[0].y, parsedVerts[6].y];
+  const [bMinZ, bMaxZ] = [parsedVerts[0].z, parsedVerts[6].z];
+  assert(bMaxX > bMinX && bMaxY > bMinY && bMaxZ > bMinZ, `blockMeshDict hex bounds invalid: ${JSON.stringify(parsedVerts[0])} -> ${JSON.stringify(parsedVerts[6])}`);
 
   // Test Watertight STL generation for closed structures (Bridge Pier)
   const pierForStl = createStructureFromMapPolyline([pierCenter], 'bridge-pier', defaultMesh, {
@@ -299,6 +307,17 @@ async function runSolidCfdMeshTestSuite() {
   assert(stlContent.includes('endsolid civil_river_structures'), 'STL must properly close solid definition');
   assert(stlContent.includes('facet normal 0.0000 0.0000 1.0000'), 'Watertight STL must include top cap facets (normal 0 0 1)');
   assert(stlContent.includes('facet normal 0.0000 0.0000 -1.0000'), 'Watertight STL must include bottom cap facets (normal 0 0 -1)');
+  const stlVerts = Array.from(stlContent.matchAll(/vertex\s+([-\d.e+]+)\s+([-\d.e+]+)\s+([-\d.e+]+)/g)).map((m) => ({
+    x: Number(m[1]),
+    y: Number(m[2]),
+  }));
+  assert(stlVerts.length > 0, 'STL must contain vertices');
+  for (const sv of stlVerts) {
+    assert(
+      sv.x >= bMinX && sv.x <= bMaxX && sv.y >= bMinY && sv.y <= bMaxY,
+      `STL vertex (${sv.x}, ${sv.y}) lies outside blockMesh bounds [${bMinX}..${bMaxX}, ${bMinY}..${bMaxY}]`
+    );
+  }
 
   // Verify complete OpenFOAM Case Buffer creation
   const caseBuffer = await buildOpenFoamCaseBuffer({

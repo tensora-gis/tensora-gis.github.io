@@ -5,6 +5,7 @@
 import React, { useState, useEffect } from 'react';
 import { CrossSectionStation, CrossSectionTemplateType } from '../types/riverReach';
 import { generateCrossSectionPoints } from '../geometry/empiricalSection';
+import { SafeNumberInput } from './SafeNumberInput';
 
 interface CrossSectionEditorProps {
   isOpen: boolean;
@@ -196,60 +197,60 @@ export const CrossSectionEditor: React.FC<CrossSectionEditorProps> = ({
 
           <div>
             <label className="text-slate-400 block mb-1">Bottom Width (m)</label>
-            <input
-              type="number"
+            <SafeNumberInput
               step="0.5"
+              min={0.5}
               value={template.bottomWidthM}
-              aria-label="Bottom Width (m)"
-              onChange={(e) => handleTemplateChange('bottomWidthM', parseFloat(e.target.value) || 10)}
+              ariaLabel="Bottom Width (m)"
+              onCommit={(val) => handleTemplateChange('bottomWidthM', val)}
               className="w-full bg-slate-800 border border-slate-700 rounded p-1.5 text-slate-100 focus:outline-none focus:border-cyan-500"
             />
           </div>
 
           <div>
             <label className="text-slate-400 block mb-1">Bank Slope (H:1V)</label>
-            <input
-              type="number"
+            <SafeNumberInput
               step="0.1"
+              min={0}
               value={template.bankSlopeHtoV}
-              aria-label="Bank Slope (H:1V)"
-              onChange={(e) => handleTemplateChange('bankSlopeHtoV', parseFloat(e.target.value) || 1.5)}
+              ariaLabel="Bank Slope (H:1V)"
+              onCommit={(val) => handleTemplateChange('bankSlopeHtoV', val)}
               className="w-full bg-slate-800 border border-slate-700 rounded p-1.5 text-slate-100 focus:outline-none focus:border-cyan-500"
             />
           </div>
 
           <div>
             <label className="text-slate-400 block mb-1">Channel Depth (m)</label>
-            <input
-              type="number"
+            <SafeNumberInput
               step="0.1"
+              min={0.1}
               value={template.depthM}
-              aria-label="Channel Depth (m)"
-              onChange={(e) => handleTemplateChange('depthM', parseFloat(e.target.value) || 2.0)}
+              ariaLabel="Channel Depth (m)"
+              onCommit={(val) => handleTemplateChange('depthM', val)}
               className="w-full bg-slate-800 border border-slate-700 rounded p-1.5 text-slate-100 focus:outline-none focus:border-cyan-500"
             />
           </div>
 
           <div>
             <label className="text-slate-400 block mb-1">Left Floodplain (m)</label>
-            <input
-              type="number"
+            <SafeNumberInput
               step="1"
-              value={template.leftFloodplainWidthM || 0}
-              aria-label="Left Floodplain (m)"
-              onChange={(e) => handleTemplateChange('leftFloodplainWidthM', parseFloat(e.target.value) || 0)}
+              min={0}
+              value={template.leftFloodplainWidthM ?? 0}
+              ariaLabel="Left Floodplain (m)"
+              onCommit={(val) => handleTemplateChange('leftFloodplainWidthM', val)}
               className="w-full bg-slate-800 border border-slate-700 rounded p-1.5 text-slate-100 focus:outline-none focus:border-cyan-500"
             />
           </div>
 
           <div>
             <label className="text-slate-400 block mb-1">Right Floodplain (m)</label>
-            <input
-              type="number"
+            <SafeNumberInput
               step="1"
-              value={template.rightFloodplainWidthM || 0}
-              aria-label="Right Floodplain (m)"
-              onChange={(e) => handleTemplateChange('rightFloodplainWidthM', parseFloat(e.target.value) || 0)}
+              min={0}
+              value={template.rightFloodplainWidthM ?? 0}
+              ariaLabel="Right Floodplain (m)"
+              onCommit={(val) => handleTemplateChange('rightFloodplainWidthM', val)}
               className="w-full bg-slate-800 border border-slate-700 rounded p-1.5 text-slate-100 focus:outline-none focus:border-cyan-500"
             />
           </div>

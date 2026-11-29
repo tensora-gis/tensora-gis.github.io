@@ -115,13 +115,12 @@ async function run() {
 
   // Verify floodplain edge cell retains uncarved elevation and higher floodplain roughness
   const edgeCell = mesh.cells.find((c) => c.j === 0 || c.j === 5);
-  if (edgeCell && edgeCell.lidarElevation !== undefined) {
-    assert(
-      edgeCell.bedElevation >= edgeCell.lidarElevation - 0.5,
-      'Floodplain cell should preserve high LiDAR terrain'
-    );
-    assert.strictEqual(edgeCell.manningN, 0.065, 'Floodplain should have higher Manning n');
-  }
+  assert(edgeCell !== undefined && edgeCell.lidarElevation !== undefined, 'Floodplain edge cell must have raw LiDAR elevation');
+  assert(
+    edgeCell.bedElevation >= edgeCell.lidarElevation - 0.5,
+    'Floodplain cell should preserve high LiDAR terrain'
+  );
+  assert.strictEqual(edgeCell.manningN, 0.065, 'Floodplain should have higher Manning n');
 
   console.log('✓ LiDAR IDW interpolation and hydro-enforced bathymetry verified:');
   console.log(`  - Coverage: ${importResult.coveragePct.toFixed(1)}%`);
@@ -179,7 +178,7 @@ async function run() {
 
   const maxSpurious = Math.max(...Array.from(cliffState.hydro.velocityMag));
   console.log(`  - 3.5m Cliff Lake-at-Rest spurious velocity: ${maxSpurious.toExponential(4)} m/s`);
-  assert(maxSpurious < 0.05, `Audusse bed slope C-property violated on cliff: max vel ${maxSpurious} > 0.05 m/s`);
+  assert(maxSpurious < 1e-5, `Audusse bed slope C-property violated on cliff: max vel ${maxSpurious} > 1e-5 m/s`);
 
   // Ensure no negative water depths or NaN blowouts occurred
   for (let c = 0; c < cliffMesh.cells.length; c++) {
@@ -232,23 +231,29 @@ async function run() {
 
   const flowState = flowSolver.getState();
 
-  // Compute total instantaneous inflow discharge across upstream inlet cells (i === 0)
+  // Compute total instantaneous inward discharge across upstream inlet cells (i === 0)
+  // Face 3 faceNormals points outward from upstream face, so inward flux is -(u*nx + v*ny) * faceLengths[3] * h
   let integratedInletQ = 0.0;
   for (let c = 0; c < flowMesh.cells.length; c++) {
     const cell = flowMesh.cells[c];
     if (cell.i === 0) {
-      // Cell width roughly cell.dx
       const h = flowState.hydro.depth[c];
       const u = flowState.hydro.u[c];
-      const cellWidth = inletWidth / 4; // 4 transverse cells
-      integratedInletQ += h * u * cellWidth;
+      const v = flowState.hydro.v[c];
+      const [nxOut, nyOut] = cell.faceNormals[3];
+      const uInward = -(u * nxOut + v * nyOut);
+      integratedInletQ += h * uInward * cell.faceLengths[3];
     }
   }
 
   console.log(`  - Specified Q_in: ${targetQ} m³/s`);
   console.log(`  - Total upstream width: ${inletWidth.toFixed(2)} m`);
-  console.log(`  - Integrated cell inflow: ${integratedInletQ.toFixed(2)} m³/s`);
-  assert(integratedInletQ > 10.0, 'Inflow should be actively propagating down channel');
+  console.log(`  - Integrated normal inlet Q: ${integratedInletQ.toFixed(2)} m³/s`);
+  const relInflowErr = Math.abs(integratedInletQ - targetQ) / targetQ;
+  assert(
+    relInflowErr < 0.25,
+    `Normal inlet flux (${integratedInletQ.toFixed(2)} m³/s) must match target Q_in (${targetQ} m³/s) within 25%`
+  );
   flowSolver.dispose();
   console.log('✓ Upstream mass flux physics verified');
 

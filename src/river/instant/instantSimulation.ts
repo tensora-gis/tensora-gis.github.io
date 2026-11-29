@@ -33,6 +33,7 @@ export interface InstantSimulationRequest {
   turbParams: TurbulenceParameters;
   sedParams: SedimentParameters;
   mode: 'preview' | 'full';
+  preferredBackend?: 'webgpu' | 'webgl2' | 'cpu';
   onProgress?: (percent: number, simulatedSec: number) => void;
 }
 
@@ -56,7 +57,9 @@ export async function runInstantSimulation(
     req.boundaries.upstreamDischargeM3s,
     req.boundaries.manningRoughnessDefault,
     req.turbParams,
-    req.sedParams
+    req.sedParams,
+    req.mesh,
+    req.boundaries
   );
 
   // 1. Check cache for instant hit
@@ -88,7 +91,7 @@ export async function runInstantSimulation(
     structures: req.structures,
     turbParams: effectiveTurbParams,
     sedParams: req.sedParams,
-    preferredBackend: 'cpu',
+    preferredBackend: req.preferredBackend ?? 'cpu',
   });
 
   await engine.initialize();

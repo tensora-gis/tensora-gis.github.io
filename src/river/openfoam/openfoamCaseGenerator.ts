@@ -37,43 +37,136 @@ export interface OpenFoamCaseOptions {
   simEndTimeSec?: number;
 }
 
+export interface OpenFoamDomainBounds {
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  minZ: number;
+  maxZ: number;
+  oLat: number;
+  oLng: number;
+  cosLat: number;
+  nx: number;
+  ny: number;
+  nz: number;
+}
+
+function toLocalMeters(lat: number, lng: number, oLat: number, oLng: number, cosLat: number): [number, number] {
+  return [(lng - oLng) * 111320.0 * cosLat, (lat - oLat) * 111320.0];
+}
+
 /**
- * Builds the parametric blockMeshDict for OpenFOAM
- * Extrudes 2D quad river cells into 3D hexahedral cells with geometric depth grading
+ * Computes consistent 3D local metric bounds encompassing BOTH the river mesh and all CAD structures
+ * so blockMeshDict, snappyHexMeshDict, setFieldsDict, controlDict probes, and structures.stl share one coordinate frame.
+ */
+export function computeOpenFoamDomainBounds(options: OpenFoamCaseOptions): OpenFoamDomainBounds {
+  const { mesh, structures, hydro, verticalLayers = 12 } = options;
+  const oLat = mesh.centerline[0]?.lat ?? structures[0]?.coordinates[0]?.lat ?? 0;
+  const oLng = mesh.centerline[0]?.lng ?? structures[0]?.coordinates[0]?.lng ?? 0;
+  const cosLat = Math.cos((oLat * Math.PI) / 180.0);
+
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  let minZ = Infinity;
+  let maxZ = -Infinity;
+
+  for (let c = 0; c < mesh.cells.length; c++) {
+    const cell = mesh.cells[c];
+    minX = Math.min(minX, cell.centerX);
+    maxX = Math.max(maxX, cell.centerX);
+    minY = Math.min(minY, cell.centerY);
+    maxY = Math.max(maxY, cell.centerY);
+    if (cell.corners) {
+      for (const [lat, lng] of cell.corners) {
+        const [px, py] = toLocalMeters(lat, lng, oLat, oLng, cosLat);
+        minX = Math.min(minX, px);
+        maxX = Math.max(maxX, px);
+        minY = Math.min(minY, py);
+        maxY = Math.max(maxY, py);
+      }
+    }
+    minZ = Math.min(minZ, cell.bedElevation);
+    maxZ = Math.max(maxZ, cell.bedElevation + (hydro?.depth[c] || 0));
+  }
+
+  for (const s of structures || []) {
+    if (!s.enabled) continue;
+    for (const pt of s.coordinates || []) {
+      const [px, py] = toLocalMeters(pt.lat, pt.lng, oLat, oLng, cosLat);
+      minX = Math.min(minX, px);
+      maxX = Math.max(maxX, px);
+      minY = Math.min(minY, py);
+      maxY = Math.max(maxY, py);
+    }
+    if ('crestElevationM' in s && typeof (s as any).crestElevationM === 'number') {
+      maxZ = Math.max(maxZ, (s as any).crestElevationM);
+    }
+    if ('topElevationM' in s && typeof (s as any).topElevationM === 'number') {
+      maxZ = Math.max(maxZ, (s as any).topElevationM);
+    }
+    if ('deckElevationM' in s && typeof (s as any).deckElevationM === 'number') {
+      maxZ = Math.max(maxZ, (s as any).deckElevationM);
+    }
+  }
+
+  if (!isFinite(minX)) {
+    minX = 0;
+    maxX = Math.max(50, mesh.reachLengthM || 500);
+    minY = 0;
+    maxY = Math.max(20, mesh.meanWidthM || 50);
+    minZ = 0;
+    maxZ = 10;
+  }
+
+  const marginXY = Math.max(5.0, (mesh.meanWidthM || 20) * 0.15);
+  minX -= marginXY;
+  maxX += marginXY;
+  minY -= marginXY;
+  maxY += marginXY;
+  minZ -= 0.5;
+  maxZ = Math.max(maxZ + 2.0, minZ + Math.max(8.0, (mesh.meanWidthM || 20) * 0.15), (options.downstreamStageM ?? minZ) + 2.0);
+
+  return {
+    minX,
+    maxX,
+    minY,
+    maxY,
+    minZ,
+    maxZ,
+    oLat,
+    oLng,
+    cosLat,
+    nx: Math.max(10, mesh.nx),
+    ny: Math.max(4, mesh.ny),
+    nz: verticalLayers,
+  };
+}
+
+/**
+ * Builds the parametric blockMeshDict for OpenFOAM aligned with the local metric coordinate system
  */
 export function generateBlockMeshDict(options: OpenFoamCaseOptions): string {
-  const { mesh, verticalLayers = 12 } = options;
-  const nx = mesh.nx;
-  const ny = mesh.ny;
-  const nz = verticalLayers;
+  const b = computeOpenFoamDomainBounds(options);
+  const x0 = b.minX.toFixed(2);
+  const x1 = b.maxX.toFixed(2);
+  const y0 = b.minY.toFixed(2);
+  const y1 = b.maxY.toFixed(2);
+  const z0 = b.minZ.toFixed(2);
+  const z1 = b.maxZ.toFixed(2);
 
-  const minZ = Math.min(...mesh.cells.map((c) => c.bedElevation));
-  const maxZ = minZ + Math.max(8.0, mesh.meanWidthM * 0.15); // Atmosphere height
-
-  const L = mesh.reachLengthM.toFixed(2);
-  const W = mesh.meanWidthM.toFixed(2);
-  const z0 = minZ.toFixed(2);
-  const z1 = maxZ.toFixed(2);
-
-  // Vertices 0..7 define the 8 bounding corners for the hexahedral block
-  // OpenFOAM hex (0 1 2 3 4 5 6 7) requires exactly these 8 corners in order:
-  // 0: (0, 0, minZ)
-  // 1: (L, 0, minZ)
-  // 2: (L, W, minZ)
-  // 3: (0, W, minZ)
-  // 4: (0, 0, maxZ)
-  // 5: (L, 0, maxZ)
-  // 6: (L, W, maxZ)
-  // 7: (0, W, maxZ)
+  // Vertices 0..7 define the bounding corners matching mesh.cells + structures.stl coordinates
   const cornerVertices = [
-    `    ( 0 0 ${z0} )`,
-    `    ( ${L} 0 ${z0} )`,
-    `    ( ${L} ${W} ${z0} )`,
-    `    ( 0 ${W} ${z0} )`,
-    `    ( 0 0 ${z1} )`,
-    `    ( ${L} 0 ${z1} )`,
-    `    ( ${L} ${W} ${z1} )`,
-    `    ( 0 ${W} ${z1} )`,
+    `    ( ${x0} ${y0} ${z0} )`,
+    `    ( ${x1} ${y0} ${z0} )`,
+    `    ( ${x1} ${y1} ${z0} )`,
+    `    ( ${x0} ${y1} ${z0} )`,
+    `    ( ${x0} ${y0} ${z1} )`,
+    `    ( ${x1} ${y0} ${z1} )`,
+    `    ( ${x1} ${y1} ${z1} )`,
+    `    ( ${x0} ${y1} ${z1} )`,
   ];
 
   return `/*--------------------------------*- C++ -*----------------------------------*\\
@@ -101,7 +194,7 @@ ${cornerVertices.join('\n')}
 
 blocks
 (
-    hex (0 1 2 3 4 5 6 7) (${nx} ${ny} ${nz}) simpleGrading (1 1 2.5)
+    hex (0 1 2 3 4 5 6 7) (${b.nx} ${b.ny} ${b.nz}) simpleGrading (1 1 2.5)
 );
 
 edges
@@ -173,6 +266,14 @@ mergePatchPairs
  */
 export function generateControlDict(options: OpenFoamCaseOptions): string {
   const endTime = options.simEndTimeSec || 60;
+  const midIdx = Math.floor(options.mesh.nx * 0.5) * options.mesh.ny + Math.floor(options.mesh.ny * 0.5);
+  const probeCell = options.mesh.cells[midIdx] || options.mesh.cells[0];
+  const probeX = probeCell ? probeCell.centerX : options.mesh.reachLengthM * 0.5;
+  const probeY = probeCell ? probeCell.centerY : options.mesh.meanWidthM * 0.5;
+  const probeZ = probeCell
+    ? probeCell.bedElevation + Math.max(0.5, 0.5 * (options.hydro?.depth[probeCell.id] || 1.0))
+    : 2.0;
+
   return `/*--------------------------------*- C++ -*----------------------------------*\\
 | =========                 |                                                 |
 | \\\\      /  F ield         | OpenFOAM: The Open Source CFD Toolbox           |
@@ -239,7 +340,7 @@ functions
         fields          (p_rgh U alpha.water);
         probeLocations
         (
-            ( ${(options.mesh.reachLengthM * 0.5).toFixed(1)} ${(options.mesh.meanWidthM * 0.5).toFixed(1)} 2.0 )
+            ( ${probeX.toFixed(2)} ${probeY.toFixed(2)} ${probeZ.toFixed(2)} )
         );
     }
 }
@@ -435,7 +536,14 @@ export function generateFieldU(options: OpenFoamCaseOptions): string {
     options.reach?.upstreamDischargeEstimateM3s ??
     25.0;
   const avgArea = Math.max(10.0, mesh.meanWidthM * 2.5);
-  const uInflow = upstreamDischargeM3s / avgArea;
+  const uMag = upstreamDischargeM3s / avgArea;
+  const firstCell = mesh.cells[0];
+  const lastCell = mesh.cells[mesh.cells.length - 1];
+  const dX = firstCell && lastCell ? lastCell.centerX - firstCell.centerX : 1.0;
+  const dY = firstCell && lastCell ? lastCell.centerY - firstCell.centerY : 0.0;
+  const dLen = Math.hypot(dX, dY);
+  const dirX = dLen > 1e-4 ? dX / dLen : 1.0;
+  const dirY = dLen > 1e-4 ? dY / dLen : 0.0;
 
   return `/*--------------------------------*- C++ -*----------------------------------*\\
 FoamFile
@@ -454,9 +562,10 @@ boundaryField
 {
     inlet
     {
-        type            flowRateInletVelocity;
-        volumetricFlowRate ${upstreamDischargeM3s.toFixed(2)};
-        value           uniform (${uInflow.toFixed(2)} 0 0);
+        type            variableHeightFlowRateInletVelocity;
+        alpha           alpha.water;
+        flowRate        ${upstreamDischargeM3s.toFixed(2)};
+        value           uniform (${(uMag * dirX).toFixed(3)} ${(uMag * dirY).toFixed(3)} 0);
     }
     outlet
     {
@@ -506,8 +615,10 @@ boundaryField
 {
     inlet
     {
-        type            fixedValue;
-        value           uniform 1;
+        type            variableHeightFlowRate;
+        lowerBound      0;
+        upperBound      1;
+        value           uniform 0.5;
     }
     outlet
     {
@@ -721,16 +832,15 @@ FoamFile
 surfaces
 (
     "structures.stl"
-    {
-        surfs
-        (
-            {
-                file "structures.stl";
-                includedAngle 150;
-            }
-        );
-    }
 );
+
+includedAngle   150;
+
+subsetFeatures
+{
+    nonManifoldEdges    no;
+    openEdges           yes;
+}
 `;
 }
 
@@ -863,10 +973,29 @@ export function generateStructuresStl(
   const oLng = mesh?.centerline[0]?.lng ?? (structures[0]?.coordinates[0]?.lng ?? 0);
   const cosLat = Math.cos((oLat * Math.PI) / 180.0);
 
-  const toLocal = (lat: number, lng: number): [number, number] => {
-    const x = (lng - oLng) * 111320.0 * cosLat;
-    const y = (lat - oLat) * 111320.0;
-    return [x, y];
+  const toLocal = (lat: number, lng: number): [number, number] =>
+    toLocalMeters(lat, lng, oLat, oLng, cosLat);
+
+  const deduplicateVertices = (pts: [number, number][]): [number, number][] => {
+    const out: [number, number][] = [];
+    for (const p of pts) {
+      if (out.length === 0) {
+        out.push(p);
+      } else {
+        const prev = out[out.length - 1];
+        if (Math.hypot(p[0] - prev[0], p[1] - prev[1]) > 1e-4) {
+          out.push(p);
+        }
+      }
+    }
+    if (out.length >= 2) {
+      const first = out[0];
+      const last = out[out.length - 1];
+      if (Math.hypot(first[0] - last[0], first[1] - last[1]) <= 1e-4) {
+        out.pop();
+      }
+    }
+    return out;
   };
 
   for (const s of structures) {
@@ -962,14 +1091,17 @@ export function generateStructuresStl(
       continue;
     }
 
-    // 2. ALL CLOSED SOLID CIVIL STRUCTURES (coords.length >= 3)
-    // Applies to all authentic civil structures: bridge piers, groynes/spur dikes, levees, weirs,
-    // gates, guide bank deflectors, rectangular blocks, and polygons.
-    // Generates a watertight 3D manifold with ear-clipped top/bottom caps and continuous perimeter walls.
+    // 2. CLOSED SOLID POLYGON STRUCTURES (polygons, rectangles, obstacles, solid closed manifolds)
     const coords = s.coordinates || [];
-    if (coords.length >= 3) {
-      let localPts: [number, number][] = coords.map((c) => toLocal(c.lat, c.lng));
+    const isClosedPolygonType =
+      s.type === 'polygon' ||
+      s.type === 'rectangle' ||
+      s.type === 'obstacle' ||
+      (s as any).isClosedSolid === true;
+    if (coords.length >= 3 && isClosedPolygonType) {
+      let localPts = deduplicateVertices(coords.map((c) => toLocal(c.lat, c.lng)));
       const nPts = localPts.length;
+      if (nPts < 3) continue;
 
       // Ensure strictly counter-clockwise winding so outward facet normals are correct
       let signedArea = 0;
@@ -1010,7 +1142,7 @@ export function generateStructuresStl(
         );
       }
 
-      // Side wall facets
+      // Side wall facets (outward normal nx = dy/len, ny = -dx/len matching CCW winding)
       for (let k = 0; k < nPts; k++) {
         const next = (k + 1) % nPts;
         const p1 = localPts[k];
@@ -1044,8 +1176,8 @@ export function generateStructuresStl(
       continue;
     }
 
-    // 3. 2-POINT LINE / SEGMENT EXTRUSION (e.g. single barrier segment)
-    if (coords.length === 2) {
+    // 3. 2+ POINT LINE / POLYLINE / WALL RIBBON EXTRUSION (correct CCW outward vertex winding)
+    if (coords.length >= 2) {
       const halfW = 0.5 * Math.max(
         1.0,
         (s as any).wallThicknessM ||
@@ -1061,42 +1193,45 @@ export function generateStructuresStl(
 
         const dx = x2 - x1;
         const dy = y2 - y1;
-        const len = Math.max(1e-4, Math.hypot(dx, dy));
-        const nx = (-dy / len) * halfW;
-        const ny = (dx / len) * halfW;
+        const len = Math.hypot(dx, dy);
+        if (len < 1e-4) continue;
+        const ux = dx / len;
+        const uy = dy / len;
+        const nx = -uy * halfW;
+        const ny = ux * halfW;
 
-        // 4 corners of volumetric horizontal prism
+        // 4 corners of volumetric horizontal prism: c1(L1), c2(R1), c3(R2), c4(L2)
         const c1: [number, number] = [x1 + nx, y1 + ny];
         const c2: [number, number] = [x1 - nx, y1 - ny];
         const c3: [number, number] = [x2 - nx, y2 - ny];
         const c4: [number, number] = [x2 + nx, y2 + ny];
 
-        // Top face (2 triangles)
+        // Top face (+Z normal: CCW from above)
         emitStlFacet(lines, 0, 0, 1, [c1[0], c1[1], zTop], [c2[0], c2[1], zTop], [c3[0], c3[1], zTop]);
         emitStlFacet(lines, 0, 0, 1, [c1[0], c1[1], zTop], [c3[0], c3[1], zTop], [c4[0], c4[1], zTop]);
 
-        // Bottom face (2 triangles)
+        // Bottom face (-Z normal: CCW from below)
         emitStlFacet(lines, 0, 0, -1, [c1[0], c1[1], zBase], [c4[0], c4[1], zBase], [c3[0], c3[1], zBase]);
         emitStlFacet(lines, 0, 0, -1, [c1[0], c1[1], zBase], [c3[0], c3[1], zBase], [c2[0], c2[1], zBase]);
 
-        // Left wall (c1 -> c4)
-        emitStlFacet(lines, nx / halfW, ny / halfW, 0, [c1[0], c1[1], zBase], [c4[0], c4[1], zBase], [c4[0], c4[1], zTop]);
-        emitStlFacet(lines, nx / halfW, ny / halfW, 0, [c1[0], c1[1], zBase], [c4[0], c4[1], zTop], [c1[0], c1[1], zTop]);
+        // Left wall (+nx, +ny outward: traverse c4 -> c1 along -u so (-u) x (+z) = (-uy, ux) = +n)
+        emitStlFacet(lines, -uy, ux, 0, [c4[0], c4[1], zBase], [c1[0], c1[1], zBase], [c1[0], c1[1], zTop]);
+        emitStlFacet(lines, -uy, ux, 0, [c4[0], c4[1], zBase], [c1[0], c1[1], zTop], [c4[0], c4[1], zTop]);
 
-        // Right wall (c3 -> c2)
-        emitStlFacet(lines, -nx / halfW, -ny / halfW, 0, [c3[0], c3[1], zBase], [c2[0], c2[1], zBase], [c2[0], c2[1], zTop]);
-        emitStlFacet(lines, -nx / halfW, -ny / halfW, 0, [c3[0], c3[1], zBase], [c2[0], c2[1], zTop], [c3[0], c3[1], zTop]);
+        // Right wall (-nx, -ny outward: traverse c2 -> c3 along +u so (+u) x (+z) = (+uy, -ux) = -n)
+        emitStlFacet(lines, uy, -ux, 0, [c2[0], c2[1], zBase], [c3[0], c3[1], zBase], [c3[0], c3[1], zTop]);
+        emitStlFacet(lines, uy, -ux, 0, [c2[0], c2[1], zBase], [c3[0], c3[1], zTop], [c2[0], c2[1], zTop]);
 
-        // Start cap (c2 -> c1)
+        // Start cap (-dx, -dy outward: traverse c1 -> c2 along -n so (-n) x (+z) = (-ux, -uy))
         if (i === 0) {
-          emitStlFacet(lines, -dx / len, -dy / len, 0, [c2[0], c2[1], zBase], [c1[0], c1[1], zBase], [c1[0], c1[1], zTop]);
-          emitStlFacet(lines, -dx / len, -dy / len, 0, [c2[0], c2[1], zBase], [c1[0], c1[1], zTop], [c2[0], c2[1], zTop]);
+          emitStlFacet(lines, -ux, -uy, 0, [c1[0], c1[1], zBase], [c2[0], c2[1], zBase], [c2[0], c2[1], zTop]);
+          emitStlFacet(lines, -ux, -uy, 0, [c1[0], c1[1], zBase], [c2[0], c2[1], zTop], [c1[0], c1[1], zTop]);
         }
 
-        // End cap (c4 -> c3)
+        // End cap (+dx, +dy outward: traverse c3 -> c4 along +n so (+n) x (+z) = (+ux, +uy))
         if (i === coords.length - 2) {
-          emitStlFacet(lines, dx / len, dy / len, 0, [c4[0], c4[1], zBase], [c3[0], c3[1], zBase], [c3[0], c3[1], zTop]);
-          emitStlFacet(lines, dx / len, dy / len, 0, [c4[0], c4[1], zBase], [c3[0], c3[1], zTop], [c4[0], c4[1], zTop]);
+          emitStlFacet(lines, ux, uy, 0, [c3[0], c3[1], zBase], [c4[0], c4[1], zBase], [c4[0], c4[1], zTop]);
+          emitStlFacet(lines, ux, uy, 0, [c3[0], c3[1], zBase], [c4[0], c4[1], zTop], [c3[0], c3[1], zTop]);
         }
       }
       continue;
@@ -1145,7 +1280,36 @@ export function generateStructuresStl(
 /**
  * Generates snappyHexMeshDict for CAD structure boundary layer refinement
  */
-export function generateSnappyHexMeshDict(): string {
+export function generateSnappyHexMeshDict(options?: OpenFoamCaseOptions): string {
+  let locX = 10.0;
+  let locY = 10.0;
+  let locZ = 2.0;
+
+  if (options) {
+    const b = computeOpenFoamDomainBounds(options);
+    const blockedSet = new Set<number>();
+    for (const s of options.structures || []) {
+      if (s.enabled && s.cellIndices) {
+        for (const id of s.cellIndices) blockedSet.add(id);
+      }
+    }
+    const midIdx = Math.floor(options.mesh.nx * 0.25) * options.mesh.ny + Math.floor(options.mesh.ny * 0.5);
+    const seedCell =
+      (!blockedSet.has(midIdx) && options.mesh.cells[midIdx]) ||
+      options.mesh.cells.find((c) => !blockedSet.has(c.id)) ||
+      options.mesh.cells[0];
+
+    if (seedCell) {
+      locX = seedCell.centerX;
+      locY = seedCell.centerY;
+      locZ = Math.min(b.maxZ - 0.25, seedCell.bedElevation + Math.max(0.5, 0.5 * (b.maxZ - seedCell.bedElevation)));
+    } else {
+      locX = b.minX + 0.2 * (b.maxX - b.minX);
+      locY = 0.5 * (b.minY + b.maxY);
+      locZ = 0.5 * (b.minZ + b.maxZ);
+    }
+  }
+
   return `/*--------------------------------*- C++ -*----------------------------------*\\
 FoamFile
 {
@@ -1158,6 +1322,8 @@ FoamFile
 castellatedMesh true;
 snap            true;
 addLayers       true;
+
+mergeTolerance  1e-6;
 
 geometry
 {
@@ -1205,7 +1371,8 @@ castellatedMeshControls
         }
     }
 
-    locationInMesh (10 10 2);
+    locationInMesh (${locX.toFixed(2)} ${locY.toFixed(2)} ${locZ.toFixed(2)});
+    allowFreeStandingZoneFaces true;
 }
 
 snapControls
@@ -1236,7 +1403,17 @@ meshQualityControls
     maxNonOrtho 65;
     maxBoundarySkewness 20;
     maxInternalSkewness 4;
-    maxConcave 75;
+    maxConcave 80;
+    minVol 1e-13;
+    minTetQuality 1e-15;
+    minArea -1;
+    minTwist 0.02;
+    minDeterminant 0.001;
+    minFaceWeight 0.02;
+    minVolRatio 0.01;
+    minTriangleTwist -1;
+    nSmoothScale 4;
+    errorReduction 0.75;
 }
 `;
 }
@@ -1245,13 +1422,16 @@ meshQualityControls
  * Populates a JSZip archive with full OpenFOAM 3D CFD case files
  */
 export function populateOpenFoamZip(zip: JSZip, options: OpenFoamCaseOptions): JSZip {
+  const b = computeOpenFoamDomainBounds(options);
+  const wseInit = options.downstreamStageM ?? (b.minZ + 1.5);
+
   // 1. system/
   const system = zip.folder('system')!;
   system.file('controlDict', generateControlDict(options));
   system.file('blockMeshDict', generateBlockMeshDict(options));
   system.file('fvSchemes', generateFvSchemes());
   system.file('fvSolution', generateFvSolution());
-  system.file('snappyHexMeshDict', generateSnappyHexMeshDict());
+  system.file('snappyHexMeshDict', generateSnappyHexMeshDict(options));
   system.file('surfaceFeaturesDict', generateSurfaceFeaturesDict());
   system.file(
     'setFieldsDict',
@@ -1272,7 +1452,7 @@ regions
 (
     boxToCell
     {
-        box ( -1000 -1000 -100 ) ( 50000 50000 ${(options.downstreamStageM || 102.0).toFixed(2)} );
+        box ( ${(b.minX - 10).toFixed(2)} ${(b.minY - 10).toFixed(2)} ${(b.minZ - 2).toFixed(2)} ) ( ${(b.maxX + 10).toFixed(2)} ${(b.maxY + 10).toFixed(2)} ${wseInit.toFixed(2)} );
         fieldValues
         (
             volScalarFieldValue alpha.water 1
@@ -1350,10 +1530,10 @@ echo "=========================================================="
 echo "[1/4] Generating 3D Structured Curvilinear Hex Mesh..."
 blockMesh
 
-if [ -f constant/triSurface/structures.stl ]; then
+if [ -f constant/triSurface/structures.stl ] && grep -q "facet normal" constant/triSurface/structures.stl; then
     echo "[2/4] Meshing Civil Structures (Piers, Spur Dikes, Weirs) with SnappyHexMesh..."
-    surfaceFeatures || true
-    snappyHexMesh -overwrite || true
+    surfaceFeatures
+    snappyHexMesh -overwrite
 fi
 
 echo "[3/4] Initializing Free-Surface Water Elevation..."
@@ -1446,18 +1626,18 @@ export function exportRiverToVtk3D(
 
   vtk += `\nPOINT_DATA ${numPoints}\n`;
 
-  // 3D Velocity Vector (Ux, Uy, Uz) with logarithmic vertical shear
+  // 3D Velocity Vector (Ux, Uy, Uz) with non-negative boundary-layer log law
   vtk += 'VECTORS velocity float\n';
   for (let k = 0; k < nz; k++) {
-    const sigma = Math.max(0.01, k / Math.max(1, nz - 1));
-    const logFactor = 1.0 + 0.25 * Math.log(sigma); // Near-bed shear reduction
+    const sigma = k / Math.max(1, nz - 1);
+    const logFactor = k === 0 ? 0.0 : Math.max(0.0, 1.0 + 0.18 * Math.log(Math.max(0.01, sigma)));
     for (let i = 0; i < nx; i++) {
       for (let j = 0; j < ny; j++) {
         const cIdx = i * ny + j;
         const isSolid = solidSet.has(cIdx);
         const ux = isSolid ? 0 : (hydro.u[cIdx] || 0) * logFactor;
         const uy = isSolid ? 0 : (hydro.v[cIdx] || 0) * logFactor;
-        const uz = isSolid ? 0 : 0.02 * Math.sin(sigma * Math.PI); // Small vertical recirculation
+        const uz = 0.0; // Depth-averaged hydrostatic projection has w = 0
         vtk += `${ux.toFixed(3)} ${uy.toFixed(3)} ${uz.toFixed(3)}\n`;
       }
     }

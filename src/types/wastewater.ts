@@ -5,6 +5,8 @@
  * hydraulics, lift station pumping, and real-world DEM elevation references.
  */
 
+import type { DynamicWaveSimulationResult } from '../utils/dynamicWaveSolver';
+
 export type WastewaterElementType =
   | 'manhole'
   | 'conduit'
@@ -203,6 +205,12 @@ export interface WastewaterNetwork {
   units: 'SI';
   /** SWMM Flow Routing solver engine */
   routingMethod?: 'DYNAMICWAVE' | 'KINEMATIC' | 'STEADY';
+  /** Design standard selector */
+  designStandard?: 'CPHEEO' | 'WEF_ASCE';
+  /** Wastewater influent BOD5 (mg/L) for Pomeroy H2S corrosion modeling (default 250 municipal, ~480 industrial) */
+  bod5MgL?: number;
+  /** Wastewater temperature (°C) for H2S biological kinetics (default 25°C) */
+  temperatureC?: number;
   manholes: WastewaterManhole[];
   conduits: WastewaterConduit[];
   wetWells: WastewaterWetWell[];
@@ -222,6 +230,9 @@ export interface HourlySewerSimulationPoint {
   maxCapacityUtilization: number;
   wetWellWaterLevelM: number;
   pumpOperatingState: 'ON' | 'OFF';
+  conduitFlows?: Record<string, number>;
+  conduitDepthRatios?: Record<string, number>;
+  manholeWaterElevs?: Record<string, number>;
 }
 
 export interface SewerConstraintDesignResult {
@@ -309,7 +320,9 @@ export interface WastewaterSimulationSummary {
   reverseSlopeConduitIds: string[];
   floodedManholeIds: string[];
   geyserRiskManholeIds?: string[];
-  dynamicWaveSimulationResult?: any;
+  designStandard?: 'CPHEEO' | 'WEF_ASCE';
+  demSource?: string;
+  dynamicWaveSimulationResult?: DynamicWaveSimulationResult;
 
   // Advanced SWMM & Sewer Suite Modules
   hourlySimulationPoints?: HourlySewerSimulationPoint[];

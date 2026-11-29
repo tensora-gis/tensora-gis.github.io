@@ -14,7 +14,7 @@
  * - Two-way EPANET standard (.inp) file import & export
  */
 
-import React, { useState, useCallback, useEffect } from 'react';
+import React, { useState, useCallback, useEffect, useMemo, useRef } from 'react';
 import {
   ActiveTool,
   MapThematicDisplay,
@@ -50,6 +50,8 @@ export const WaterDistributionModelling: React.FC = () => {
   const [network, setNetwork] = useState<WaterDistributionNetwork>(() =>
     createHighlandMunicipalNetwork()
   );
+  const networkRef = useRef(network);
+  networkRef.current = network;
 
   // Active Tool & Mode State
   const [activeTool, setActiveTool] = useState<ActiveTool>('select');
@@ -60,12 +62,20 @@ export const WaterDistributionModelling: React.FC = () => {
   const [isFlexTablesOpen, setIsFlexTablesOpen] = useState(false);
   const [isProfileOpen, setIsProfileOpen] = useState(false);
   const [isSummaryModalOpen, setIsSummaryModalOpen] = useState(false);
+  const [fitBoundsTrigger, setFitBoundsTrigger] = useState(0);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
   // Simulation State
   const [simulationSummary, setSimulationSummary] = useState<SimulationSummary | null>(null);
   const [isSimulating, setIsSimulating] = useState(false);
   const [isSamplingElevation, setIsSamplingElevation] = useState(false);
   const [epsHour, setEpsHour] = useState<number>(12);
+  const [epsScrubActive, setEpsScrubActive] = useState<boolean>(false);
+  const [transientScenario, setTransientScenario] = useState<'PUMP_TRIP' | 'VALVE_CLOSURE'>('PUMP_TRIP');
+  const [transientTimeSec, setTransientTimeSec] = useState<number>(2.0);
+  const simSummaryRef = useRef(simulationSummary);
+  simSummaryRef.current = simulationSummary;
+  const demReqGenRef = useRef(0);
 
   // Profile Route Selection
   const [profileRouteNodeIds, setProfileRouteNodeIds] = useState<string[]>([
@@ -79,62 +89,10 @@ export const WaterDistributionModelling: React.FC = () => {
     'T-1',
   ]);
 
-  // Run initial simulation on demo network mount
-  useEffect(() => {
-    try {
-      const { updatedNetwork, summary } = simulateWaterNetwork(network);
-      setNetwork(updatedNetwork);
-      setSimulationSummary(summary);
-    } catch (err) {
-      console.error('Initial water simulation error:', err);
-    }
-  }, []);
-
-  // Compute Hydraulics & Update Network State
-  const handleRunSimulation = useCallback(async () => {
-    setIsSimulating(true);
-    try {
-      const { updatedNetwork, summary } = simulateWaterNetwork(network);
-      setNetwork(updatedNetwork);
-      setSimulationSummary(summary);
-      setIsSummaryModalOpen(true);
-
-      if (selectedElement) {
-        const refreshed = [
-          ...updatedNetwork.junctions,
-          ...updatedNetwork.pipes,
-          ...updatedNetwork.pumps,
-          ...(updatedNetwork.valves || []),
-          ...updatedNetwork.reservoirs,
-          ...updatedNetwork.tanks,
-        ].find((el) => el.id === selectedElement.id);
-        if (refreshed) {
-          setSelectedElement(refreshed);
-        }
-      }
-    } catch (err) {
-      console.error('Hydraulic simulation error:', err);
-    } finally {
-      setIsSimulating(false);
-    }
-  }, [network, selectedElement]);
-
-  const handleExportExcel = useCallback(async () => {
-    if (!simulationSummary) return;
-    await downloadWaterHydraulicExcel(network, simulationSummary);
-  }, [network, simulationSummary]);
-
-  // Apply Darwin auto-designed pipe diameters to network
-  const handleApplyAutoDesign = useCallback(() => {
-    if (!simulationSummary?.autoDesignRecommendations?.length) return;
-    const optimized = applyWaterPipeOptimization(
-      network,
-      simulationSummary.autoDesignRecommendations
-    );
-    const { updatedNetwork, summary } = simulateWaterNetwork(optimized);
-    setNetwork(updatedNetwork);
-    setSimulationSummary(summary);
-    if (selectedElement) {
+  const syncSelection = useCallback(
+    (updatedNetwork: WaterDistributionNetwork, targetId?: string | null) => {
+      const lookupId = targetId ?? selectedElement?.id;
+      if (!lookupId) return;
       const refreshed = [
         ...updatedNetwork.junctions,
         ...updatedNetwork.pipes,
@@ -142,34 +100,198 @@ export const WaterDistributionModelling: React.FC = () => {
         ...(updatedNetwork.valves || []),
         ...updatedNetwork.reservoirs,
         ...updatedNetwork.tanks,
-      ].find((el) => el.id === selectedElement.id);
+      ].find((el) => el.id === lookupId);
       if (refreshed) {
         setSelectedElement(refreshed);
       }
+    },
+    [selectedElement?.id]
+  );
+
+  // Run initial simulation on demo network mount
+  useEffect(() => {
+    try {
+      const { updatedNetwork, summary } = simulateWaterNetwork(network, {
+        transientScenario,
+        closureOrTripTimeSec: transientTimeSec,
+      });
+      setNetwork(updatedNetwork);
+      setSimulationSummary(summary);
+      setFitBoundsTrigger((n) => n + 1);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Initial water simulation error');
     }
-  }, [network, simulationSummary, selectedElement]);
+  }, []);
+
+  // Compute Hydraulics & Update Network State
+  const handleRunSimulation = useCallback(
+    async (
+      overrideScenario?: 'PUMP_TRIP' | 'VALVE_CLOSURE',
+      overrideTimeSec?: number,
+      openModal: boolean = true
+    ) => {
+      const scen = overrideScenario ?? transientScenario;
+      const tSec = overrideTimeSec ?? transientTimeSec;
+      setIsSimulating(true);
+      setErrorBanner(null);
+      try {
+        const { updatedNetwork, summary } = simulateWaterNetwork(networkRef.current, {
+          transientScenario: scen,
+          closureOrTripTimeSec: tSec,
+        });
+        setNetwork(updatedNetwork);
+        setSimulationSummary(summary);
+        setEpsScrubActive(false);
+        syncSelection(updatedNetwork);
+        if (openModal) setIsSummaryModalOpen(true);
+      } catch (err) {
+        setErrorBanner(err instanceof Error ? err.message : 'Hydraulic simulation failed');
+      } finally {
+        setIsSimulating(false);
+      }
+    },
+    [transientScenario, transientTimeSec, syncSelection]
+  );
+
+  const handleRerunTransient = useCallback(
+    (scenario: 'PUMP_TRIP' | 'VALVE_CLOSURE', timeSec: number) => {
+      setTransientScenario(scenario);
+      setTransientTimeSec(timeSec);
+      void handleRunSimulation(scenario, timeSec, false);
+    },
+    [handleRunSimulation]
+  );
+
+  const handleExportExcel = useCallback(async () => {
+    if (!simulationSummary) return;
+    try {
+      await downloadWaterHydraulicExcel(network, simulationSummary);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Failed to export Excel workbook');
+    }
+  }, [network, simulationSummary]);
+
+  // Apply Darwin auto-designed pipe diameters to network
+  const handleApplyAutoDesign = useCallback(() => {
+    if (!simulationSummary?.autoDesignRecommendations?.length) return;
+    const optimized = applyWaterPipeOptimization(
+      networkRef.current,
+      simulationSummary.autoDesignRecommendations
+    );
+    const { updatedNetwork, summary } = simulateWaterNetwork(optimized, {
+      transientScenario,
+      closureOrTripTimeSec: transientTimeSec,
+    });
+    setNetwork(updatedNetwork);
+    setSimulationSummary(summary);
+    setEpsScrubActive(false);
+    syncSelection(updatedNetwork);
+  }, [simulationSummary, transientScenario, transientTimeSec, syncSelection]);
 
   // Bulk DEM Elevation Sampling
   const handleSampleAllElevations = useCallback(async () => {
+    const reqGen = ++demReqGenRef.current;
     setIsSamplingElevation(true);
+    setErrorBanner(null);
     try {
-      const res = await sampleAllNetworkElevations(network);
-      setNetwork(res.updatedNetwork);
-      // Auto re-run simulation with fresh real terrain elevations
-      const { updatedNetwork: simulated, summary } = simulateWaterNetwork(res.updatedNetwork);
+      const res = await sampleAllNetworkElevations(networkRef.current);
+      if (demReqGenRef.current !== reqGen) return;
+      const { updatedNetwork: simulated, summary } = simulateWaterNetwork(res.updatedNetwork, {
+        transientScenario,
+        closureOrTripTimeSec: transientTimeSec,
+      });
       setNetwork(simulated);
       setSimulationSummary(summary);
+      setEpsScrubActive(false);
+      syncSelection(simulated);
     } catch (err) {
-      console.error('DEM sampling error:', err);
+      setErrorBanner(err instanceof Error ? err.message : 'DEM sampling error');
     } finally {
       setIsSamplingElevation(false);
     }
-  }, [network]);
+  }, [transientScenario, transientTimeSec, syncSelection]);
+
+  const applyElementUpdate = useCallback(
+    (updates: NetworkElement[]) => {
+      if (updates.length === 0) return;
+      const prev = networkRef.current;
+      let next: WaterDistributionNetwork = {
+        ...prev,
+        junctions: [...prev.junctions],
+        pipes: [...prev.pipes],
+        pumps: [...prev.pumps],
+        valves: [...(prev.valves || [])],
+        reservoirs: [...prev.reservoirs],
+        tanks: [...prev.tanks],
+      };
+      const movedNodeIds = new Set<string>();
+
+      for (const updated of updates) {
+        if (updated.type === 'junction') {
+          const uj = updated as WaterJunction;
+          next.junctions = next.junctions.map((j) => (j.id === uj.id ? uj : j));
+          movedNodeIds.add(uj.id);
+        } else if (updated.type === 'pipe') {
+          next.pipes = next.pipes.map((p) => (p.id === updated.id ? (updated as WaterPipe) : p));
+        } else if (updated.type === 'pump') {
+          next.pumps = next.pumps.map((p) => (p.id === updated.id ? (updated as WaterPump) : p));
+        } else if (updated.type === 'tank') {
+          const ut = updated as WaterTank;
+          next.tanks = next.tanks.map((t) => (t.id === ut.id ? ut : t));
+          movedNodeIds.add(ut.id);
+        } else if (updated.type === 'reservoir') {
+          const ur = updated as WaterReservoir;
+          next.reservoirs = next.reservoirs.map((r) => (r.id === ur.id ? ur : r));
+          movedNodeIds.add(ur.id);
+        } else if (updated.type === 'valve') {
+          next.valves = (next.valves || []).map((v) =>
+            v.id === updated.id ? (updated as WaterValve) : v
+          );
+        }
+      }
+
+      if (movedNodeIds.size > 0) {
+        const allNodes = [...next.junctions, ...next.reservoirs, ...next.tanks];
+        next.pipes = next.pipes.map((p) => {
+          if (!movedNodeIds.has(p.startNodeId) && !movedNodeIds.has(p.endNodeId)) return p;
+          const startCoords = allNodes.find((n) => n.id === p.startNodeId);
+          const endCoords = allNodes.find((n) => n.id === p.endNodeId);
+          if (startCoords && endCoords) {
+            const newLen = Math.round(
+              calculateGeodesicDistanceM(startCoords.lat, startCoords.lng, endCoords.lat, endCoords.lng)
+            );
+            return { ...p, length: Math.max(5, newLen) };
+          }
+          return p;
+        });
+      }
+
+      if (simSummaryRef.current && next.reservoirs.length + next.tanks.length > 0) {
+        const { updatedNetwork, summary } = simulateWaterNetwork(next, {
+          transientScenario,
+          closureOrTripTimeSec: transientTimeSec,
+        });
+        setNetwork(updatedNetwork);
+        setSimulationSummary(summary);
+        syncSelection(updatedNetwork, updates[0].id);
+      } else {
+        setNetwork(next);
+        if (updates.length === 1) setSelectedElement(updates[0]);
+      }
+    },
+    [transientScenario, transientTimeSec, syncSelection]
+  );
+
+  const handleUpdateElement = useCallback(
+    (updated: NetworkElement) => applyElementUpdate([updated]),
+    [applyElementUpdate]
+  );
 
   // Element CRUD Operations
   const handleAddJunction = useCallback(
     async (lat: number, lng: number) => {
-      const newId = getNextId('J-', network.junctions.map((j) => j.id));
+      const cur = networkRef.current;
+      const newId = getNextId('J-', cur.junctions.map((j) => j.id));
       const newJunction: WaterJunction = {
         id: newId,
         label: `Junction ${newId}`,
@@ -177,495 +299,347 @@ export const WaterDistributionModelling: React.FC = () => {
         lat,
         lng,
         elevation: 170.0,
-        baseDemand: 5.0,
+        baseDemand: 0,
       };
 
-      // Add immediately with temporary elevation
-      const updated = {
-        ...network,
-        junctions: [...network.junctions, newJunction],
-      };
-      setNetwork(updated);
+      const next = { ...cur, junctions: [...cur.junctions, newJunction] };
+      setNetwork(next);
       setSelectedElement(newJunction);
 
-      // Asynchronously fetch real ground elevation from DEM
       try {
         const elev = await sampleGroundElevation(lat, lng);
         if (elev !== null) {
+          const rounded = Math.round(elev * 10) / 10;
           setNetwork((prev) => ({
             ...prev,
-            junctions: prev.junctions.map((j) =>
-              j.id === newId ? { ...j, elevation: Math.round(elev * 10) / 10 } : j
-            ),
+            junctions: prev.junctions.map((j) => (j.id === newId ? { ...j, elevation: rounded } : j)),
           }));
         }
       } catch (err) {
         console.error('Failed to sample elevation for new junction:', err);
       }
     },
-    [network]
+    []
   );
 
-  const handleAddPipe = useCallback(
-    (startNodeId: string, endNodeId: string) => {
-      // Find start and end nodes to compute real geodesic ground distance
-      const allNodes = [
-        ...network.junctions,
-        ...network.reservoirs,
-        ...network.tanks,
-      ];
-      const start = allNodes.find((n) => n.id === startNodeId);
-      const end = allNodes.find((n) => n.id === endNodeId);
+  const handleAddPipe = useCallback((startNodeId: string, endNodeId: string) => {
+    const cur = networkRef.current;
+    const allNodes = [...cur.junctions, ...cur.reservoirs, ...cur.tanks];
+    const start = allNodes.find((n) => n.id === startNodeId);
+    const end = allNodes.find((n) => n.id === endNodeId);
+    const length = start && end ? calculateGeodesicDistanceM(start.lat, start.lng, end.lat, end.lng) : 150;
 
-      let length = 150;
-      if (start && end) {
-        length = calculateGeodesicDistanceM(start.lat, start.lng, end.lat, end.lng);
-      }
+    const newId = getNextId('P-', cur.pipes.map((p) => p.id));
+    const newPipe: WaterPipe = {
+      id: newId,
+      label: `Pipe ${newId}`,
+      type: 'pipe',
+      startNodeId,
+      endNodeId,
+      length: Math.max(10, length),
+      diameter: 150,
+      roughness: 130,
+      minorLossCoeff: 0.2,
+      status: 'OPEN',
+    };
 
-      const newId = getNextId('P-', network.pipes.map((p) => p.id));
-      const newPipe: WaterPipe = {
-        id: newId,
-        label: `Pipe ${newId}`,
-        type: 'pipe',
-        startNodeId,
-        endNodeId,
-        length: Math.max(10, length),
-        diameter: 150,
-        roughness: 130,
-        minorLossCoeff: 0.2,
-        status: 'OPEN',
-      };
+    const next = { ...cur, pipes: [...cur.pipes, newPipe] };
+    setNetwork(next);
+    setSelectedElement(newPipe);
+  }, []);
 
-      setNetwork((prev) => ({
-        ...prev,
-        pipes: [...prev.pipes, newPipe],
-      }));
-      setSelectedElement(newPipe);
-    },
-    [network]
-  );
+  const handleAddReservoir = useCallback(async (lat: number, lng: number) => {
+    const cur = networkRef.current;
+    const newId = getNextId('R-', cur.reservoirs.map((r) => r.id));
+    const newRes: WaterReservoir = {
+      id: newId,
+      label: `Reservoir ${newId}`,
+      type: 'reservoir',
+      lat,
+      lng,
+      elevation: 160.0,
+      totalHead: 175.0,
+    };
 
-  const handleAddReservoir = useCallback(
-    async (lat: number, lng: number) => {
-      const newId = getNextId('R-', network.reservoirs.map((r) => r.id));
-      const newRes: WaterReservoir = {
-        id: newId,
-        label: `Reservoir ${newId}`,
-        type: 'reservoir',
-        lat,
-        lng,
-        elevation: 160.0,
-        totalHead: 175.0,
-      };
+    setNetwork({ ...cur, reservoirs: [...cur.reservoirs, newRes] });
+    setSelectedElement(newRes);
 
-      setNetwork((prev) => ({
-        ...prev,
-        reservoirs: [...prev.reservoirs, newRes],
-      }));
-      setSelectedElement(newRes);
-
-      try {
-        const elev = await sampleGroundElevation(lat, lng);
-        if (elev !== null) {
-          const rounded = Math.round(elev * 10) / 10;
-          setNetwork((prev) => ({
-            ...prev,
-            reservoirs: prev.reservoirs.map((r) =>
-              r.id === newId
-                ? { ...r, elevation: rounded, totalHead: Math.round((rounded + 15) * 10) / 10 }
-                : r
-            ),
-          }));
-        }
-      } catch (err) {
-        console.error('Error sampling reservoir elevation:', err);
-      }
-    },
-    [network]
-  );
-
-  const handleAddTank = useCallback(
-    async (lat: number, lng: number) => {
-      const newId = getNextId('T-', network.tanks.map((t) => t.id));
-      const newTank: WaterTank = {
-        id: newId,
-        label: `Tank ${newId}`,
-        type: 'tank',
-        lat,
-        lng,
-        elevation: 180.0,
-        initialLevel: 4.0,
-        minLevel: 1.0,
-        maxLevel: 6.0,
-        diameter: 10.0,
-      };
-
-      setNetwork((prev) => ({
-        ...prev,
-        tanks: [...prev.tanks, newTank],
-      }));
-      setSelectedElement(newTank);
-
-      try {
-        const elev = await sampleGroundElevation(lat, lng);
-        if (elev !== null) {
-          setNetwork((prev) => ({
-            ...prev,
-            tanks: prev.tanks.map((t) =>
-              t.id === newId ? { ...t, elevation: Math.round(elev * 10) / 10 } : t
-            ),
-          }));
-        }
-      } catch (err) {
-        console.error('Error sampling tank elevation:', err);
-      }
-    },
-    [network]
-  );
-
-  const handleAddPump = useCallback(
-    (startNodeId: string, endNodeId: string) => {
-      const newId = getNextId('PMP-', network.pumps.map((p) => p.id));
-      const newPump: WaterPump = {
-        id: newId,
-        label: `Booster Pump ${newId}`,
-        type: 'pump',
-        startNodeId,
-        endNodeId,
-        status: 'OPEN',
-        curveType: '1-POINT',
-        designFlow: 50.0,
-        designHead: 40.0,
-        shutoffHead: 53.0,
-        maxFlow: 100.0,
-        powerKw: 30.0,
-        speed: 1.0,
-      };
-
-      setNetwork((prev) => ({
-        ...prev,
-        pumps: [...prev.pumps, newPump],
-      }));
-      setSelectedElement(newPump);
-    },
-    [network]
-  );
-
-  const handleAddPumpOnGround = useCallback(
-    async (lat: number, lng: number) => {
-      // Create suction junction and discharge junction ~85 meters apart to avoid overlapping
-      const deltaLat = 0.00075;
-      const inId = getNextId('J-', network.junctions.map((j) => j.id));
-      const outId = getNextId('J-', [...network.junctions.map((j) => j.id), inId]);
-      const pumpId = getNextId('PMP-', network.pumps.map((p) => p.id));
-
-      const jIn: WaterJunction = {
-        id: inId,
-        label: `Suction ${inId}`,
-        type: 'junction',
-        lat: lat - deltaLat,
-        lng,
-        elevation: 170.0,
-        baseDemand: 0,
-      };
-
-      const jOut: WaterJunction = {
-        id: outId,
-        label: `Discharge ${outId}`,
-        type: 'junction',
-        lat: lat + deltaLat,
-        lng,
-        elevation: 170.0,
-        baseDemand: 10.0,
-      };
-
-      const newPump: WaterPump = {
-        id: pumpId,
-        label: `Booster Pump ${pumpId}`,
-        type: 'pump',
-        startNodeId: inId,
-        endNodeId: outId,
-        status: 'OPEN',
-        curveType: '1-POINT',
-        designFlow: 50.0,
-        designHead: 40.0,
-        shutoffHead: 53.0,
-        maxFlow: 100.0,
-        powerKw: 30.0,
-        speed: 1.0,
-      };
-
-      setNetwork((prev) => ({
-        ...prev,
-        junctions: [...prev.junctions, jIn, jOut],
-        pumps: [...prev.pumps, newPump],
-      }));
-      setSelectedElement(newPump);
-
-      try {
-        const elev = await sampleGroundElevation(lat, lng);
-        if (elev !== null) {
-          const rounded = Math.round(elev * 10) / 10;
-          setNetwork((prev) => ({
-            ...prev,
-            junctions: prev.junctions.map((j) =>
-              j.id === inId || j.id === outId ? { ...j, elevation: rounded } : j
-            ),
-          }));
-        }
-      } catch (err) {
-        console.error('Error sampling ground elevation for pump station:', err);
-      }
-    },
-    [network]
-  );
-
-  const handleAddValve = useCallback(
-    (startNodeId: string, endNodeId: string) => {
-      const newId = getNextId('VLV-', (network.valves || []).map((v) => v.id));
-      const newValve: WaterValve = {
-        id: newId,
-        label: `PRV ${newId}`,
-        type: 'valve',
-        startNodeId,
-        endNodeId,
-        valveType: 'PRV',
-        setting: 30.0,
-        diameter: 150,
-        status: 'ACTIVE',
-      };
-
-      setNetwork((prev) => ({
-        ...prev,
-        valves: [...(prev.valves || []), newValve],
-      }));
-      setSelectedElement(newValve);
-    },
-    [network]
-  );
-
-  const handleAddValveOnGround = useCallback(
-    async (lat: number, lng: number) => {
-      const deltaLat = 0.00075;
-      const inId = getNextId('J-', network.junctions.map((j) => j.id));
-      const outId = getNextId('J-', [...network.junctions.map((j) => j.id), inId]);
-      const valveId = getNextId('VLV-', (network.valves || []).map((v) => v.id));
-
-      const jIn: WaterJunction = {
-        id: inId,
-        label: `Inlet ${inId}`,
-        type: 'junction',
-        lat: lat - deltaLat,
-        lng,
-        elevation: 170.0,
-        baseDemand: 0,
-      };
-
-      const jOut: WaterJunction = {
-        id: outId,
-        label: `Regulated ${outId}`,
-        type: 'junction',
-        lat: lat + deltaLat,
-        lng,
-        elevation: 170.0,
-        baseDemand: 5.0,
-      };
-
-      const newValve: WaterValve = {
-        id: valveId,
-        label: `Pressure Reducing Valve ${valveId}`,
-        type: 'valve',
-        startNodeId: inId,
-        endNodeId: outId,
-        valveType: 'PRV',
-        setting: 25.0,
-        diameter: 150,
-        status: 'ACTIVE',
-      };
-
-      setNetwork((prev) => ({
-        ...prev,
-        junctions: [...prev.junctions, jIn, jOut],
-        valves: [...(prev.valves || []), newValve],
-      }));
-      setSelectedElement(newValve);
-
-      try {
-        const elev = await sampleGroundElevation(lat, lng);
-        if (elev !== null) {
-          const rounded = Math.round(elev * 10) / 10;
-          setNetwork((prev) => ({
-            ...prev,
-            junctions: prev.junctions.map((j) =>
-              j.id === inId || j.id === outId ? { ...j, elevation: rounded } : j
-            ),
-          }));
-        }
-      } catch (err) {
-        console.error('Error sampling ground elevation for valve station:', err);
-      }
-    },
-    [network]
-  );
-
-  const handleUpdateElement = useCallback((updated: NetworkElement) => {
-    setNetwork((prev) => {
-      let next = prev;
-      if (updated.type === 'junction') {
-        const uj = updated as WaterJunction;
-        next = {
+    try {
+      const elev = await sampleGroundElevation(lat, lng);
+      if (elev !== null) {
+        const rounded = Math.round(elev * 10) / 10;
+        setNetwork((prev) => ({
           ...prev,
-          junctions: prev.junctions.map((j) => (j.id === updated.id ? uj : j)),
-          pipes: prev.pipes.map((p) => {
-            if (p.startNodeId === updated.id || p.endNodeId === updated.id) {
-              const startCoords = p.startNodeId === updated.id ? uj : prev.junctions.find((j) => j.id === p.startNodeId) || prev.reservoirs.find((r) => r.id === p.startNodeId) || prev.tanks.find((t) => t.id === p.startNodeId);
-              const endCoords = p.endNodeId === updated.id ? uj : prev.junctions.find((j) => j.id === p.endNodeId) || prev.reservoirs.find((r) => r.id === p.endNodeId) || prev.tanks.find((t) => t.id === p.endNodeId);
-              if (startCoords && endCoords) {
-                const newLen = Math.round(calculateGeodesicDistanceM(startCoords.lat, startCoords.lng, endCoords.lat, endCoords.lng));
-                return { ...p, length: Math.max(5, newLen) };
-              }
-            }
-            return p;
+          reservoirs: prev.reservoirs.map((r) => {
+            if (r.id !== newId) return r;
+            const offset = r.totalHead - r.elevation;
+            return { ...r, elevation: rounded, totalHead: Math.round((rounded + offset) * 10) / 10 };
           }),
-        };
-      } else if (updated.type === 'pipe') {
-        next = {
-          ...prev,
-          pipes: prev.pipes.map((p) => (p.id === updated.id ? (updated as WaterPipe) : p)),
-        };
-      } else if (updated.type === 'pump') {
-        next = {
-          ...prev,
-          pumps: prev.pumps.map((p) => (p.id === updated.id ? (updated as WaterPump) : p)),
-        };
-      } else if (updated.type === 'tank') {
-        const ut = updated as WaterTank;
-        next = {
-          ...prev,
-          tanks: prev.tanks.map((t) => (t.id === updated.id ? ut : t)),
-          pipes: prev.pipes.map((p) => {
-            if (p.startNodeId === updated.id || p.endNodeId === updated.id) {
-              const startCoords = p.startNodeId === updated.id ? ut : prev.junctions.find((j) => j.id === p.startNodeId) || prev.reservoirs.find((r) => r.id === p.startNodeId) || prev.tanks.find((t) => t.id === p.startNodeId);
-              const endCoords = p.endNodeId === updated.id ? ut : prev.junctions.find((j) => j.id === p.endNodeId) || prev.reservoirs.find((r) => r.id === p.endNodeId) || prev.tanks.find((t) => t.id === p.endNodeId);
-              if (startCoords && endCoords) {
-                const newLen = Math.round(calculateGeodesicDistanceM(startCoords.lat, startCoords.lng, endCoords.lat, endCoords.lng));
-                return { ...p, length: Math.max(5, newLen) };
-              }
-            }
-            return p;
-          }),
-        };
-      } else if (updated.type === 'reservoir') {
-        const ur = updated as WaterReservoir;
-        next = {
-          ...prev,
-          reservoirs: prev.reservoirs.map((r) => (r.id === updated.id ? ur : r)),
-          pipes: prev.pipes.map((p) => {
-            if (p.startNodeId === updated.id || p.endNodeId === updated.id) {
-              const startCoords = p.startNodeId === updated.id ? ur : prev.junctions.find((j) => j.id === p.startNodeId) || prev.reservoirs.find((r) => r.id === p.startNodeId) || prev.tanks.find((t) => t.id === p.startNodeId);
-              const endCoords = p.endNodeId === updated.id ? ur : prev.junctions.find((j) => j.id === p.endNodeId) || prev.reservoirs.find((r) => r.id === p.endNodeId) || prev.tanks.find((t) => t.id === p.endNodeId);
-              if (startCoords && endCoords) {
-                const newLen = Math.round(calculateGeodesicDistanceM(startCoords.lat, startCoords.lng, endCoords.lat, endCoords.lng));
-                return { ...p, length: Math.max(5, newLen) };
-              }
-            }
-            return p;
-          }),
-        };
-      } else if (updated.type === 'valve') {
-        next = {
-          ...prev,
-          valves: (prev.valves || []).map((v) =>
-            v.id === updated.id ? (updated as WaterValve) : v
-          ),
-        };
+        }));
       }
-
-      if (simulationSummary) {
-        const { updatedNetwork, summary } = simulateWaterNetwork(next);
-        queueMicrotask(() => {
-          setSimulationSummary(summary);
-          const updatedSelected = [
-            ...updatedNetwork.junctions,
-            ...updatedNetwork.pipes,
-            ...updatedNetwork.pumps,
-            ...(updatedNetwork.valves || []),
-            ...updatedNetwork.reservoirs,
-            ...updatedNetwork.tanks,
-          ].find((el) => el.id === updated.id);
-          if (updatedSelected) {
-            setSelectedElement(updatedSelected);
-          }
-        });
-        return updatedNetwork;
-      }
-
-      return next;
-    });
-
-    if (!simulationSummary) {
-      setSelectedElement(updated);
+    } catch (err) {
+      console.error('Error sampling reservoir elevation:', err);
     }
-  }, [simulationSummary]);
+  }, []);
+
+  const handleAddTank = useCallback(async (lat: number, lng: number) => {
+    const cur = networkRef.current;
+    const newId = getNextId('T-', cur.tanks.map((t) => t.id));
+    const newTank: WaterTank = {
+      id: newId,
+      label: `Tank ${newId}`,
+      type: 'tank',
+      lat,
+      lng,
+      elevation: 180.0,
+      initialLevel: 4.0,
+      minLevel: 1.0,
+      maxLevel: 6.0,
+      diameter: 10.0,
+    };
+
+    setNetwork({ ...cur, tanks: [...cur.tanks, newTank] });
+    setSelectedElement(newTank);
+
+    try {
+      const elev = await sampleGroundElevation(lat, lng);
+      if (elev !== null) {
+        const rounded = Math.round(elev * 10) / 10;
+        setNetwork((prev) => ({
+          ...prev,
+          tanks: prev.tanks.map((t) => (t.id === newId ? { ...t, elevation: rounded } : t)),
+        }));
+      }
+    } catch (err) {
+      console.error('Error sampling tank elevation:', err);
+    }
+  }, []);
+
+  const handleAddPump = useCallback((startNodeId: string, endNodeId: string) => {
+    const cur = networkRef.current;
+    const newId = getNextId('PMP-', cur.pumps.map((p) => p.id));
+    const newPump: WaterPump = {
+      id: newId,
+      label: `Booster Pump ${newId}`,
+      type: 'pump',
+      startNodeId,
+      endNodeId,
+      status: 'OPEN',
+      curveType: '1-POINT',
+      designFlow: 50.0,
+      designHead: 40.0,
+      shutoffHead: 53.0,
+      maxFlow: 100.0,
+      powerKw: 30.0,
+      speed: 1.0,
+    };
+
+    setNetwork({ ...cur, pumps: [...cur.pumps, newPump] });
+    setSelectedElement(newPump);
+  }, []);
+
+  const handleAddPumpOnGround = useCallback(async (lat: number, lng: number) => {
+    const cur = networkRef.current;
+    const deltaLat = 0.00075;
+    const inId = getNextId('J-', cur.junctions.map((j) => j.id));
+    const outId = getNextId('J-', [...cur.junctions.map((j) => j.id), inId]);
+    const pumpId = getNextId('PMP-', cur.pumps.map((p) => p.id));
+
+    const jIn: WaterJunction = {
+      id: inId,
+      label: `Suction ${inId}`,
+      type: 'junction',
+      lat: lat - deltaLat,
+      lng,
+      elevation: 170.0,
+      baseDemand: 0,
+    };
+
+    const jOut: WaterJunction = {
+      id: outId,
+      label: `Discharge ${outId}`,
+      type: 'junction',
+      lat: lat + deltaLat,
+      lng,
+      elevation: 170.0,
+      baseDemand: 0,
+    };
+
+    const newPump: WaterPump = {
+      id: pumpId,
+      label: `Booster Pump ${pumpId}`,
+      type: 'pump',
+      startNodeId: inId,
+      endNodeId: outId,
+      status: 'OPEN',
+      curveType: '1-POINT',
+      designFlow: 50.0,
+      designHead: 40.0,
+      shutoffHead: 53.0,
+      maxFlow: 100.0,
+      powerKw: 30.0,
+      speed: 1.0,
+    };
+
+    setNetwork({
+      ...cur,
+      junctions: [...cur.junctions, jIn, jOut],
+      pumps: [...cur.pumps, newPump],
+    });
+    setSelectedElement(newPump);
+
+    try {
+      const elev = await sampleGroundElevation(lat, lng);
+      if (elev !== null) {
+        const rounded = Math.round(elev * 10) / 10;
+        setNetwork((prev) => ({
+          ...prev,
+          junctions: prev.junctions.map((j) =>
+            j.id === inId || j.id === outId ? { ...j, elevation: rounded } : j
+          ),
+        }));
+      }
+    } catch (err) {
+      console.error('Error sampling ground elevation for pump station:', err);
+    }
+  }, []);
+
+  const handleAddValve = useCallback((startNodeId: string, endNodeId: string) => {
+    const cur = networkRef.current;
+    const newId = getNextId('VLV-', (cur.valves || []).map((v) => v.id));
+    const newValve: WaterValve = {
+      id: newId,
+      label: `PRV ${newId}`,
+      type: 'valve',
+      startNodeId,
+      endNodeId,
+      valveType: 'PRV',
+      setting: 30.0,
+      diameter: 150,
+      status: 'ACTIVE',
+    };
+
+    setNetwork({ ...cur, valves: [...(cur.valves || []), newValve] });
+    setSelectedElement(newValve);
+  }, []);
+
+  const handleAddValveOnGround = useCallback(async (lat: number, lng: number) => {
+    const cur = networkRef.current;
+    const deltaLat = 0.00075;
+    const inId = getNextId('J-', cur.junctions.map((j) => j.id));
+    const outId = getNextId('J-', [...cur.junctions.map((j) => j.id), inId]);
+    const valveId = getNextId('VLV-', (cur.valves || []).map((v) => v.id));
+
+    const jIn: WaterJunction = {
+      id: inId,
+      label: `Inlet ${inId}`,
+      type: 'junction',
+      lat: lat - deltaLat,
+      lng,
+      elevation: 170.0,
+      baseDemand: 0,
+    };
+
+    const jOut: WaterJunction = {
+      id: outId,
+      label: `Regulated ${outId}`,
+      type: 'junction',
+      lat: lat + deltaLat,
+      lng,
+      elevation: 170.0,
+      baseDemand: 0,
+    };
+
+    const newValve: WaterValve = {
+      id: valveId,
+      label: `Pressure Reducing Valve ${valveId}`,
+      type: 'valve',
+      startNodeId: inId,
+      endNodeId: outId,
+      valveType: 'PRV',
+      setting: 25.0,
+      diameter: 150,
+      status: 'ACTIVE',
+    };
+
+    setNetwork({
+      ...cur,
+      junctions: [...cur.junctions, jIn, jOut],
+      valves: [...(cur.valves || []), newValve],
+    });
+    setSelectedElement(newValve);
+
+    try {
+      const elev = await sampleGroundElevation(lat, lng);
+      if (elev !== null) {
+        const rounded = Math.round(elev * 10) / 10;
+        setNetwork((prev) => ({
+          ...prev,
+          junctions: prev.junctions.map((j) =>
+            j.id === inId || j.id === outId ? { ...j, elevation: rounded } : j
+          ),
+        }));
+      }
+    } catch (err) {
+      console.error('Error sampling ground elevation for valve station:', err);
+    }
+  }, []);
 
   const handleDeleteElement = useCallback(
     (id: string, type: NetworkElement['type']) => {
-      setNetwork((prev) => {
-        let next: WaterDistributionNetwork = prev;
-        if (type === 'junction') {
-          next = {
-            ...prev,
-            junctions: prev.junctions.filter((j) => j.id !== id),
-            pipes: prev.pipes.filter((p) => p.startNodeId !== id && p.endNodeId !== id),
-            pumps: prev.pumps.filter((p) => p.startNodeId !== id && p.endNodeId !== id),
-            valves: (prev.valves || []).filter((v) => v.startNodeId !== id && v.endNodeId !== id),
-          };
-        } else if (type === 'pipe') {
-          next = { ...prev, pipes: prev.pipes.filter((p) => p.id !== id) };
-        } else if (type === 'pump') {
-          next = { ...prev, pumps: prev.pumps.filter((p) => p.id !== id) };
-        } else if (type === 'valve') {
-          next = { ...prev, valves: (prev.valves || []).filter((v) => v.id !== id) };
-        } else if (type === 'tank') {
-          next = {
-            ...prev,
-            tanks: prev.tanks.filter((t) => t.id !== id),
-            pipes: prev.pipes.filter((p) => p.startNodeId !== id && p.endNodeId !== id),
-            pumps: prev.pumps.filter((p) => p.startNodeId !== id && p.endNodeId !== id),
-            valves: (prev.valves || []).filter((v) => v.startNodeId !== id && v.endNodeId !== id),
-          };
-        } else if (type === 'reservoir') {
-          next = {
-            ...prev,
-            reservoirs: prev.reservoirs.filter((r) => r.id !== id),
-            pipes: prev.pipes.filter((p) => p.startNodeId !== id && p.endNodeId !== id),
-            pumps: prev.pumps.filter((p) => p.startNodeId !== id && p.endNodeId !== id),
-            valves: (prev.valves || []).filter((v) => v.startNodeId !== id && v.endNodeId !== id),
-          };
-        }
+      const prev = networkRef.current;
+      let next: WaterDistributionNetwork = prev;
+      if (type === 'junction') {
+        next = {
+          ...prev,
+          junctions: prev.junctions.filter((j) => j.id !== id),
+          pipes: prev.pipes.filter((p) => p.startNodeId !== id && p.endNodeId !== id),
+          pumps: prev.pumps.filter((p) => p.startNodeId !== id && p.endNodeId !== id),
+          valves: (prev.valves || []).filter((v) => v.startNodeId !== id && v.endNodeId !== id),
+        };
+      } else if (type === 'pipe') {
+        next = { ...prev, pipes: prev.pipes.filter((p) => p.id !== id) };
+      } else if (type === 'pump') {
+        next = { ...prev, pumps: prev.pumps.filter((p) => p.id !== id) };
+      } else if (type === 'valve') {
+        next = { ...prev, valves: (prev.valves || []).filter((v) => v.id !== id) };
+      } else if (type === 'tank') {
+        next = {
+          ...prev,
+          tanks: prev.tanks.filter((t) => t.id !== id),
+          pipes: prev.pipes.filter((p) => p.startNodeId !== id && p.endNodeId !== id),
+          pumps: prev.pumps.filter((p) => p.startNodeId !== id && p.endNodeId !== id),
+          valves: (prev.valves || []).filter((v) => v.startNodeId !== id && v.endNodeId !== id),
+        };
+      } else if (type === 'reservoir') {
+        next = {
+          ...prev,
+          reservoirs: prev.reservoirs.filter((r) => r.id !== id),
+          pipes: prev.pipes.filter((p) => p.startNodeId !== id && p.endNodeId !== id),
+          pumps: prev.pumps.filter((p) => p.startNodeId !== id && p.endNodeId !== id),
+          valves: (prev.valves || []).filter((v) => v.startNodeId !== id && v.endNodeId !== id),
+        };
+      }
 
-        const totalNodes = next.junctions.length + next.reservoirs.length + next.tanks.length;
-        if (totalNodes > 0 && simulationSummary) {
-          const { updatedNetwork, summary } = simulateWaterNetwork(next);
-          queueMicrotask(() => {
-            setSimulationSummary(summary);
-          });
-          return updatedNetwork;
-        } else if (totalNodes === 0) {
-          queueMicrotask(() => {
-            setSimulationSummary(null);
-          });
-        }
-        return next;
-      });
+      const hasSources = next.reservoirs.length + next.tanks.length > 0;
+      if (hasSources && simSummaryRef.current) {
+        const { updatedNetwork, summary } = simulateWaterNetwork(next, {
+          transientScenario,
+          closureOrTripTimeSec: transientTimeSec,
+        });
+        setNetwork(updatedNetwork);
+        setSimulationSummary(summary);
+      } else {
+        setNetwork(next);
+        if (!hasSources) setSimulationSummary(null);
+      }
 
-      setProfileRouteNodeIds((prev) => prev.filter((nodeId) => nodeId !== id));
-
+      setProfileRouteNodeIds((prevIds) => prevIds.filter((nodeId) => nodeId !== id));
       if (selectedElement?.id === id) {
         setSelectedElement(null);
       }
     },
-    [selectedElement, simulationSummary]
+    [selectedElement, transientScenario, transientTimeSec]
   );
 
   // EPANET INP Export
@@ -693,33 +667,61 @@ export const WaterDistributionModelling: React.FC = () => {
       const file = e.target.files?.[0];
       if (!file) return;
       e.target.value = '';
+      setErrorBanner(null);
 
       try {
         const text = await file.text();
         const parsed = parseEpanetInp(text, file.name);
-        setNetwork(parsed);
-        // Automatically compute simulation on imported model
-        const { updatedNetwork, summary } = simulateWaterNetwork(parsed);
+        if (parsed.junctions.length + parsed.reservoirs.length + parsed.tanks.length === 0) {
+          throw new Error(`Parsed 0 nodes from "${file.name}". Check [JUNCTIONS]/[RESERVOIRS] sections.`);
+        }
+        const { updatedNetwork, summary } = simulateWaterNetwork(parsed, {
+          transientScenario,
+          closureOrTripTimeSec: transientTimeSec,
+        });
         setNetwork(updatedNetwork);
         setSimulationSummary(summary);
+        setSelectedElement(null);
+        setEpsScrubActive(false);
+        setFitBoundsTrigger((n) => n + 1);
       } catch (err) {
-        console.error('Error importing INP file:', err);
+        setErrorBanner(err instanceof Error ? err.message : 'Error importing EPANET .INP file');
       }
     },
-    []
+    [transientScenario, transientTimeSec]
   );
 
   // Load Demo Model
   const handleLoadDemo = useCallback(() => {
+    setErrorBanner(null);
     const demo = createHighlandMunicipalNetwork();
-    const { updatedNetwork, summary } = simulateWaterNetwork(demo);
+    const { updatedNetwork, summary } = simulateWaterNetwork(demo, {
+      transientScenario,
+      closureOrTripTimeSec: transientTimeSec,
+    });
     setNetwork(updatedNetwork);
     setSimulationSummary(summary);
+    setSelectedElement(null);
+    setEpsScrubActive(false);
     setProfileRouteNodeIds(['R-1', 'J-1', 'J-2', 'J-3', 'J-4', 'J-6', 'J-7', 'T-1']);
-  }, []);
+    setFitBoundsTrigger((n) => n + 1);
+  }, [transientScenario, transientTimeSec]);
 
   // Clear Network
   const handleClear = useCallback(() => {
+    const hasElements =
+      networkRef.current.junctions.length +
+        networkRef.current.pipes.length +
+        networkRef.current.reservoirs.length +
+        networkRef.current.tanks.length >
+      0;
+    if (
+      hasElements &&
+      typeof window !== 'undefined' &&
+      !window.confirm('Clear all junctions, pipes, pumps, valves, and tanks from the current network?')
+    ) {
+      return;
+    }
     setNetwork({
       name: 'New Distribution Network',
       units: 'SI',
@@ -733,8 +735,67 @@ export const WaterDistributionModelling: React.FC = () => {
     });
     setSelectedElement(null);
     setSimulationSummary(null);
+    setEpsScrubActive(false);
     setProfileRouteNodeIds([]);
   }, []);
+
+  // Derive EPS hourly view snapshot when EPS scrubber is active
+  const displayNetwork = useMemo<WaterDistributionNetwork>(() => {
+    if (!epsScrubActive || !simulationSummary?.hourlyEpsPoints?.length) return network;
+    const hrPt = simulationSummary.hourlyEpsPoints.find((pt) => pt.hour === epsHour);
+    if (!hrPt) return network;
+
+    return {
+      ...network,
+      junctions: network.junctions.map((j) => {
+        const h = hrPt.nodeHeads?.[j.id];
+        const p = hrPt.nodePressures?.[j.id];
+        return {
+          ...j,
+          actualDemand: Math.round(j.baseDemand * hrPt.demandMultiplier * 100) / 100,
+          head: h ?? j.head,
+          pressure: p ?? j.pressure,
+          status:
+            p === undefined
+              ? j.status
+              : p < 0
+              ? 'negative'
+              : p < 15
+              ? 'low-pressure'
+              : p > 75
+              ? 'high-pressure'
+              : 'normal',
+        };
+      }),
+      pipes: network.pipes.map((p) => {
+        const q = hrPt.pipeFlows?.[p.id];
+        const v = hrPt.pipeVelocities?.[p.id];
+        return {
+          ...p,
+          flow: q ?? p.flow,
+          velocity: v ?? p.velocity,
+        };
+      }),
+      tanks: network.tanks.map((t) => {
+        const lvl = hrPt.tankWaterLevels?.[t.id];
+        return lvl !== undefined ? { ...t, initialLevel: lvl } : t;
+      }),
+    };
+  }, [network, epsScrubActive, epsHour, simulationSummary]);
+
+  const displaySelectedElement = useMemo(() => {
+    if (!selectedElement) return null;
+    return (
+      [
+        ...displayNetwork.junctions,
+        ...displayNetwork.pipes,
+        ...displayNetwork.pumps,
+        ...(displayNetwork.valves || []),
+        ...displayNetwork.reservoirs,
+        ...displayNetwork.tanks,
+      ].find((el) => el.id === selectedElement.id) ?? selectedElement
+    );
+  }, [displayNetwork, selectedElement]);
 
   const elementCounts = {
     junctions: network.junctions.length,
@@ -747,13 +808,25 @@ export const WaterDistributionModelling: React.FC = () => {
 
   return (
     <div className="flex-1 h-full flex flex-col bg-[#0a0a0a] text-[#e5e7eb] overflow-hidden select-none relative">
+      {errorBanner && (
+        <div className="px-4 py-1.5 bg-red-950/90 border-b border-red-500/40 text-red-200 text-xs font-mono flex items-center justify-between">
+          <span>⚠️ {errorBanner}</span>
+          <button
+            onClick={() => setErrorBanner(null)}
+            className="text-red-300 hover:text-white text-[11px] underline ml-4 cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {/* 1. Network CAD Toolbar */}
       <WaterToolbar
         activeTool={activeTool}
         onSelectTool={setActiveTool}
         thematicDisplay={thematicDisplay}
         onSelectThematic={setThematicDisplay}
-        onRunSimulation={handleRunSimulation}
+        onRunSimulation={() => void handleRunSimulation()}
         onSampleElevations={handleSampleAllElevations}
         onToggleFlexTables={() => setIsFlexTablesOpen((prev) => !prev)}
         onToggleProfile={() => setIsProfileOpen((prev) => !prev)}
@@ -767,7 +840,12 @@ export const WaterDistributionModelling: React.FC = () => {
             : undefined
         }
         epsHour={epsHour}
-        onSelectEpsHour={setEpsHour}
+        epsScrubActive={epsScrubActive}
+        onSelectEpsHour={(hr) => {
+          setEpsHour(hr);
+          setEpsScrubActive(true);
+        }}
+        onExitEpsView={() => setEpsScrubActive(false)}
         simulationSummary={simulationSummary}
         isSimulating={isSimulating}
         isSamplingElevation={isSamplingElevation}
@@ -779,12 +857,14 @@ export const WaterDistributionModelling: React.FC = () => {
       {/* 2. Middle Main Area: Map Viewport + Property Inspector */}
       <div className="flex-1 flex overflow-hidden relative">
         <WaterMapViewport
-          network={network}
+          network={displayNetwork}
           activeTool={activeTool}
           thematicDisplay={thematicDisplay}
-          selectedElement={selectedElement}
+          selectedElement={displaySelectedElement}
+          fitBoundsTrigger={fitBoundsTrigger}
           onSelectElement={setSelectedElement}
           onUpdateElement={handleUpdateElement}
+          onUpdateElementsBatch={applyElementUpdate}
           onAddJunction={handleAddJunction}
           onAddPipe={handleAddPipe}
           onAddReservoir={handleAddReservoir}
@@ -800,9 +880,9 @@ export const WaterDistributionModelling: React.FC = () => {
           }}
         />
 
-        {selectedElement && (
+        {displaySelectedElement && (
           <WaterPropertyInspector
-            element={selectedElement}
+            element={displaySelectedElement}
             onClose={() => setSelectedElement(null)}
             onUpdateElement={handleUpdateElement}
             onDeleteElement={handleDeleteElement}
@@ -813,7 +893,7 @@ export const WaterDistributionModelling: React.FC = () => {
       {/* 3. Bottom Panels: FlexTables & Profile Viewer */}
       {isFlexTablesOpen && (
         <WaterFlexTables
-          network={network}
+          network={displayNetwork}
           summary={simulationSummary}
           onUpdateElement={handleUpdateElement}
           onSelectElement={setSelectedElement}
@@ -825,8 +905,9 @@ export const WaterDistributionModelling: React.FC = () => {
 
       {isProfileOpen && (
         <WaterProfileViewer
-          network={network}
+          network={displayNetwork}
           selectedRouteNodeIds={profileRouteNodeIds}
+          mocResult={simulationSummary?.transientSurgeSummary?.mocResult}
           onClose={() => setIsProfileOpen(false)}
         />
       )}
@@ -836,6 +917,9 @@ export const WaterDistributionModelling: React.FC = () => {
         <WaterSimulationResultsModal
           network={network}
           summary={simulationSummary}
+          transientScenario={transientScenario}
+          transientTimeSec={transientTimeSec}
+          onRerunTransient={handleRerunTransient}
           onClose={() => setIsSummaryModalOpen(false)}
           onExportExcel={handleExportExcel}
           onExportInp={handleExportInp}

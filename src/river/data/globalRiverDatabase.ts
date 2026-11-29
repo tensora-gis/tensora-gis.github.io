@@ -15,6 +15,7 @@
 
 import { RiverReachDefinition, RiverCenterlinePoint, CrossSectionStation, AccuracyTier, LicenseMetadata } from '../types/riverReach';
 import { createDefaultEmpiricalStation } from '../geometry/empiricalSection';
+import { SAMPLE_SWOT_OBSERVATIONS } from './swotRiverVolumeLoader';
 
 export interface GlobalRiverEntry {
   id: string;
@@ -41,7 +42,7 @@ export interface GlobalRiverEntry {
 }
 
 /**
- * 50+ Major Global River Entries with Calibrated Real Hydrology
+ * 30 Major Global River Entries (3 with SWOT-reconciled gauges, 27 literature/global estimates)
  */
 export const GLOBAL_RIVER_DATABASE: GlobalRiverEntry[] = [
   // ==========================================
@@ -63,7 +64,7 @@ export const GLOBAL_RIVER_DATABASE: GlobalRiverEntry[] = [
     averageSlope: 0.00009,
     manningN: 0.030,
     d50Mm: 0.35, // Sand bed
-    swotWseM: 64.2,
+    swotWseM: 61.4,
     swotSlopeMmPerKm: 88,
     description: 'Massive low-gradient alluvial sand-bed river with extensive USACE flood control levees and revetments.',
     bounds: [35.0700, -90.1150, 35.2200, -90.0450],
@@ -396,7 +397,7 @@ export const GLOBAL_RIVER_DATABASE: GlobalRiverEntry[] = [
     averageSlope: 0.00085,
     manningN: 0.028,
     d50Mm: 28.0, // Alpine gravel bed
-    swotWseM: 245.2,
+    swotWseM: 247.0,
     swotSlopeMmPerKm: 850,
     description: 'Upper Rhine reach with coarse gravel bed, high hydraulic conveyance, and engineered flood defense dykes.',
     bounds: [47.5520, 7.5800, 47.5780, 7.6440],
@@ -455,7 +456,7 @@ export const GLOBAL_RIVER_DATABASE: GlobalRiverEntry[] = [
     averageSlope: 0.00042,
     manningN: 0.032,
     d50Mm: 18.0,
-    swotWseM: 198.8,
+    swotWseM: 200.5,
     swotSlopeMmPerKm: 420,
     description: 'Major European waterway gorge with deep channel bathymetry, stone training walls, and regulated riverbed sill weirs.',
     bounds: [48.3550, 15.4350, 48.4150, 15.6150],
@@ -1091,7 +1092,8 @@ export const GLOBAL_RIVER_DATABASE: GlobalRiverEntry[] = [
  */
 export function convertEntryToReachDefinition(entry: GlobalRiverEntry): RiverReachDefinition {
   const reachLengthM = entry.centerline[entry.centerline.length - 1]?.stationM || 3000;
-  const tier: AccuracyTier = entry.accuracyTier || (entry.swotWseM > 0 ? 'Calibrated (SWOT)' : 'Estimated (Global)');
+  const hasRealSwot = Boolean(SAMPLE_SWOT_OBSERVATIONS[entry.id]);
+  const tier: AccuracyTier = entry.accuracyTier || (hasRealSwot ? 'Calibrated (SWOT)' : 'Estimated (Global)');
 
   const licenseMetadata: LicenseMetadata = {
     source: 'SWORD / HydroRIVERS / SWOT-River-Volume / Copernicus GLO-30 / GRADES-hydroDL',

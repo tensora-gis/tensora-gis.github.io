@@ -16,9 +16,6 @@ const FORMATION_HALF_WIDTH_M = 12;
 const CULVERT_OPENING_HALF_LENGTH_M = 30;
 const CULVERT_TOE_SEARCH_M = 90;
 
-/** Force the visual catchment polygon to be a strip of this half-width around the stream. */
-const STREAM_BUFFER_HALF_WIDTH_M = 30;
-
 export const MIN_REQUIRED_DROP_M = 5;
 const MIN_DEM_COVERAGE = 0.8;
 
@@ -56,6 +53,16 @@ export interface DelineationResult {
   tributaryPaths: [number, number][][];
   contours: { elevationM: number; coordinates: [number, number][] }[];
   elevationProfile: { distanceM: number; elevationM: number; lat: number; lng: number }[];
+  hypsometryBands: {
+    label: string;
+    lowerElevM: number;
+    upperElevM: number;
+    areaKm2: number;
+    areaFraction: number;
+    cumulativeFraction: number;
+    cumulativeAreaKm2: number;
+  }[];
+  corridorCrossSection: { offsetM: number; groundElevM: number }[];
   contributingCells: number;
   demCoverage: number;
   gridSize: number;
@@ -459,18 +466,31 @@ function conditionTerrain(grid: DemGrid, naturalElev: Float64Array, crossingInde
   }
 
   const seeds: number[] = [];
-  for (let i = 0; i < size; i++) seeds.push(i, (size - 1) * size + i, i * size, i * size + size - 1);
   for (let r = 0; r < size; r++) {
     for (let c = 0; c < size; c++) {
-      if (!inDomain[r][c] || !isFormation[r][c]) continue;
+      if (!inDomain[r][c] || isFormation[r][c]) continue;
+
+      let touchesDomainBoundary = r === 0 || r === size - 1 || c === 0 || c === size - 1;
+      let touchesFormation = false;
       for (let dr = -1; dr <= 1; dr++) {
         for (let dc = -1; dc <= 1; dc++) {
-          const nr = r + dr; const nc = c + dc;
-          if (nr < 0 || nr >= size || nc < 0 || nc >= size) continue;
-          if (inDomain[nr][nc] && !isFormation[nr][nc]) seeds.push(flat(nr, nc));
+          if (dr === 0 && dc === 0) continue;
+          const nr = r + dr;
+          const nc = c + dc;
+          if (nr < 0 || nr >= size || nc < 0 || nc >= size || !inDomain[nr][nc]) {
+            touchesDomainBoundary = true;
+          } else if (isFormation[nr][nc]) {
+            touchesFormation = true;
+          }
         }
       }
+      if (touchesDomainBoundary || touchesFormation) {
+        seeds.push(flat(r, c));
+      }
     }
+  }
+  if (!hasFormation(grid) && isFinite(elev[crossingIndex])) {
+    seeds.push(crossingIndex);
   }
   const floodSeeds = seeds.filter((i) => i >= 0 && i < size * size && isFinite(elev[i]));
   fillDepressions(grid, elev, floodSeeds);
@@ -549,39 +569,124 @@ function contributingArea(network: FlowNetwork, grid: DemGrid, stem: number[]) {
 }
 
 // ---------------------------------------------------------------------------
-// New Valley Tracing logic (Dijkstra)
+// Authentic D8 Flow Accumulation, Pour Point & Mainstem Tracing
 // ---------------------------------------------------------------------------
 
-function findPourPoint(grid: DemGrid, crossingIndex: number): number {
+function computeD8Accumulation(network: FlowNetwork, grid: DemGrid): Int32Array {
+  const n = grid.size * grid.size;
+  const accum = new Int32Array(n).fill(1);
+  const inDegree = new Int32Array(n);
+  const flat = (r: number, c: number) => r * grid.size + c;
+
+  for (let r = 0; r < grid.size; r++) {
+    for (let c = 0; c < grid.size; c++) {
+      const idx = flat(r, c);
+      if (!grid.inDomain[r][c] || grid.isFormation[r][c]) {
+        accum[idx] = 0;
+        continue;
+      }
+      const k = network.drain[idx];
+      if (k !== -1) {
+        const target = flat(r + DR8[k], c + DC8[k]);
+        inDegree[target]++;
+      }
+    }
+  }
+
+  const queue: number[] = [];
+  for (let i = 0; i < n; i++) {
+    if (accum[i] > 0 && inDegree[i] === 0) queue.push(i);
+  }
+
+  let head = 0;
+  while (head < queue.length) {
+    const u = queue[head++];
+    const r = Math.floor(u / grid.size);
+    const c = u % grid.size;
+    const k = network.drain[u];
+    if (k === -1) continue;
+    const target = flat(r + DR8[k], c + DC8[k]);
+    accum[target] += accum[u];
+    inDegree[target]--;
+    if (inDegree[target] === 0) queue.push(target);
+  }
+
+  return accum;
+}
+
+function findPourPoint(
+  grid: DemGrid,
+  network: FlowNetwork,
+  accum: Int32Array,
+  naturalElev: Float64Array,
+  crossingIndex: number
+): number {
   const { size } = grid;
   const cr = Math.floor(crossingIndex / size);
   const cc = crossingIndex % size;
-  if (!hasFormation(grid)) return crossingIndex;
+
+  if (!hasFormation(grid)) {
+    const baseAcc = accum[crossingIndex];
+    let bestIdx = crossingIndex;
+    let bestAcc = baseAcc;
+    const snapCells = Math.max(1, Math.ceil((grid.spacingM * 1.6) / grid.spacingM));
+    for (let r = Math.max(0, cr - snapCells); r <= Math.min(size - 1, cr + snapCells); r++) {
+      for (let c = Math.max(0, cc - snapCells); c <= Math.min(size - 1, cc + snapCells); c++) {
+        if (!grid.inDomain[r][c]) continue;
+        const idx = r * size + c;
+        if (!isFinite(naturalElev[idx])) continue;
+        if (accum[idx] > bestAcc * 3 && accum[idx] >= 6) {
+          bestAcc = accum[idx];
+          bestIdx = idx;
+        }
+      }
+    }
+    return bestIdx;
+  }
 
   let bestIndex = -1;
+  let bestAccum = -1;
+  let bestElev = Infinity;
   let bestDist = Infinity;
   const searchRadius = Math.ceil(CULVERT_TOE_SEARCH_M / grid.spacingM);
-  
-  for (let r = Math.max(0, cr - searchRadius); r < Math.min(size, cr + searchRadius); r++) {
-    for (let c = Math.max(0, cc - searchRadius); c < Math.min(size, cc + searchRadius); c++) {
+
+  for (let r = Math.max(0, cr - searchRadius); r <= Math.min(size - 1, cr + searchRadius); r++) {
+    for (let c = Math.max(0, cc - searchRadius); c <= Math.min(size - 1, cc + searchRadius); c++) {
       if (!grid.inDomain[r][c] || grid.isFormation[r][c]) continue;
-      
+      const idx = r * size + c;
+      if (!isFinite(naturalElev[idx])) continue;
+
       let touches = false;
-      for (let dr = -1; dr <= 1; dr++) {
+      for (let dr = -1; dr <= 1 && !touches; dr++) {
         for (let dc = -1; dc <= 1; dc++) {
-           const nr = r+dr; const nc = c+dc;
-           if (nr >= 0 && nr < size && nc >= 0 && nc < size && grid.isFormation[nr][nc]) {
-             touches = true; break;
-           }
+          const nr = r + dr;
+          const nc = c + dc;
+          if (nr >= 0 && nr < size && nc >= 0 && nc < size && grid.isFormation[nr][nc]) {
+            touches = true;
+            break;
+          }
         }
-        if (touches) break;
       }
       if (!touches) continue;
 
-      const d = haversineDistanceM(grid.cells[cr][cc].lat, grid.cells[cr][cc].lng, grid.cells[r][c].lat, grid.cells[r][c].lng);
-      if (d < bestDist) {
+      const d = haversineDistanceM(
+        grid.cells[cr][cc].lat,
+        grid.cells[cr][cc].lng,
+        grid.cells[r][c].lat,
+        grid.cells[r][c].lng
+      );
+      if (d > CULVERT_TOE_SEARCH_M + grid.spacingM * 0.5) continue;
+
+      const cellAccum = accum[idx];
+      const cellElev = naturalElev[idx];
+      if (
+        cellAccum > bestAccum ||
+        (cellAccum === bestAccum && (cellElev < bestElev - 0.05 || (Math.abs(cellElev - bestElev) <= 0.05 && d < bestDist)))
+      ) {
+        bestAccum = cellAccum;
+        bestElev = cellElev;
         bestDist = d;
-        bestIndex = r * size + c;
+        bestIndex = idx;
       }
     }
   }
@@ -589,109 +694,68 @@ function findPourPoint(grid: DemGrid, crossingIndex: number): number {
 }
 
 /**
- * Uses Dijkstra to route from the highest peak to the pour point through the valleys.
- * Heavy penalties are applied for moving uphill, forcing the path to follow natural depressions.
+ * Finds the longest strictly downhill D8 flow path inside the delineated basin
+ * starting from the divide head cell down to pourIndex.
  */
-function traceValleyPath(
+function traceMainstemInBasin(
   grid: DemGrid,
-  elev: Float64Array,
-  startIndex: number, // highest peak
-  endIndex: number    // pour point
-): number[] {
+  network: FlowNetwork,
+  naturalElev: Float64Array,
+  naturalCells: number[],
+  pourIndex: number
+): { flowPath: number[]; headIndex: number } {
   const { size, spacingM } = grid;
   const n = size * size;
-  const dist = new Float64Array(n).fill(Infinity);
-  const prev = new Int32Array(n).fill(-1);
-  const heap = new ElevHeap();
+  const distM = new Float64Array(n).fill(-1);
+  const queue: number[] = [pourIndex];
+  distM[pourIndex] = 0;
 
-  dist[startIndex] = 0;
-  heap.push(0, startIndex);
-
-  while (heap.size > 0) {
-    const u = heap.pop()!;
-    if (u === endIndex) break;
-    
-    const ur = Math.floor(u / size);
-    const uc = u % size;
-    const uElev = elev[u];
-
-    for (let k = 0; k < 8; k++) {
-      const vr = ur + DR8[k];
-      const vc = uc + DC8[k];
-      if (vr < 0 || vr >= size || vc < 0 || vc >= size) continue;
-      if (!grid.inDomain[vr][vc]) continue;
-      
-      const v = vr * size + vc;
-      const vElev = elev[v];
-      if (!isFinite(vElev)) continue;
-
-      const distM = Math.hypot(DR8[k], DC8[k]) * spacingM;
-      let cost = distM;
-      
-      // Penalize uphill heavily so water finds the lowest valleys
-      if (vElev > uElev) {
-        cost += (vElev - uElev) * 50;
-      }
-      
-      // Avoid routing through the formation until the very end
-      if (grid.isFormation[vr][vc] && v !== endIndex) {
-        cost += 1000;
-      }
-
-      const newDist = dist[u] + cost;
-      if (newDist < dist[v]) {
-        dist[v] = newDist;
-        prev[v] = u;
-        heap.push(newDist, v);
+  let qHead = 0;
+  while (qHead < queue.length) {
+    const v = queue[qHead++];
+    const vr = Math.floor(v / size);
+    const vc = v % size;
+    for (const u of network.upstream.get(v) ?? []) {
+      const ur = Math.floor(u / size);
+      const uc = u % size;
+      if (!grid.inDomain[ur][uc] || grid.isFormation[ur][uc]) continue;
+      const stepM = Math.hypot(ur - vr, uc - vc) * spacingM;
+      const cand = distM[v] + stepM;
+      if (cand > distM[u]) {
+        distM[u] = cand;
+        queue.push(u);
       }
     }
   }
 
-  const path: number[] = [];
-  let curr = endIndex;
-  while (curr !== -1) {
-    path.push(curr);
-    if (curr === startIndex) break;
-    curr = prev[curr];
-  }
-  path.reverse();
-  return path;
-}
-
-// ---------------------------------------------------------------------------
-// Custom Stream Buffer Mask & Boundary Tracing
-// ---------------------------------------------------------------------------
-
-function buildStreamBufferMask(
-  grid: DemGrid,
-  flowPath: number[],
-  crossingIndex: number,
-  bufferRadiusM: number
-): boolean[][] {
-  const { size, inDomain, spacingM } = grid;
-  const mask: boolean[][] = Array.from({ length: size }, () => new Array<boolean>(size).fill(false));
-  const maxCells = Math.max(1, Math.ceil(bufferRadiusM / spacingM));
-  
-  const path = [...flowPath, crossingIndex];
-
-  for (const idx of path) {
-    const r = Math.floor(idx / size);
-    const c = idx % size;
-
-    for (let dr = -maxCells; dr <= maxCells; dr++) {
-      for (let dc = -maxCells; dc <= maxCells; dc++) {
-        const nr = r + dr;
-        const nc = c + dc;
-        if (nr < 0 || nr >= size || nc < 0 || nc >= size) continue;
-        if (!inDomain[nr][nc]) continue;
-        
-        if (Math.hypot(dr, dc) <= maxCells) {
-          mask[nr][nc] = true;
-        }
-      }
+  let headIndex = pourIndex;
+  let maxDistM = -1;
+  let bestElev = -Infinity;
+  for (const idx of naturalCells) {
+    const d = distM[idx];
+    const e = isFinite(naturalElev[idx]) ? naturalElev[idx] : -Infinity;
+    if (d > maxDistM + 1e-3 || (Math.abs(d - maxDistM) <= 1e-3 && e > bestElev)) {
+      maxDistM = d;
+      bestElev = e;
+      headIndex = idx;
     }
   }
-  return mask;
+
+  const flowPath: number[] = [];
+  const visited = new Set<number>();
+  let curr = headIndex;
+  while (curr !== -1 && !visited.has(curr) && flowPath.length < n) {
+    visited.add(curr);
+    flowPath.push(curr);
+    if (curr === pourIndex) break;
+    const k = network.drain[curr];
+    if (k === -1) break;
+    const cr = Math.floor(curr / size);
+    const cc = curr % size;
+    curr = (cr + DR8[k]) * size + (cc + DC8[k]);
+  }
+
+  return { flowPath, headIndex };
 }
 
 function traceCatchmentBoundary(grid: DemGrid, inMask: boolean[][]): [number, number][] | null {
@@ -732,8 +796,9 @@ function traceCatchmentBoundary(grid: DemGrid, inMask: boolean[][]): [number, nu
         case 4: case 11: segs.push([right(), bottom()]); break;
         case 6: case 9: segs.push([top(), bottom()]); break;
         case 7: case 8: segs.push([left(), bottom()]); break;
-        case 5: segs.push([left(), top()]); segs.push([right(), bottom()]); break;
-        case 10: segs.push([top(), right()]); segs.push([left(), bottom()]); break;
+        // Bridge 8-connected D8 diagonal saddle cases into a unified catchment polygon
+        case 5: segs.push([left(), bottom()]); segs.push([top(), right()]); break;
+        case 10: segs.push([left(), top()]); segs.push([right(), bottom()]); break;
       }
     }
   }
@@ -918,69 +983,85 @@ export function delineateUpstreamCatchment(options: DelineationOptions): Delinea
 
   const terrain = conditionTerrain(grid, naturalElev, crossingIndex);
   const network = buildFlowNetwork(grid, terrain.elev);
+  const accum = computeD8Accumulation(network, grid);
 
-  const pourIndex = findPourPoint(grid, crossingIndex);
-  
-  // Find the absolute highest peak in the entire search radius
-  let headIndex = -1;
-  let headElevationM = -Infinity;
+  let minDomainElev = Infinity;
+  let maxDomainElev = -Infinity;
   for (let i = 0; i < n; i++) {
     if (!grid.inDomain[Math.floor(i / size)][i % size]) continue;
-    if (grid.isFormation[Math.floor(i / size)][i % size]) continue;
     const e = naturalElev[i];
-    if (isFinite(e) && e > headElevationM) {
-      headElevationM = e;
-      headIndex = i;
+    if (isFinite(e)) {
+      if (e < minDomainElev) minDomainElev = e;
+      if (e > maxDomainElev) maxDomainElev = e;
     }
   }
-  
-  let minElev = Infinity;
-  for (let i = 0; i < n; i++) {
-    if (!grid.inDomain[Math.floor(i / size)][i % size]) continue;
-    const e = naturalElev[i];
-    if (isFinite(e) && e < minElev) minElev = e;
-  }
-
-  if (headIndex === -1 || headElevationM - minElev < 0.05) {
+  if (!isFinite(maxDomainElev) || maxDomainElev - minDomainElev < 0.05) {
     throw new DemUnavailableError('No valid terrain or completely flat surface found in the radius.', coverage);
   }
 
-  // Trace path from peak to pour point using Dijkstra, prioritizing valleys
-  const flowPath = traceValleyPath(grid, terrain.elev, headIndex, pourIndex);
-  if (flowPath.length < 2) {
-    throw new DemUnavailableError('Could not trace a valley path to the crossing.', coverage);
+  const pourIndex = findPourPoint(grid, network, accum, naturalElev, crossingIndex);
+
+  // Delineate true upstream contributing basin draining to pourIndex
+  const { inBasin, naturalCells } = contributingArea(network, grid, [pourIndex]);
+  if (naturalCells.length < 2) {
+    throw new DemUnavailableError('No upslope drainage catchment drains to the crossing.', coverage);
   }
 
-  const streamBufferMask = buildStreamBufferMask(grid, flowPath, crossingIndex, STREAM_BUFFER_HALF_WIDTH_M);
-  const boundary = traceCatchmentBoundary(grid, streamBufferMask);
-  
-  if (!boundary) {
-    throw new DemUnavailableError('The catchment strip boundary could not be traced.', coverage);
+  // Trace longest strictly downhill D8 mainstem inside the true basin
+  const { flowPath, headIndex } = traceMainstemInBasin(grid, network, naturalElev, naturalCells, pourIndex);
+  if (flowPath.length < 2) {
+    throw new DemUnavailableError('Could not trace an upslope D8 flow path inside the delineated basin.', coverage);
+  }
+
+  // Trace true catchment watershed polygon around D8 inBasin mask (or convex/cell box fallback if 1-cell thin)
+  const boundary = traceCatchmentBoundary(grid, inBasin);
+  let catchmentPolygon: [number, number][];
+  if (boundary && boundary.length >= 3) {
+    catchmentPolygon = smoothClosedPolygonChaikin([...boundary, boundary[0]], 2);
+  } else {
+    const lats = naturalCells.map((idx) => grid.cells[Math.floor(idx / size)][idx % size].lat);
+    const lngs = naturalCells.map((idx) => grid.cells[Math.floor(idx / size)][idx % size].lng);
+    const dLat = (grid.spacingM / 111320) * 0.5;
+    const dLng = dLat / Math.max(0.2, Math.cos((targetLat * Math.PI) / 180));
+    const minLa = Math.min(...lats) - dLat;
+    const maxLa = Math.max(...lats) + dLat;
+    const minLn = Math.min(...lngs) - dLng;
+    const maxLn = Math.max(...lngs) + dLng;
+    catchmentPolygon = [
+      [minLa, minLn],
+      [maxLa, minLn],
+      [maxLa, maxLn],
+      [minLa, maxLn],
+      [minLa, minLn],
+    ];
   }
 
   const rawStreamPath: [number, number][] = flowPath.map((idx) => {
-    const r = Math.floor(idx / grid.size); const c = idx % grid.size;
+    const r = Math.floor(idx / grid.size);
+    const c = idx % grid.size;
     return [grid.cells[r][c].lat, grid.cells[r][c].lng] as [number, number];
   });
-  
-  const toePoint: [number, number] = [grid.cells[Math.floor(pourIndex / size)][pourIndex % size].lat, grid.cells[Math.floor(pourIndex / size)][pourIndex % size].lng];
-  if (rawStreamPath.length >= 2) {
-    const last = rawStreamPath[rawStreamPath.length - 1];
-    if (last[0] === toePoint[0] && last[1] === toePoint[1]) rawStreamPath.pop();
-  }
   const naturalChannelEnd = rawStreamPath.length;
 
   let streamLengthM = 0;
   for (let i = 0; i < naturalChannelEnd - 1; i++) {
-    streamLengthM += haversineDistanceM(rawStreamPath[i][0], rawStreamPath[i][1], rawStreamPath[i + 1][0], rawStreamPath[i + 1][1]);
+    streamLengthM += haversineDistanceM(
+      rawStreamPath[i][0],
+      rawStreamPath[i][1],
+      rawStreamPath[i + 1][0],
+      rawStreamPath[i + 1][1]
+    );
   }
 
-  rawStreamPath.push([targetLat, targetLng]);
-  const displayedStreamPath = smoothPolylineChaikin(rawStreamPath, 2);
-
-  const catchmentPolygon = smoothClosedPolygonChaikin([...boundary, boundary[0]], 2);
-
-  const { inBasin, naturalCells } = contributingArea(network, grid, flowPath);
+  const toePoint: [number, number] = [
+    grid.cells[Math.floor(pourIndex / size)][pourIndex % size].lat,
+    grid.cells[Math.floor(pourIndex / size)][pourIndex % size].lng,
+  ];
+  const lastNatural = rawStreamPath[naturalChannelEnd - 1];
+  const connectToPin =
+    !lastNatural || haversineDistanceM(lastNatural[0], lastNatural[1], targetLat, targetLng) > 1.0;
+  const displayedCoords = connectToPin ? [...rawStreamPath, [targetLat, targetLng] as [number, number]] : rawStreamPath;
+  const displayedStreamPath = smoothPolylineChaikin(displayedCoords, 2);
 
   const basinElevations: number[] = [];
   for (const idx of naturalCells) {
@@ -990,10 +1071,67 @@ export function delineateUpstreamCatchment(options: DelineationOptions): Delinea
 
   const toeElevation = naturalElev[pourIndex];
   const invertElevation = isFinite(toeElevation) ? toeElevation : terrain.culvertInvertM;
+  const headElevationM = isFinite(naturalElev[headIndex]) ? naturalElev[headIndex] : Math.max(...basinElevations);
+  const basinMaxElev = basinElevations.length > 0 ? Math.max(...basinElevations) : headElevationM;
   const originElevationM = Math.round(invertElevation * 10) / 10;
-  const highestContourMr = Math.round(headElevationM * 10) / 10;
+  const highestContourMr = Math.round(basinMaxElev * 10) / 10;
 
-  const reliefM = headElevationM - invertElevation;
+  const reliefM = Math.max(0, basinMaxElev - invertElevation);
+  const trueAreaKm2 = (naturalCells.length * grid.spacingM * grid.spacingM) / 1e6;
+
+  // Build real DEM catchment hypsometry bands (8 elevation slices across basin)
+  const numBands = 8;
+  const elevRange = Math.max(0.1, basinMaxElev - invertElevation);
+  const bandWidth = elevRange / numBands;
+  const bandCounts = new Array<number>(numBands).fill(0);
+  for (const e of basinElevations) {
+    const binIdx = Math.min(numBands - 1, Math.max(0, Math.floor((e - invertElevation) / bandWidth)));
+    bandCounts[binIdx]++;
+  }
+  const totalBasinCount = Math.max(1, basinElevations.length);
+  const hypsometryBands: DelineationResult['hypsometryBands'] = [];
+  let cumFrac = 0;
+  let cumArea = 0;
+  for (let b = 0; b < numBands; b++) {
+    const lowerElevM = invertElevation + b * bandWidth;
+    const upperElevM = b === numBands - 1 ? basinMaxElev : invertElevation + (b + 1) * bandWidth;
+    const areaFraction = bandCounts[b] / totalBasinCount;
+    const areaKm2 = areaFraction * trueAreaKm2;
+    cumFrac += areaFraction;
+    cumArea += areaKm2;
+    hypsometryBands.push({
+      label: `Band ${b + 1}`,
+      lowerElevM,
+      upperElevM,
+      areaKm2,
+      areaFraction,
+      cumulativeFraction: Math.min(1.0, cumFrac),
+      cumulativeAreaKm2: cumArea,
+    });
+  }
+
+  // Sample real DEM cross-section perpendicular to corridor through target crossing
+  const corridorCrossSection: { offsetM: number; groundElevM: number }[] = [];
+  const halfLenM = Math.floor(size / 2) * grid.spacingM;
+  for (let off = -50; off <= 50; off += 10) {
+    // Grid rows step along upstreamBearingDeg (corridorBearing - 90), which is perpendicular to corridor
+    const rFloat = grid.originR + off / grid.spacingM;
+    const cFloat = grid.originC;
+    if (rFloat >= 0 && rFloat < size - 1 && cFloat >= 0 && cFloat < size - 1 && Math.abs(off) <= halfLenM) {
+      const r0 = Math.floor(rFloat);
+      const c0 = Math.floor(cFloat);
+      const fr = rFloat - r0;
+      const e0 = naturalElev[r0 * size + c0];
+      const e1 = naturalElev[(r0 + 1) * size + c0];
+      const sampledE = isFinite(e0) && isFinite(e1) ? (1 - fr) * e0 + fr * e1 : isFinite(e0) ? e0 : e1;
+      if (isFinite(sampledE)) {
+        corridorCrossSection.push({
+          offsetM: off,
+          groundElevM: Math.round(sampledE * 100) / 100,
+        });
+      }
+    }
+  }
 
   const consumed = new Set<number>(flowPath);
   const branches: number[][] = [];
@@ -1066,10 +1204,12 @@ export function delineateUpstreamCatchment(options: DelineationOptions): Delinea
     highestContourM: highestContourMr,
     reliefM,
     catchmentPolygon,
-    catchmentAreaKm2: Math.round(calculatePolygonAreaKm2(catchmentPolygon) * 10000) / 10000,
+    catchmentAreaKm2: Math.round(trueAreaKm2 * 10000) / 10000,
     tributaryPaths,
     contours: buildContours(grid, naturalElev, levels),
     elevationProfile,
+    hypsometryBands,
+    corridorCrossSection,
     contributingCells: naturalCells.length,
     demCoverage: coverage,
     gridSize: grid.size,

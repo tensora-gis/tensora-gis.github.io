@@ -4,6 +4,7 @@ import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
   return {
+    base: process.env.VITE_BASE_PATH || './',
     plugins: [react(), tailwindcss()],
     // The terrain tile reader runs in the browser (DOM canvas) and on the
     // server (napi-rs/canvas). The native addon must never be pulled into the

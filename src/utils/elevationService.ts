@@ -51,7 +51,9 @@ const DEM_CELL_QUANTUM = 0.0003;
 
 /** OpenTopoData raises its rate limit substantially when a key is supplied. */
 const OPENTOPODATA_KEY =
-  (typeof process !== 'undefined' ? process.env.OPENTOPODATA_API_KEY : undefined) ?? '';
+  (typeof import.meta !== 'undefined' && (import.meta as { env?: Record<string, string | undefined> }).env?.VITE_OPENTOPODATA_API_KEY) ||
+  (typeof process !== 'undefined' ? process.env.OPENTOPODATA_API_KEY : undefined) ||
+  '';
 
 /** Reject obviously bogus samples (void fill / nodata sentinels). */
 function isPlausibleElevation(value: unknown): value is number {
@@ -122,7 +124,11 @@ function loadDemCacheFromStorage(): void {
 function flushDemCacheToStorage(): void {
   try {
     if (typeof localStorage === 'undefined') return;
-    if (demCache.size > MAX_PERSISTED_CELLS) return;
+    while (demCache.size > MAX_PERSISTED_CELLS) {
+      const oldestKey = demCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      demCache.delete(oldestKey);
+    }
     const obj: Record<string, number> = {};
     demCache.forEach((v, k) => {
       obj[k] = v;
@@ -399,8 +405,22 @@ export async function fetchBulkElevations(
       await Promise.all(workers);
     };
 
-    // 1. PRIMARY: Open-Meteo (Copernicus GLO-30 / SRTM 30m).
-    // Direct, fast, CORS-enabled true global Earth elevation dataset.
+    // 1. PRIMARY: Uncapped AWS/Mapzen global terrain tiles (SRTM 30m + GLO-30)
+    {
+      const pending = remaining();
+      if (pending.length > 0) {
+        try {
+          const terrain = await fetchTerrainElevations(
+            pending.map((c) => ({ lat: c.lat, lng: c.lng }))
+          );
+          resolve(pending, terrain.elevations, 'terrain-tiles');
+        } catch {
+          // Fall through to HTTP REST APIs.
+        }
+      }
+    }
+
+    // 2. FALLBACK: Open-Meteo (Copernicus GLO-30 / SRTM 30m)
     if (remaining().length > 0 && !isQuarantined('openmeteo')) {
       for (let round = 0; round < 2; round++) {
         const groups = chunks(remaining(), 80);
@@ -414,21 +434,6 @@ export async function fetchBulkElevations(
           return { ok, rateLimited };
         });
         if (remaining().length === 0 || !filledAny) break;
-      }
-    }
-
-    // 2. FALLBACK: Terrain tiles.
-    {
-      const pending = remaining();
-      if (pending.length > 0) {
-        try {
-          const terrain = await fetchTerrainElevations(
-            pending.map((c) => ({ lat: c.lat, lng: c.lng }))
-          );
-          resolve(pending, terrain.elevations, 'terrain-tiles');
-        } catch {
-          // Fall through to the point sources.
-        }
       }
     }
 

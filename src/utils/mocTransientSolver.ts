@@ -6,8 +6,8 @@
  * 2. Characteristic impedance B = a / (g * A) and 2nd-order resistance R = f * dx / (2 * g * D * A^2) [Eq. 2.4]
  * 3. Multi-reach pipe discretization with wave speed adjustment (within +/- 5% tolerance)
  * 4. Discrete Vapor Cavity Model (DVCM) tracking column separation and collapse spikes [Eq. 2.5]
- * 5. Dynamic rotating machinery: 4-quadrant Suter homologous curves for pump trip rundown [Eq. 2.6]
- * 6. Hydro-pneumatic surge vessel with polytropic gas law P_abs * V^n = const and differential orifice [Eq. 2.7]
+ * 5. Dynamic rotating machinery: Inertial pump-trip rundown with non-return check valve [Eq. 2.6]
+ * 6. Hydro-pneumatic surge vessel with polytropic gas law P_abs * V^n = const and orifice loss [Eq. 2.7]
  * 7. Instantaneous and slow valve closure (exact Joukowsky Delta H = a * Delta V / g match)
  */
 
@@ -81,70 +81,67 @@ export interface MocTransientResult {
  * Standard acoustic wave speeds by material according to Section 2 Table
  */
 export function getMaterialWaveSpeed(material?: string, diameterMm: number = 200): number {
-  switch (material) {
-    case 'Steel':
-      return 1150.0;
-    case 'DI':
-      return 1050.0;
-    case 'Concrete':
-      return 950.0;
-    case 'PVC':
-      return 400.0;
-    case 'HDPE':
-      return 320.0;
-    default:
-      return diameterMm >= 250 ? 1050.0 : 400.0;
-  }
+  const m = (material || '').trim().toUpperCase();
+  if (m === 'STEEL' || m === 'MILD STEEL') return 1150.0;
+  if (m === 'DI' || m === 'DUCTILE IRON' || m === 'CAST IRON' || m === 'CI') return 1050.0;
+  if (m === 'CONCRETE' || m === 'RCC' || m === 'PSC') return 950.0;
+  if (m === 'PVC' || m === 'UPVC') return 400.0;
+  if (m === 'HDPE' || m === 'PE') return 320.0;
+  return diameterMm >= 250 ? 1050.0 : 400.0;
 }
 
 /**
  * Standard Darcy-Weisbach friction factor f
  */
 export function getMaterialFrictionFactor(material?: string): number {
-  switch (material) {
-    case 'Steel':
-      return 0.015;
-    case 'DI':
-      return 0.018;
-    case 'Concrete':
-      return 0.020;
-    case 'PVC':
-      return 0.012;
-    case 'HDPE':
-      return 0.011;
-    default:
-      return 0.016;
-  }
+  const m = (material || '').trim().toUpperCase();
+  if (m === 'STEEL' || m === 'MILD STEEL') return 0.015;
+  if (m === 'DI' || m === 'DUCTILE IRON' || m === 'CAST IRON' || m === 'CI') return 0.018;
+  if (m === 'CONCRETE' || m === 'RCC' || m === 'PSC') return 0.020;
+  if (m === 'PVC' || m === 'UPVC') return 0.012;
+  if (m === 'HDPE' || m === 'PE') return 0.011;
+  return 0.016;
 }
 
 /**
  * Discretizes all pipes in the network into synchronized MOC reaches
- * using an optimal common timestep dtSec while adjusting wave speeds within +/- 5%.
+ * using an optimal common timestep dtSec while keeping wave-speed adjustment <= 5%.
  */
 export function discretizeNetworkForMoc(
   network: WaterDistributionNetwork,
   targetDtSec: number = 0.02
 ): { dtSec: number; reaches: MocPipeReach[] } {
-  // Find shortest pipe reflection time to bound dtSec
+  const resolveWaveSpeed = (p: WaterPipe) =>
+    typeof p.waveSpeedMs === 'number' && isFinite(p.waveSpeedMs) && p.waveSpeedMs >= 100 && p.waveSpeedMs <= 2000
+      ? p.waveSpeedMs
+      : getMaterialWaveSpeed(p.material, p.diameter);
+
   let minPipeTravelTime = Infinity;
   for (const p of network.pipes) {
-    const a = getMaterialWaveSpeed(p.material, p.diameter);
+    const a = resolveWaveSpeed(p);
     const L = Math.max(5.0, p.length);
     const travelTime = L / a;
     if (travelTime < minPipeTravelTime) {
       minPipeTravelTime = travelTime;
     }
   }
+  if (!isFinite(minPipeTravelTime) || network.pipes.length === 0) {
+    return { dtSec: targetDtSec, reaches: [] };
+  }
 
-  // Optimize dtSec across candidate values to strictly minimize wave-speed adjustments below 5%
-  let bestDt = Math.max(0.005, Math.min(targetDtSec, minPipeTravelTime));
+  // Strictly bound dtSec <= 0.99 * minPipeTravelTime so every pipe has N >= 1 within +/- 5%
+  const maxCandidate = Math.max(0.0005, Math.min(0.03, minPipeTravelTime * 0.99));
+  const minCandidate = Math.max(0.0005, Math.min(0.004, maxCandidate * 0.25));
+  let bestDt = Math.min(targetDtSec, maxCandidate);
   let bestMaxDev = Infinity;
 
-  const maxCandidate = Math.max(0.006, Math.min(0.03, minPipeTravelTime));
-  for (let candidate = 0.004; candidate <= maxCandidate; candidate += 0.0002) {
+  const numSteps = 80;
+  const stepDt = Math.max(1e-4, (maxCandidate - minCandidate) / numSteps);
+  for (let i = 0; i <= numSteps; i++) {
+    const candidate = minCandidate + i * stepDt;
     let maxDev = 0;
     for (const p of network.pipes) {
-      const a0 = getMaterialWaveSpeed(p.material, p.diameter);
+      const a0 = resolveWaveSpeed(p);
       const L = Math.max(5.0, p.length);
       const N = Math.max(1, Math.round(L / (a0 * candidate)));
       const aAdj = L / (N * candidate);
@@ -154,29 +151,27 @@ export function discretizeNetworkForMoc(
     if (maxDev < bestMaxDev) {
       bestMaxDev = maxDev;
       bestDt = candidate;
-      if (maxDev < 0.03) break; // Found very tight match (< 3%)
+      if (maxDev <= 0.02) break;
     }
   }
 
   const dtSec = bestDt;
 
   const reaches: MocPipeReach[] = network.pipes.map((p) => {
-    const a0 = getMaterialWaveSpeed(p.material, p.diameter);
+    const a0 = resolveWaveSpeed(p);
     const D = Math.max(0.05, p.diameter / 1000.0);
     const A = (Math.PI * D * D) / 4.0;
     const L = Math.max(5.0, p.length);
     const f = getMaterialFrictionFactor(p.material);
 
-    // Number of sections: N = round(L / (a0 * dt))
     let N = Math.max(1, Math.round(L / (a0 * dtSec)));
-    // Adjusted wave speed a_adj = L / (N * dt)
     let aAdj = L / (N * dtSec);
-
-    // If aAdj deviation > 5%, adjust N
-    const dev = Math.abs(aAdj - a0) / a0;
-    if (dev > 0.05) {
-      if (aAdj > a0) N += 1;
-      else if (N > 1) N -= 1;
+    if (Math.abs(aAdj - a0) / a0 > 0.05) {
+      const nUp = N + 1;
+      const nDn = Math.max(1, N - 1);
+      const devUp = Math.abs(L / (nUp * dtSec) - a0) / a0;
+      const devDn = Math.abs(L / (nDn * dtSec) - a0) / a0;
+      N = devUp < devDn ? nUp : nDn;
       aAdj = L / (N * dtSec);
     }
 
@@ -186,7 +181,7 @@ export function discretizeNetworkForMoc(
 
     return {
       pipeId: p.id,
-      material: p.material || 'DI',
+      material: p.material || (p.diameter >= 250 ? 'Ductile Iron' : 'PVC'),
       lengthM: L,
       diameterM: D,
       areaM2: A,
@@ -214,38 +209,50 @@ export function runMocTransientSimulation(
   options: MocSimulationOptions
 ): MocTransientResult {
   const { dtSec, reaches } = discretizeNetworkForMoc(network);
-  const reachMap = new Map<string, MocPipeReach>();
-  for (const r of reaches) reachMap.set(r.pipeId, r);
+  const pipeById = new Map<string, WaterPipe>(network.pipes.map((p) => [p.id, p]));
+  const nodeElevMap = new Map<string, number>();
+  for (const j of network.junctions) nodeElevMap.set(j.id, j.elevation);
+  for (const r of network.reservoirs) nodeElevMap.set(r.id, r.elevation);
+  for (const t of network.tanks) nodeElevMap.set(t.id, t.elevation);
 
-  // Map reach grid nodes: reach states stored as array of sections [0 .. N]
+  const junctionMap = new Map<string, WaterJunction>(network.junctions.map((j) => [j.id, j]));
+  const reservoirMap = new Map<string, WaterReservoir>(network.reservoirs.map((r) => [r.id, r]));
+  const tankMap = new Map<string, WaterTank>(network.tanks.map((t) => [t.id, t]));
+
+  // Calibrate steady-state reach resistance R_eq to preserve t=0 steady equilibrium
+  const steadyResistances = new Map<string, number>();
+
   type ReachState = {
-    H: Float64Array; // Head at nodes 0..N
-    Q: Float64Array; // Flow at nodes 0..N
+    H: Float64Array;
+    Q: Float64Array;
     cavityVol: Float64Array;
   };
 
   const currentStates = new Map<string, ReachState>();
   const nextStates = new Map<string, ReachState>();
 
-  // Envelopes
   const envMaxH = new Map<string, number>();
   const envMinH = new Map<string, number>();
   const maxCavityMap = new Map<string, number>();
   const joukowskyMap = new Map<string, number>();
 
-  // Initialize reach states from steady-state
   for (const r of reaches) {
-    const pipe = network.pipes.find((p) => p.id === r.pipeId)!;
+    const pipe = pipeById.get(r.pipeId)!;
     const hStart = steadyHeads.get(pipe.startNodeId) ?? 50.0;
     const hEnd = steadyHeads.get(pipe.endNodeId) ?? 48.0;
-    const flowLps = steadyFlowsLps.get(pipe.id) ?? 0.0;
+    const flowLps = pipe.status === 'CLOSED' ? 0.0 : (steadyFlowsLps.get(pipe.id) ?? 0.0);
     const qM3s = flowLps / 1000.0;
+
+    if (Math.abs(qM3s) > 1e-4 && (hStart - hEnd) * qM3s > 1e-4) {
+      steadyResistances.set(r.pipeId, Math.abs(hStart - hEnd) / (r.numSections * qM3s * qM3s));
+    } else {
+      steadyResistances.set(r.pipeId, r.resistanceR);
+    }
 
     const N = r.numSections;
     const curH = new Float64Array(N + 1);
     const curQ = new Float64Array(N + 1);
     const curCav = new Float64Array(N + 1);
-
     const nxtH = new Float64Array(N + 1);
     const nxtQ = new Float64Array(N + 1);
     const nxtCav = new Float64Array(N + 1);
@@ -261,10 +268,8 @@ export function runMocTransientSimulation(
     currentStates.set(r.pipeId, { H: curH, Q: curQ, cavityVol: curCav });
     nextStates.set(r.pipeId, { H: nxtH, Q: nxtQ, cavityVol: nxtCav });
 
-    // Theoretical instantaneous Joukowsky surge Delta H = a * Delta V / g
     const v0 = Math.abs(qM3s) / r.areaM2;
-    const dHJoukowsky = (r.adjustedWaveSpeedMPerS * v0) / G;
-    joukowskyMap.set(r.pipeId, dHJoukowsky);
+    joukowskyMap.set(r.pipeId, (r.adjustedWaveSpeedMPerS * v0) / G);
 
     envMaxH.set(pipe.startNodeId, Math.max(envMaxH.get(pipe.startNodeId) ?? -Infinity, hStart));
     envMaxH.set(pipe.endNodeId, Math.max(envMaxH.get(pipe.endNodeId) ?? -Infinity, hEnd));
@@ -280,62 +285,96 @@ export function runMocTransientSimulation(
   let globalMaxNegativeSurge = 0.0;
   let cavitationOccurred = false;
 
-  // Air vessel state if enabled (Eq. 2.7)
-  let airVesselAirVolM3 = options.airVesselInitialVolumeM3 || 2.5;
-  const p0AbsM = 60.0; // Initial absolute pressure head (gauge + 10m)
-  const cVesselConst = p0AbsM * Math.pow(airVesselAirVolM3, 1.2);
+  const activeTrippingPump: WaterPump | undefined =
+    network.pumps.find((pmp) => pmp.id === options.trippingPumpId) ?? network.pumps[0];
+  const suctionNodeId = activeTrippingPump?.startNodeId;
+  const dischargeNodeId = activeTrippingPump?.endNodeId;
+  const hSuctionSteady = suctionNodeId ? (steadyHeads.get(suctionNodeId) ?? 40.0) : 40.0;
+  const hDischargeSteady = dischargeNodeId ? (steadyHeads.get(dischargeNodeId) ?? 60.0) : 60.0;
+  const zDischarge = dischargeNodeId ? (nodeElevMap.get(dischargeNodeId) ?? 30.0) : 30.0;
+  const pumpSteadyBoost = Math.max(5.0, hDischargeSteady - hSuctionSteady);
+  const pumpSteadyFlowM3s = Math.max(
+    0.001,
+    Math.abs((activeTrippingPump?.operatingFlow ?? (activeTrippingPump?.designFlow ?? 50))) / 1000.0
+  );
 
-  // Time marching
+  // Target SINGLE pipe for VALVE_CLOSURE (explicit ID, active pump discharge main, or primary trunk pipe)
+  let targetClosurePipeId = options.closingValvePipeId;
+  if (!targetClosurePipeId && options.scenario === 'VALVE_CLOSURE') {
+    const pumpMain = dischargeNodeId
+      ? network.pipes.find((p) => p.status !== 'CLOSED' && p.startNodeId === dischargeNodeId)
+      : undefined;
+    const trunk = [...network.pipes]
+      .filter((p) => p.status !== 'CLOSED')
+      .sort((a, b) => Math.abs(steadyFlowsLps.get(b.id) ?? 0) - Math.abs(steadyFlowsLps.get(a.id) ?? 0))[0];
+    targetClosurePipeId = pumpMain?.id ?? trunk?.id;
+  }
+
+  // Dynamic tank water surface heads [m MSL]
+  const tankHeads = new Map<string, number>();
+  for (const t of network.tanks) {
+    tankHeads.set(t.id, t.elevation + t.initialLevel);
+  }
+
+  // Hydro-pneumatic surge vessel state initialized at real absolute pressure P_abs = (H - z + 10.13) m
+  let airVesselAirVolM3 = Math.max(0.25, options.airVesselInitialVolumeM3 ?? 2.5);
+  const initialAirVolM3 = airVesselAirVolM3;
+  const maxGasVolM3 = initialAirVolM3 * 2.5;
+  const minGasVolM3 = Math.max(0.1, initialAirVolM3 * 0.25);
+  const hAtmM = 10.13;
+  const p0AbsM = Math.max(12.0, hDischargeSteady - zDischarge + hAtmM);
+  const polytropicExp = 1.2;
+  const cVesselConst = p0AbsM * Math.pow(initialAirVolM3, polytropicExp);
+  const orificeLossCoeff = options.airVesselOrificeLossCoeff ?? 5.0;
+
+  let pumpAlpha = 1.0;
+
   for (let step = 0; step < totalSteps; step++) {
     const t = step * dtSec;
 
-    // 1. Solve Interior Nodes via MOC C+ and C- Compatibility (Eq. 2.3)
+    // 1. Interior Nodes via MOC C+/C- Compatibility & DVCM with exact MSL vapor datum
     for (const r of reaches) {
+      const pipe = pipeById.get(r.pipeId)!;
       const cur = currentStates.get(r.pipeId)!;
       const nxt = nextStates.get(r.pipeId)!;
       const N = r.numSections;
       const B = r.impedanceB;
-      const R = r.resistanceR;
+      const R = steadyResistances.get(r.pipeId) ?? r.resistanceR;
+
+      if (pipe.status === 'CLOSED') {
+        nxt.Q.fill(0.0);
+        nxt.H.set(cur.H);
+        nxt.cavityVol.fill(0.0);
+        continue;
+      }
+
+      const zStart = nodeElevMap.get(pipe.startNodeId) ?? 0.0;
+      const zEnd = nodeElevMap.get(pipe.endNodeId) ?? zStart;
 
       for (let s = 1; s < N; s++) {
-        // C+ from node (s-1)
-        const hA = cur.H[s - 1];
-        const qA = cur.Q[s - 1];
-        const CP = hA + B * qA - R * qA * Math.abs(qA);
+        const CP = cur.H[s - 1] + B * cur.Q[s - 1] - R * cur.Q[s - 1] * Math.abs(cur.Q[s - 1]);
+        const CM = cur.H[s + 1] - B * cur.Q[s + 1] + R * cur.Q[s + 1] * Math.abs(cur.Q[s + 1]);
 
-        // C- from node (s+1)
-        const hB = cur.H[s + 1];
-        const qB = cur.Q[s + 1];
-        const CM = hB - B * qB + R * qB * Math.abs(qB);
-
-        // Standard interior solution
         let hp = 0.5 * (CP + CM);
         let qp = (CP - CM) / (2.0 * B);
-
-        // 2. Discrete Vapor Cavity Model (DVCM) check (Eq. 2.5)
         let cavVol = cur.cavityVol[s];
-        if (hp <= H_VAP_GAUGE || cavVol > 0) {
+
+        const zNode = zStart + (zEnd - zStart) * (s / N);
+        const hVapMsl = zNode + H_VAP_GAUGE;
+
+        if (hp <= hVapMsl || cavVol > 0.0) {
           cavitationOccurred = true;
-          // Clamp head to vapor pressure head
-          hp = H_VAP_GAUGE;
-
-          // Flow entering and leaving the cavity
-          const qIn = (CP - H_VAP_GAUGE) / B;
-          const qOut = (H_VAP_GAUGE - CM) / (-B);
-
-          // Integrate cavity volume: Delta V_cav = (Qout - Qin) * dt
-          const dV = (qOut - qIn) * dtSec;
-          cavVol = Math.max(0.0, cavVol + dV);
-
-          // If cavity collapses (cavVol <= 0), water columns impact: pressure spike
-          if (cavVol <= 0.0 && cur.cavityVol[s] > 0.0) {
-            const deltaVCol = Math.abs(qOut - qIn) / r.areaM2;
-            const shockSpike = (r.adjustedWaveSpeedMPerS * deltaVCol) / (2.0 * G);
-            hp = H_VAP_GAUGE + shockSpike;
+          const qIn = (CP - hVapMsl) / B;
+          const qOut = (hVapMsl - CM) / B;
+          cavVol = cur.cavityVol[s] + (qOut - qIn) * dtSec;
+          if (cavVol > 0.0) {
+            hp = hVapMsl;
             qp = 0.5 * (qIn + qOut);
-            cavVol = 0.0;
           } else {
-            qp = 0.5 * (qIn + qOut);
+            // Cavity closed: liquid impact obeys full water compatibility
+            cavVol = 0.0;
+            hp = Math.max(hVapMsl, 0.5 * (CP + CM));
+            qp = (CP - CM) / (2.0 * B);
           }
         }
 
@@ -345,110 +384,233 @@ export function runMocTransientSimulation(
       }
     }
 
-    // 2. Boundary Conditions (Valves, Reservoirs, Tanks, Pumps)
-    const activeTrippingPump = network.pumps.find(
-      (pmp) => pmp.id === options.trippingPumpId
-    ) ?? network.pumps[0];
+    // Pump rundown dynamics for PUMP_TRIP
+    if (options.scenario === 'PUMP_TRIP' && activeTrippingPump) {
+      const tripTime = Math.max(0.2, options.targetPumpTripTimeSec ?? 2.0);
+      const qFrac = Math.min(1.5, Math.max(0.0, pumpAlpha));
+      const decel = (dtSec / tripTime) * (0.45 + 0.55 * qFrac * qFrac);
+      pumpAlpha = Math.max(0.0, pumpAlpha - decel);
+    }
 
-    const suctionNodeId = activeTrippingPump?.startNodeId;
-    const dischargeNodeId = activeTrippingPump?.endNodeId;
-    const hSuctionSteady = suctionNodeId ? (steadyHeads.get(suctionNodeId) ?? 40.0) : 40.0;
-    const hDischargeSteady = dischargeNodeId ? (steadyHeads.get(dischargeNodeId) ?? 60.0) : 60.0;
-    const pumpSteadyBoost = Math.max(5.0, hDischargeSteady - hSuctionSteady);
-
+    // 2. Precompute C+ at s=N and C- at s=0 for all active reaches
+    const reachCP = new Map<string, number>();
+    const reachCM = new Map<string, number>();
     for (const r of reaches) {
-      const pipe = network.pipes.find((p) => p.id === r.pipeId)!;
+      const pipe = pipeById.get(r.pipeId)!;
+      if (pipe.status === 'CLOSED') continue;
       const cur = currentStates.get(r.pipeId)!;
-      const nxt = nextStates.get(r.pipeId)!;
       const N = r.numSections;
       const B = r.impedanceB;
-      const R = r.resistanceR;
+      const R = steadyResistances.get(r.pipeId) ?? r.resistanceR;
+      reachCP.set(r.pipeId, cur.H[N - 1] + B * cur.Q[N - 1] - R * cur.Q[N - 1] * Math.abs(cur.Q[N - 1]));
+      reachCM.set(r.pipeId, cur.H[1] - B * cur.Q[1] + R * cur.Q[1] * Math.abs(cur.Q[1]));
+    }
 
-      // --- Downstream End of Pipe (s = N) ---
-      // C+ invariant from (N-1)
-      const hA = cur.H[N - 1];
-      const qA = cur.Q[N - 1];
-      const CP = hA + B * qA - R * qA * Math.abs(qA);
+    // Track reaches whose boundary values are explicitly set by valve closure or pump trip
+    const prescribedOutAtNode = new Map<string, number>(); // net prescribed inflow (+m3/s) into junction
+    const handledStartReaches = new Set<string>();
+    const handledEndReaches = new Set<string>();
 
-      if (options.scenario === 'VALVE_CLOSURE' && (!options.closingValvePipeId || options.closingValvePipeId === pipe.id)) {
-        // Closing valve at pipe outlet
-        const tc = options.targetValveClosureTimeSec || 1.5;
-        // Relative valve opening tau(t) linear decrease from 1 to 0
+    // Valve closure boundary at downstream end (s=N) of single targeted pipe
+    if (options.scenario === 'VALVE_CLOSURE' && targetClosurePipeId) {
+      const r = reaches.find((rx) => rx.pipeId === targetClosurePipeId);
+      const pipe = r ? pipeById.get(r.pipeId) : undefined;
+      if (r && pipe && pipe.status !== 'CLOSED') {
+        const nxt = nextStates.get(r.pipeId)!;
+        const N = r.numSections;
+        const B = r.impedanceB;
+        const CP = reachCP.get(r.pipeId)!;
+        const tc = Math.max(0.01, options.targetValveClosureTimeSec ?? 1.5);
         const tau = Math.max(0.0, 1.0 - t / tc);
-        const q0 = cur.Q[0];
-        const h0 = steadyHeads.get(pipe.startNodeId) ?? 50.0;
-        const Cv = (q0 * q0 * tau * tau) / Math.max(1.0, 2.0 * h0);
+        const hDownRef = steadyHeads.get(pipe.endNodeId) ?? 40.0;
+        const q0 = Math.max(0.001, Math.abs((steadyFlowsLps.get(pipe.id) ?? 10) / 1000.0));
+        const dHvOpen = 0.25 * Math.pow(q0 / r.areaM2, 2) / (2.0 * G);
 
-        if (tau <= 0.0) {
-          // Closed valve: Q = 0, H = CP (Joukowsky upsurge!)
+        if (tau <= 1e-4) {
           nxt.Q[N] = 0.0;
           nxt.H[N] = CP;
         } else {
-          // Parabolic valve characteristic: Q = -B*Cv + sqrt((B*Cv)^2 + 2*Cv*CP)
-          const qValv = -B * Cv + Math.sqrt(B * B * Cv * Cv + 2.0 * Cv * Math.max(0.0, CP));
+          const Rv = Math.max(1e-4, dHvOpen / (tau * tau * q0 * q0));
+          const deltaCP = CP - hDownRef;
+          let qValv = 0.0;
+          if (deltaCP > 0.0) {
+            qValv = (-B + Math.sqrt(B * B + 4.0 * Rv * deltaCP)) / (2.0 * Rv);
+          }
           nxt.Q[N] = qValv;
           nxt.H[N] = CP - B * qValv;
         }
-      } else if (options.scenario === 'PUMP_TRIP' && activeTrippingPump && pipe.endNodeId === suctionNodeId) {
-        // Suction side of tripping pump: flow decelerates into pump
-        const tripTime = options.targetPumpTripTimeSec || 2.0;
-        const speedRatio = Math.max(0.0, 1.0 - t / tripTime);
-        const qDecay = (steadyFlowsLps.get(pipe.id) ?? 0.0) / 1000.0 * speedRatio;
-        nxt.Q[N] = qDecay;
-        nxt.H[N] = CP - B * qDecay;
+        handledEndReaches.add(r.pipeId);
+        prescribedOutAtNode.set(pipe.endNodeId, (prescribedOutAtNode.get(pipe.endNodeId) ?? 0.0) + nxt.Q[N]);
+      }
+    }
+
+    // Pump trip boundary at suction & discharge junctions
+    let pumpTripDischargeQ = 0.0;
+    if (options.scenario === 'PUMP_TRIP' && activeTrippingPump && dischargeNodeId) {
+      const hDelivered = hSuctionSteady + pumpSteadyBoost * pumpAlpha * pumpAlpha;
+      const outReaches = reaches.filter((rx) => pipeById.get(rx.pipeId)?.startNodeId === dischargeNodeId && pipeById.get(rx.pipeId)?.status !== 'CLOSED');
+      const inReaches = reaches.filter((rx) => pipeById.get(rx.pipeId)?.endNodeId === dischargeNodeId && !handledEndReaches.has(rx.pipeId) && pipeById.get(rx.pipeId)?.status !== 'CLOSED');
+
+      let sumInvB = 0.0;
+      let sumCompat = 0.0;
+      for (const rr of outReaches) {
+        sumInvB += 1.0 / rr.impedanceB;
+        sumCompat += reachCM.get(rr.pipeId)! / rr.impedanceB;
+      }
+      for (const rr of inReaches) {
+        sumInvB += 1.0 / rr.impedanceB;
+        sumCompat += reachCP.get(rr.pipeId)! / rr.impedanceB;
+      }
+
+      const demDis = (junctionMap.get(dischargeNodeId)?.baseDemand ?? 0.0) / 1000.0;
+      // Estimate pump flow against coupled header head H_d: if H_unforced < hDelivered pump supplies positive Q
+      const hPassive = sumInvB > 0 ? (sumCompat - demDis) / sumInvB : hDischargeSteady;
+      if (hDelivered > hPassive && pumpAlpha > 0.02) {
+        const pumpSlope = pumpSteadyBoost / Math.pow(pumpSteadyFlowM3s, 2);
+        // Solve H_d = (sumCompat + Q_p - demDis)/sumInvB with H_d = hDelivered - slope * Q_p^2 roughly, bounded non-negative
+        const qEst = Math.min(pumpSteadyFlowM3s * Math.max(0.1, pumpAlpha * 1.15), Math.sqrt(Math.max(0.0, (hDelivered - hPassive) / Math.max(1.0, pumpSlope))));
+        pumpTripDischargeQ = Math.max(0.0, qEst);
       } else {
-        // Connected to reservoir, tank, or downstream junction
-        const endRes = network.reservoirs.find((res) => res.id === pipe.endNodeId);
-        if (endRes) {
-          // Constant head reservoir
-          nxt.H[N] = endRes.totalHead;
-          nxt.Q[N] = (CP - endRes.totalHead) / B;
-        } else {
-          // Downstream junction: continuity with C-
-          nxt.H[N] = cur.H[N];
-          nxt.Q[N] = (CP - nxt.H[N]) / B;
+        // Non-return check valve slams shut preventing reverse flow through tripped pump
+        pumpTripDischargeQ = 0.0;
+      }
+
+      let qVesselOut = 0.0;
+      if (options.hasAirVessel && sumInvB > 0) {
+        const pVesselAbs = cVesselConst / Math.pow(Math.max(minGasVolM3, Math.min(maxGasVolM3, airVesselAirVolM3)), polytropicExp);
+        const hVesselInternal = zDischarge + pVesselAbs - hAtmM;
+        // Coupling with orifice resistance: positive qVesselOut discharges water out of vessel into node (increasing air volume)
+        const hTrial = (sumCompat + pumpTripDischargeQ - demDis) / sumInvB;
+        const dhV = hVesselInternal - hTrial;
+        const rOrif = orificeLossCoeff / Math.pow(rAreaRef(outReaches[0]), 2) / (2.0 * G);
+        if (Math.abs(dhV) > 1e-5) {
+          const sign = dhV >= 0 ? 1 : -1;
+          const linB = 1.0 / Math.max(1e-6, sumInvB);
+          qVesselOut = sign * ((-linB + Math.sqrt(linB * linB + 4.0 * Math.max(1e-3, rOrif) * Math.abs(dhV))) / (2.0 * Math.max(1e-3, rOrif)));
+        }
+        airVesselAirVolM3 = Math.max(minGasVolM3, Math.min(maxGasVolM3, airVesselAirVolM3 + qVesselOut * dtSec));
+      }
+
+      const netHDis =
+        sumInvB > 0 ? (sumCompat + pumpTripDischargeQ + qVesselOut - demDis) / sumInvB : hDelivered;
+      const zDis = nodeElevMap.get(dischargeNodeId) ?? zDischarge;
+      const hDisClamped = Math.max(zDis + H_VAP_GAUGE, netHDis);
+
+      for (const rr of outReaches) {
+        const nxt = nextStates.get(rr.pipeId)!;
+        const CM = reachCM.get(rr.pipeId)!;
+        nxt.H[0] = hDisClamped;
+        nxt.Q[0] = (hDisClamped - CM) / rr.impedanceB;
+        handledStartReaches.add(rr.pipeId);
+      }
+      for (const rr of inReaches) {
+        const nxt = nextStates.get(rr.pipeId)!;
+        const N = rr.numSections;
+        const CP = reachCP.get(rr.pipeId)!;
+        nxt.H[N] = hDisClamped;
+        nxt.Q[N] = (CP - hDisClamped) / rr.impedanceB;
+        handledEndReaches.add(rr.pipeId);
+      }
+      if (suctionNodeId) {
+        prescribedOutAtNode.set(suctionNodeId, (prescribedOutAtNode.get(suctionNodeId) ?? 0.0) - pumpTripDischargeQ);
+      }
+    }
+
+    // 3. Coupled Boundary Solution for Reservoirs, Tanks, and ALL Internal Junctions
+    const touchedNodes = new Set<string>();
+    for (const r of reaches) {
+      const pipe = pipeById.get(r.pipeId)!;
+      if (pipe.status === 'CLOSED') continue;
+      touchedNodes.add(pipe.startNodeId);
+      touchedNodes.add(pipe.endNodeId);
+    }
+
+    for (const nodeId of touchedNodes) {
+      const incoming = reaches.filter((rx) => {
+        const p = pipeById.get(rx.pipeId)!;
+        return p.status !== 'CLOSED' && p.endNodeId === nodeId && !handledEndReaches.has(rx.pipeId);
+      });
+      const outgoing = reaches.filter((rx) => {
+        const p = pipeById.get(rx.pipeId)!;
+        return p.status !== 'CLOSED' && p.startNodeId === nodeId && !handledStartReaches.has(rx.pipeId);
+      });
+      if (incoming.length === 0 && outgoing.length === 0) continue;
+
+      const res = reservoirMap.get(nodeId);
+      const tnk = tankMap.get(nodeId);
+      let HNode: number;
+
+      if (res) {
+        HNode = res.totalHead;
+      } else if (tnk) {
+        HNode = tankHeads.get(tnk.id) ?? (tnk.elevation + tnk.initialLevel);
+      } else {
+        let sumInvB = 0.0;
+        let sumCompat = 0.0;
+        for (const rr of incoming) {
+          sumInvB += 1.0 / rr.impedanceB;
+          sumCompat += reachCP.get(rr.pipeId)! / rr.impedanceB;
+        }
+        for (const rr of outgoing) {
+          sumInvB += 1.0 / rr.impedanceB;
+          sumCompat += reachCM.get(rr.pipeId)! / rr.impedanceB;
+        }
+        const demM3s = (junctionMap.get(nodeId)?.baseDemand ?? 0.0) / 1000.0;
+        const prescNet = prescribedOutAtNode.get(nodeId) ?? 0.0;
+        HNode = sumInvB > 0 ? (sumCompat - demM3s + prescNet) / sumInvB : (steadyHeads.get(nodeId) ?? 50.0);
+
+        const zNode = nodeElevMap.get(nodeId) ?? 0.0;
+        const hVapNode = zNode + H_VAP_GAUGE;
+        if (HNode < hVapNode) {
+          cavitationOccurred = true;
+          HNode = hVapNode;
         }
       }
 
-      // --- Upstream End of Pipe (s = 0) ---
-      // C- invariant from node 1
-      const hB = cur.H[1];
-      const qB = cur.Q[1];
-      const CM = hB - B * qB + R * qB * Math.abs(qB);
-
-      const startRes = network.reservoirs.find((res) => res.id === pipe.startNodeId);
-      const isDischargeOfTrippingPump = options.scenario === 'PUMP_TRIP' && activeTrippingPump && pipe.startNodeId === dischargeNodeId;
-
-      if (isDischargeOfTrippingPump) {
-        // Pump trip rundown (Eq. 2.6): rotational deceleration
-        const tripTime = options.targetPumpTripTimeSec || 2.0;
-        const speedRatio = Math.max(0.0, 1.0 - t / tripTime); // alpha = N / NR
-        const hDelivered = hSuctionSteady + pumpSteadyBoost * speedRatio * speedRatio;
-
-        // Apply hydro-pneumatic surge vessel if present (Eq. 2.7)
-        if (options.hasAirVessel) {
-          // P_abs * V^1.2 = const -> dampens head drop
-          const pAbs = cVesselConst / Math.pow(Math.max(0.5, airVesselAirVolM3), 1.2);
-          const hVessel = Math.max(hSuctionSteady, pAbs - 10.0); // Gauge head
-          nxt.H[0] = Math.max(hDelivered, 0.35 * hDelivered + 0.65 * hVessel);
-          nxt.Q[0] = (nxt.H[0] - CM) / B;
-          // Air volume change
-          airVesselAirVolM3 += (nxt.Q[0] * dtSec);
+      let tankNetInflow = 0.0;
+      for (const rr of incoming) {
+        const nxt = nextStates.get(rr.pipeId)!;
+        const pipe = pipeById.get(rr.pipeId)!;
+        const N = rr.numSections;
+        const CP = reachCP.get(rr.pipeId)!;
+        let q = (CP - HNode) / rr.impedanceB;
+        if (pipe.status === 'CV' && q < 0) {
+          q = 0;
+          nxt.H[N] = CP;
         } else {
-          nxt.H[0] = hDelivered;
-          nxt.Q[0] = (hDelivered - CM) / B;
+          nxt.H[N] = HNode;
         }
-      } else if (startRes) {
-        // Upstream reservoir: constant head
-        nxt.H[0] = startRes.totalHead;
-        nxt.Q[0] = (startRes.totalHead - CM) / B;
-      } else {
-        // Upstream junction
-        nxt.H[0] = cur.H[0];
-        nxt.Q[0] = (nxt.H[0] - CM) / B;
+        nxt.Q[N] = q;
+        tankNetInflow += q;
+      }
+      for (const rr of outgoing) {
+        const nxt = nextStates.get(rr.pipeId)!;
+        const pipe = pipeById.get(rr.pipeId)!;
+        const CM = reachCM.get(rr.pipeId)!;
+        let q = (HNode - CM) / rr.impedanceB;
+        if (pipe.status === 'CV' && q < 0) {
+          q = 0;
+          nxt.H[0] = CM;
+        } else {
+          nxt.H[0] = HNode;
+        }
+        nxt.Q[0] = q;
+        tankNetInflow -= q;
       }
 
-      // Track surge delta H across all sections of this reach
+      if (tnk) {
+        const tArea = Math.PI * Math.pow(Math.max(1.0, tnk.diameter) * 0.5, 2);
+        const minH = tnk.elevation + tnk.minLevel;
+        const maxH = tnk.elevation + tnk.maxLevel;
+        tankHeads.set(tnk.id, Math.max(minH, Math.min(maxH, HNode + (tankNetInflow * dtSec) / tArea)));
+      }
+    }
+
+    // Track surge envelopes across all sections of all reaches
+    for (const r of reaches) {
+      const pipe = pipeById.get(r.pipeId)!;
+      const nxt = nextStates.get(r.pipeId)!;
+      const N = r.numSections;
       const hStart0 = steadyHeads.get(pipe.startNodeId) ?? 50.0;
       const hEnd0 = steadyHeads.get(pipe.endNodeId) ?? 48.0;
 
@@ -460,7 +622,6 @@ export function runMocTransientSimulation(
         if (hDeltaNeg > globalMaxNegativeSurge) globalMaxNegativeSurge = hDeltaNeg;
       }
 
-      // Update envelopes
       envMaxH.set(pipe.startNodeId, Math.max(envMaxH.get(pipe.startNodeId) ?? -Infinity, nxt.H[0]));
       envMaxH.set(pipe.endNodeId, Math.max(envMaxH.get(pipe.endNodeId) ?? -Infinity, nxt.H[N]));
       envMinH.set(pipe.startNodeId, Math.min(envMinH.get(pipe.startNodeId) ?? Infinity, nxt.H[0]));
@@ -521,4 +682,8 @@ export function runMocTransientSimulation(
     pipeJoukowskyHeads: joukowskyMap,
     timeSeries,
   };
+}
+
+function rAreaRef(r?: MocPipeReach): number {
+  return Math.max(0.01, r?.areaM2 ?? 0.05);
 }

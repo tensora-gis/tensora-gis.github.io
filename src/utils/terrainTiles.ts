@@ -134,7 +134,7 @@ async function fetchTilePixels(
  * delineations walk the same tiles, so this cache does nearly all the work
  * after the first request.
  */
-const tileCache = new Map<string, TerrainTile | null>();
+const tileCache = new Map<string, TerrainTile>();
 const TILE_CACHE_LIMIT = 600;
 
 async function getTile(z: number, x: number, y: number): Promise<TerrainTile | null> {
@@ -142,8 +142,9 @@ async function getTile(z: number, x: number, y: number): Promise<TerrainTile | n
   if (tileCache.has(key)) return tileCache.get(key)!;
 
   const data = await fetchTilePixels(z, x, y);
-  const tile: TerrainTile | null = data ? { z, x, y, data } : null;
+  if (!data) return null; // Never cache transient fetch failures
 
+  const tile: TerrainTile = { z, x, y, data };
   if (tileCache.size >= TILE_CACHE_LIMIT) {
     const oldest = tileCache.keys().next().value;
     if (oldest !== undefined) tileCache.delete(oldest);
@@ -152,11 +153,12 @@ async function getTile(z: number, x: number, y: number): Promise<TerrainTile | n
   return tile;
 }
 
-/** Reads one pixel from a tile, or null when out of range. */
+/** Reads one pixel from a tile, or null when out of range or transparent nodata. */
 function pixelAt(tile: TerrainTile, px: number, py: number): number | null {
   if (px < 0 || py < 0 || px >= TILE_SIZE || py >= TILE_SIZE) return null;
   const i = (py * TILE_SIZE + px) * 4;
   const { data } = tile;
+  if (data[i + 3] === 0) return null;
   return decodeTerrarium(data[i], data[i + 1], data[i + 2]);
 }
 

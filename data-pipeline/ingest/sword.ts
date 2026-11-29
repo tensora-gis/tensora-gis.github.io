@@ -16,13 +16,14 @@ export interface SwordReach {
 }
 
 export function parseSwordTopologyRecord(raw: any): SwordReach {
+  const numOr = (v: unknown, fb: number) => (v !== undefined && v !== null && Number.isFinite(Number(v)) ? Number(v) : fb);
   return {
-    reachId: String(raw.reach_id || raw.id),
-    riverName: String(raw.river_name || raw.name || 'Unnamed River'),
-    strahlerOrder: Number(raw.strahler_order || raw.order || 5),
-    nextDownstreamReachId: raw.next_down ? String(raw.next_down) : undefined,
+    reachId: String(raw.reach_id ?? raw.id),
+    riverName: String(raw.river_name ?? raw.name ?? 'Unnamed River'),
+    strahlerOrder: numOr(raw.strahler_order ?? raw.order, 1),
+    nextDownstreamReachId: raw.next_down != null ? String(raw.next_down) : undefined,
     coordinates: Array.isArray(raw.coords) ? raw.coords : [],
-    lengthM: Number(raw.length_m || 3000),
-    slopeMmPerKm: Number(raw.slope || 100),
+    lengthM: numOr(raw.length_m, 0),
+    slopeMmPerKm: numOr(raw.slope, 100),
   };
 }

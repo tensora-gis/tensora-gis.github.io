@@ -49,69 +49,101 @@ export async function sampleLidarTerrainForMesh(
   mesh: RiverGridMesh,
   options: LidarSampleOptions = {}
 ): Promise<RiverGridMesh> {
-  const carveDepth = options.carveDepthM || Math.max(1.2, Math.min(6.5, mesh.meanWidthM * 0.035));
-  const channelN = options.channelManningN || 0.030;
-  const floodplainN = options.floodplainManningN || 0.065;
-  const channelRatio = options.channelWidthRatio || 0.6;
+  const carveDepth = options.carveDepthM ?? Math.max(1.2, Math.min(6.5, mesh.meanWidthM * 0.035));
+  const channelN = options.channelManningN ?? 0.030;
+  const floodplainN = options.floodplainManningN ?? 0.065;
+  const channelRatio = options.channelWidthRatio ?? 0.6;
 
-  // Probe both cell centroids and edge nodes for high-fidelity terrain mapping
+  // Probe cell centroids for ground terrain elevations
   const points = mesh.cells.map((c) => ({ lat: c.centerLat, lng: c.centerLng }));
   const bulkResult = await fetchBulkElevations(points);
   const elevs = bulkResult.elevations;
 
-  let validCount = 0;
-  let minElev = Infinity;
-  let maxElev = -Infinity;
-
+  const nx = mesh.nx;
   const ny = mesh.ny;
   const halfNy = (ny - 1) * 0.5;
 
-  // Fill any missing DEM values along station profiles via linear interpolation
-  const cleanElevs = [...elevs];
-  for (let idx = 0; idx < cleanElevs.length; idx++) {
-    if (cleanElevs[idx] === null || !isFinite(cleanElevs[idx]!)) {
-      // Find nearest valid elevation
-      let prevValid: number | null = null;
-      let nextValid: number | null = null;
-      for (let p = idx - 1; p >= 0; p--) {
-        if (cleanElevs[p] !== null && isFinite(cleanElevs[p]!)) {
-          prevValid = cleanElevs[p];
+  const originalValidMask = elevs.map((v) => v !== null && isFinite(v));
+  const originalValidCount = originalValidMask.filter(Boolean).length;
+
+  // Never fabricate 100% coverage or double-carve existing channel when offline/failed DEM returns no valid data
+  if (originalValidCount === 0) {
+    mesh.lidarMetadata = {
+      source: 'DEM Unavailable (Existing Bed Retained)',
+      coveragePct: 0,
+      pointCount: 0,
+      meanResolutionM: mesh.reachLengthM / Math.max(1, nx),
+      verticalDatum: 'Model Input Datum',
+      appliedAtIso: new Date().toISOString(),
+    };
+    mesh.surveyedBathymetryApplied = false;
+    return mesh;
+  }
+
+  let minElev = Infinity;
+  let maxElev = -Infinity;
+  for (let idx = 0; idx < elevs.length; idx++) {
+    if (originalValidMask[idx]) {
+      const v = elevs[idx]!;
+      if (v < minElev) minElev = v;
+      if (v > maxElev) maxElev = v;
+    }
+  }
+
+  // Fill isolated missing DEM values in 2D grid order: first longitudinally (same lateral j),
+  // then laterally within the same station i (so opposite banks never cross-contaminate).
+  const cleanElevs: (number | null)[] = [...elevs];
+  for (let i = 0; i < nx; i++) {
+    for (let j = 0; j < ny; j++) {
+      const idx = i * ny + j;
+      if (cleanElevs[idx] !== null && isFinite(cleanElevs[idx]!)) continue;
+
+      let prevStream: number | null = null;
+      let nextStream: number | null = null;
+      for (let pi = i - 1; pi >= 0; pi--) {
+        const v = elevs[pi * ny + j];
+        if (v !== null && isFinite(v)) { prevStream = v; break; }
+      }
+      for (let ni = i + 1; ni < nx; ni++) {
+        const v = elevs[ni * ny + j];
+        if (v !== null && isFinite(v)) { nextStream = v; break; }
+      }
+      if (prevStream !== null && nextStream !== null) {
+        cleanElevs[idx] = 0.5 * (prevStream + nextStream);
+      } else if (prevStream !== null || nextStream !== null) {
+        cleanElevs[idx] = prevStream ?? nextStream;
+      }
+    }
+  }
+  for (let i = 0; i < nx; i++) {
+    for (let j = 0; j < ny; j++) {
+      const idx = i * ny + j;
+      if (cleanElevs[idx] !== null && isFinite(cleanElevs[idx]!)) continue;
+      for (let d = 1; d < ny; d++) {
+        if (j - d >= 0 && cleanElevs[i * ny + (j - d)] !== null) {
+          cleanElevs[idx] = cleanElevs[i * ny + (j - d)];
+          break;
+        }
+        if (j + d < ny && cleanElevs[i * ny + (j + d)] !== null) {
+          cleanElevs[idx] = cleanElevs[i * ny + (j + d)];
           break;
         }
       }
-      for (let n = idx + 1; n < cleanElevs.length; n++) {
-        if (cleanElevs[n] !== null && isFinite(cleanElevs[n]!)) {
-          nextValid = cleanElevs[n];
-          break;
-        }
-      }
-      cleanElevs[idx] =
-        prevValid !== null && nextValid !== null
-          ? 0.5 * (prevValid + nextValid)
-          : prevValid ?? nextValid ?? mesh.cells[idx].bedElevation;
     }
   }
 
   mesh.cells.forEach((cell, idx) => {
     const demElev = cleanElevs[idx];
     if (demElev !== null && isFinite(demElev)) {
-      validCount++;
-      if (demElev < minElev) minElev = demElev;
-      if (demElev > maxElev) maxElev = demElev;
-
-      // Store raw uncarved LiDAR elevation on the cell
       cell.lidarElevation = demElev;
 
-      // Lateral ratio: 0 at thalweg centerline, 1.0 at bank edge
       const lateralRatio = halfNy > 0 ? Math.abs((cell.j - halfNy) / halfNy) : 0;
 
       if (lateralRatio < channelRatio) {
-        // Active wet channel: carve parabolic bathymetry below the LiDAR water surface
         const carveFrac = 1.0 - Math.pow(lateralRatio / channelRatio, 2.0);
         cell.bedElevation = demElev - carveDepth * carveFrac;
         cell.manningN = channelN;
       } else {
-        // High-precision LiDAR overbank / floodplain / levee terrace
         cell.bedElevation = demElev;
         cell.manningN = floodplainN;
       }
@@ -119,8 +151,7 @@ export async function sampleLidarTerrainForMesh(
   });
 
   // Downstream monotonic thalweg smoothing to eliminate erratic adverse humps
-  const minDownstreamSlope = 0.0001; // 0.1 m drop per km minimum
-  const nx = mesh.nx;
+  const minDownstreamSlope = 0.0001;
   for (let j = 0; j < ny; j++) {
     const lateralRatio = halfNy > 0 ? Math.abs((j - halfNy) / halfNy) : 0;
     if (lateralRatio < channelRatio) {
@@ -138,7 +169,7 @@ export async function sampleLidarTerrainForMesh(
     }
   }
 
-  const coveragePct = points.length > 0 ? (validCount / points.length) * 100.0 : 0.0;
+  const coveragePct = points.length > 0 ? (originalValidCount / points.length) * 100.0 : 0.0;
   const providerLabel = bulkResult.providers.includes('terrain-tiles')
     ? 'USGS 3DEP / Mapzen Terrarium LiDAR (High-Res)'
     : bulkResult.providers.includes('copernicus-srtm30m')
@@ -148,7 +179,7 @@ export async function sampleLidarTerrainForMesh(
   const metadata: RiverLidarMetadata = {
     source: providerLabel,
     coveragePct: Math.round(coveragePct * 10) / 10,
-    pointCount: validCount,
+    pointCount: originalValidCount,
     meanResolutionM: mesh.reachLengthM / Math.max(1, mesh.nx),
     verticalDatum: 'EGM96 / WGS84 Orthometric (MSL)',
     appliedAtIso: new Date().toISOString(),
@@ -157,7 +188,7 @@ export async function sampleLidarTerrainForMesh(
   };
 
   mesh.lidarMetadata = metadata;
-  mesh.surveyedBathymetryApplied = true;
+  mesh.surveyedBathymetryApplied = originalValidCount > 0;
 
   return mesh;
 }
@@ -200,7 +231,7 @@ export function parseLidarSurveyPoints(
     } else if (
       referenceOrigin &&
       (Math.abs(v1) > 180 || Math.abs(v2) > 180 ||
-        (Math.abs(v1 - referenceOrigin.lat) > 3.0 && Math.abs(v2 - referenceOrigin.lat) > 3.0))
+        (Math.abs(v1 - referenceOrigin.lat) > 3.0 && Math.abs(v2 - referenceOrigin.lng) > 3.0))
     ) {
       // Local metric survey offsets [dx_m, dy_m, z] relative to reach origin
       const [pLat, pLng] = localMetersToGeo(v1, v2, referenceOrigin.lat, referenceOrigin.lng);
@@ -260,10 +291,10 @@ export function interpolateLidarOntoMesh(
     throw new Error('LiDAR survey contains 0 valid ground elevation points.');
   }
 
-  const carveDepth = options.carveDepthM || Math.max(1.2, Math.min(6.5, mesh.meanWidthM * 0.035));
-  const channelN = options.channelManningN || 0.030;
-  const floodplainN = options.floodplainManningN || 0.065;
-  const channelRatio = options.channelWidthRatio || 0.6;
+  const carveDepth = options.carveDepthM ?? Math.max(1.2, Math.min(6.5, mesh.meanWidthM * 0.035));
+  const channelN = options.channelManningN ?? 0.030;
+  const floodplainN = options.floodplainManningN ?? 0.065;
+  const channelRatio = options.channelWidthRatio ?? 0.6;
 
   // Build 2D spatial grid hash for sub-millisecond nearest neighbor queries
   const originLat = mesh.centerline[0]?.lat || mesh.bounds[0];

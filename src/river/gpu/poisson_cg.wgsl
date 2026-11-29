@@ -22,8 +22,8 @@ struct CellStatic {
   solidMask: u32,
   stationJ: u32,
   isBoundary: u32,
-  pad0: f32,
-  pad1: f32,
+  centerX: f32,
+  centerY: f32,
 };
 
 struct FaceData {
@@ -40,11 +40,13 @@ struct DynamicPressureData {
   pad: f32,
 };
 
+// Ping-pong dynamic pressure buffers prevent race conditions in Jacobi iterations (5 storage bindings <= 8 limit)
 @group(0) @binding(0) var<uniform> params: PoissonParams;
 @group(0) @binding(1) var<storage, read> cellStatic: array<CellStatic>;
 @group(0) @binding(2) var<storage, read> faceData: array<FaceData>;
 @group(0) @binding(3) var<storage, read_write> hydroState: array<CellState>;
-@group(0) @binding(4) var<storage, read_write> pressData: array<DynamicPressureData>;
+@group(0) @binding(4) var<storage, read> pressIn: array<DynamicPressureData>;
+@group(0) @binding(5) var<storage, read_write> pressOut: array<DynamicPressureData>;
 
 // Kernel 1: Assemble RHS Divergence of Intermediate Predictor Velocity u*
 @compute @workgroup_size(64, 1, 1)
@@ -57,13 +59,15 @@ fn assembleRhs(@builtin(global_invocation_id) global_id: vec3<u32>) {
   let stat = cellStatic[idx];
   let cur = hydroState[idx];
   if (stat.solidMask == 1u || cur.depth <= 0.005) {
-    pressData[idx].rhsSource = 0.0;
-    pressData[idx].qDynamic = 0.0;
+    pressOut[idx].rhsSource = 0.0;
+    pressOut[idx].qDynamic = 0.0;
+    pressOut[idx].qResidual = 0.0;
     return;
   }
 
   let faces = faceData[idx];
   var divHu: f32 = 0.0;
+  let safeDt = max(1.0e-4, params.dtSec);
 
   for (var f: u32 = 0u; f < 4u; f = f + 1u) {
     let nbr = faces.neighbors[f];
@@ -75,27 +79,34 @@ fn assembleRhs(@builtin(global_invocation_id) global_id: vec3<u32>) {
     var vFace: f32 = cur.v;
     var hFace: f32 = cur.depth;
 
-    if (nbr >= 0 && cellStatic[nbr].solidMask == 0u) {
+    if (nbr >= 0 && cellStatic[nbr].solidMask == 0u && hydroState[nbr].depth > 0.005) {
       let nbrState = hydroState[nbr];
       uFace = 0.5 * (cur.u + nbrState.u);
       vFace = 0.5 * (cur.v + nbrState.v);
       hFace = 0.5 * (cur.depth + nbrState.depth);
+    } else if (nbr == -1 || nbr == -2 || (f == 3u && stat.isBoundary == 1u) || (f == 1u && stat.isBoundary == 2u)) {
+      // Open inlet/outlet continuity
+      uFace = cur.u;
+      vFace = cur.v;
+      hFace = cur.depth;
     } else {
       // Solid wall boundary: zero normal velocity
-      uFace = cur.u - (cur.u * nx + cur.v * ny) * nx;
-      vFace = cur.v - (cur.u * nx + cur.v * ny) * ny;
+      let vn = cur.u * nx + cur.v * ny;
+      uFace = cur.u - vn * nx;
+      vFace = cur.v - vn * ny;
     }
 
     let qn = hFace * (uFace * nx + vFace * ny);
     divHu = divHu + qn * len;
   }
 
-  // RHS = (2 * rho / dt) * (div(h * u*) / Area)
-  let rhs = ((2.0 * params.rhoWater) / params.dtSec) * (divHu / stat.cellArea);
-  pressData[idx].rhsSource = rhs;
+  // RHS = (rho / dt) * (div(h * u*) / Area) matching u^{n+1} = u* - (dt/rho)*grad(q)
+  let rhs = (params.rhoWater / safeDt) * (divHu / max(stat.cellArea, 0.1));
+  pressOut[idx].rhsSource = rhs;
+  pressOut[idx].qDynamic = 0.0;
 }
 
-// Kernel 2: Jacobi Iteration Sweep for Elliptic Operator: div(h * grad(q)) - (2*rho/h)*q = RHS
+// Kernel 2: Race-Free Ping-Pong Jacobi Iteration Sweep for div(h grad q) - (4/h) q = RHS
 @compute @workgroup_size(64, 1, 1)
 fn jacobiSweep(@builtin(global_invocation_id) global_id: vec3<u32>) {
   let idx = global_id.x;
@@ -105,37 +116,48 @@ fn jacobiSweep(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
   let stat = cellStatic[idx];
   let cur = hydroState[idx];
+  let prev = pressIn[idx];
   if (stat.solidMask == 1u || cur.depth <= 0.005) {
+    pressOut[idx].qDynamic = 0.0;
+    pressOut[idx].rhsSource = prev.rhsSource;
+    pressOut[idx].qResidual = 0.0;
     return;
   }
 
   let faces = faceData[idx];
   let hC = cur.depth;
-  let qC = pressData[idx].qDynamic;
-  let rhs = pressData[idx].rhsSource;
-  let charLen = sqrt(stat.cellArea);
+  let qC = prev.qDynamic;
+  let rhs = prev.rhsSource;
+  let area = max(stat.cellArea, 0.1);
 
-  var diagCoeff: f32 = -(2.0 * params.rhoWater) / hC;
+  var diagCoeff: f32 = -4.0 / max(0.05, hC);
   var offDiagSum: f32 = 0.0;
 
   for (var f: u32 = 0u; f < 4u; f = f + 1u) {
     let nbr = faces.neighbors[f];
     let len = faces.faceLengths[f];
 
-    if (nbr >= 0 && cellStatic[nbr].solidMask == 0u) {
+    if (nbr >= 0 && cellStatic[nbr].solidMask == 0u && hydroState[nbr].depth > 0.005) {
+      let nbrStat = cellStatic[nbr];
       let hFace = 0.5 * (hC + hydroState[nbr].depth);
-      let dist = max(1.0, charLen);
-      let lapCoeff = (hFace * len) / dist;
+      let dx = nbrStat.centerX - stat.centerX;
+      let dy = nbrStat.centerY - stat.centerY;
+      let dist = max(0.25, sqrt(dx * dx + dy * dy));
+      let lapCoeff = (hFace * len) / (dist * area);
       diagCoeff = diagCoeff - lapCoeff;
-      offDiagSum = offDiagSum + lapCoeff * pressData[nbr].qDynamic;
+      offDiagSum = offDiagSum + lapCoeff * pressIn[nbr].qDynamic;
+    } else if (nbr == -1 || nbr == -2 || (f == 3u && stat.isBoundary == 1u) || (f == 1u && stat.isBoundary == 2u)) {
+      let dOpen = max(0.25, 0.5 * area / max(len, 0.1));
+      let lapOpen = (hC * len) / (dOpen * area);
+      diagCoeff = diagCoeff - lapOpen;
     }
   }
 
-  // q_new = (RHS - offDiagSum) / diagCoeff
   let qTarget = (rhs - offDiagSum) / diagCoeff;
   let qUpdated = (1.0 - params.omegaJacobi) * qC + params.omegaJacobi * qTarget;
-  pressData[idx].qDynamic = qUpdated;
-  pressData[idx].qResidual = abs(qUpdated - qC);
+  pressOut[idx].qDynamic = qUpdated;
+  pressOut[idx].rhsSource = rhs;
+  pressOut[idx].qResidual = abs(qUpdated - qC);
 }
 
 // Kernel 3: Velocity Projection Corrector: u^{n+1} = u* - (dt / rho) * grad(q)
@@ -152,7 +174,7 @@ fn projectVelocity(@builtin(global_invocation_id) global_id: vec3<u32>) {
   }
 
   let faces = faceData[idx];
-  let qC = pressData[idx].qDynamic;
+  let qC = pressIn[idx].qDynamic;
   var gradQx: f32 = 0.0;
   var gradQy: f32 = 0.0;
 
@@ -163,18 +185,21 @@ fn projectVelocity(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let ny = faces.faceNormalsY[f];
 
     var qFace = qC;
-    if (nbr >= 0 && cellStatic[nbr].solidMask == 0u) {
-      qFace = 0.5 * (qC + pressData[nbr].qDynamic);
+    if (nbr >= 0 && cellStatic[nbr].solidMask == 0u && hydroState[nbr].depth > 0.005) {
+      qFace = 0.5 * (qC + pressIn[nbr].qDynamic);
+    } else if (nbr == -1 || nbr == -2 || (f == 3u && stat.isBoundary == 1u) || (f == 1u && stat.isBoundary == 2u)) {
+      qFace = 0.0;
     }
 
     gradQx = gradQx + (qFace * nx * len);
     gradQy = gradQy + (qFace * ny * len);
   }
 
-  gradQx = gradQx / stat.cellArea;
-  gradQy = gradQy / stat.cellArea;
+  let area = max(stat.cellArea, 0.1);
+  gradQx = gradQx / area;
+  gradQy = gradQy / area;
 
-  let corrCoeff = params.dtSec / params.rhoWater;
+  let corrCoeff = max(1.0e-4, params.dtSec) / params.rhoWater;
   hydroState[idx].u = hydroState[idx].u - corrCoeff * gradQx;
   hydroState[idx].v = hydroState[idx].v - corrCoeff * gradQy;
 }

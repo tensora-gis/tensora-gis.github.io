@@ -56,50 +56,43 @@ export function extractChainageFromString(str: string | number): number | null {
   const s = str.trim();
 
   // Pattern 1: Chainage with plus sign: e.g. 69+340 or 69+340.000 or CH 69+340
-  const plusMatch = s.match(/(?:ch|km|station|stn)?[:\s]*([0-9]+)\+([0-9]+(?:\.[0-9]+)?)/i);
+  const plusMatch = s.match(/(?:ch|km|station|stn)?[:\s]*([+-]?[0-9]+)\+([0-9]+(?:\.[0-9]+)?)/i);
   if (plusMatch) {
     const km = parseFloat(plusMatch[1]);
     const m = parseFloat(plusMatch[2]);
     if (!isNaN(km) && !isNaN(m)) {
-      return km * 1000 + m;
+      return km < 0 ? -(Math.abs(km) * 1000 + m) : km * 1000 + m;
     }
   }
 
   // Pattern 2: Chainage with slash: e.g. 69/340 or 69/340.000
-  const slashMatch = s.match(/(?:ch|km|station|stn)?[:\s]*([0-9]+)\/([0-9]+(?:\.[0-9]+)?)/i);
+  const slashMatch = s.match(/(?:ch|km|station|stn)?[:\s]*([+-]?[0-9]+)\/([0-9]+(?:\.[0-9]+)?)/i);
   if (slashMatch) {
     const km = parseFloat(slashMatch[1]);
     const m = parseFloat(slashMatch[2]);
     if (!isNaN(km) && !isNaN(m)) {
-      return km * 1000 + m;
+      return km < 0 ? -(Math.abs(km) * 1000 + m) : km * 1000 + m;
     }
   }
 
-  // Pattern 3: Explicit prefix: e.g. "CH: 69340.000", "Chainage 69340", "CH-69340"
-  const prefixMatch = s.match(/(?:chainage|ch|station|stn)[:\s-]*([0-9]+(?:\.[0-9]+)?)/i);
+  // Pattern 3: Explicit prefix: e.g. "CH: 69340.000", "Chainage -69340", "CH-69340"
+  const prefixMatch = s.match(/\b(?:chainage|ch|station|stn)\b[:\s-]*([+-]?[0-9]+(?:\.[0-9]+)?)/i);
   if (prefixMatch) {
     const val = parseFloat(prefixMatch[1]);
     if (!isNaN(val)) return val;
   }
 
   // Pattern 4: KM format: e.g. "KM 69.340" -> 69340m
-  const kmMatch = s.match(/km[:\s]*([0-9]+(?:\.[0-9]+)?)/i);
+  const kmMatch = s.match(/\bkm\b[:\s-]*([+-]?[0-9]+(?:\.[0-9]+)?)/i);
   if (kmMatch) {
     const kmVal = parseFloat(kmMatch[1]);
     if (!isNaN(kmVal)) return kmVal * 1000;
   }
 
-  // Pattern 5: Pure number or float: e.g. "69340.000" or "69340"
-  const pureNumMatch = s.match(/^([0-9]+(?:\.[0-9]+)?)$/);
+  // Pattern 5: Pure number or float: e.g. "69340.000" or "-100"
+  const pureNumMatch = s.match(/^([+-]?[0-9]+(?:\.[0-9]+)?)$/);
   if (pureNumMatch) {
     const val = parseFloat(pureNumMatch[1]);
-    if (!isNaN(val)) return val;
-  }
-
-  // Pattern 6: Any number inside string with at least 2 digits
-  const anyNumMatch = s.match(/([0-9]{2,}(?:\.[0-9]+)?)/);
-  if (anyNumMatch) {
-    const val = parseFloat(anyNumMatch[1]);
     if (!isNaN(val)) return val;
   }
 
@@ -134,6 +127,8 @@ function parseKMLCoordinates(coordText: string): [number, number][] {
         lng = val2;
       }
 
+      if (!isValidLat(lat) || !isValidLng(lng)) continue;
+
       const last = result[result.length - 1];
       if (!last || Math.abs(last[0] - lat) > 1e-7 || Math.abs(last[1] - lng) > 1e-7) {
         result.push([lat, lng]);
@@ -155,7 +150,9 @@ function parseKMLCoordinates(coordText: string): [number, number][] {
           lat = val1;
           lng = val2;
         }
-        result.push([lat, lng]);
+        if (isValidLat(lat) && isValidLng(lng)) {
+          result.push([lat, lng]);
+        }
       }
     }
   }
@@ -452,8 +449,7 @@ function buildCorridorAlignment(
   for (const pm of rawPlacemarksList) {
     const ch =
       extractChainageFromString(pm.name) ??
-      extractChainageFromString(pm.description) ??
-      extractChainageFromString(pm.rawText);
+      extractChainageFromString(pm.description);
     if (ch !== null) {
       placemarksWithChainage.push({ pm, chainage: ch });
     }
@@ -787,6 +783,30 @@ export async function parseChainageFile(
 ): Promise<ChainageRecord[]> {
   let rawRows: any[][] = [];
 
+  const parseDelimitedRow = (line: string, delimiter: string): string[] => {
+    const fields: string[] = [];
+    let current = '';
+    let inQuotes = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (ch === '"') {
+        if (inQuotes && line[i + 1] === '"') {
+          current += '"';
+          i++;
+        } else {
+          inQuotes = !inQuotes;
+        }
+      } else if (ch === delimiter && !inQuotes) {
+        fields.push(current.trim());
+        current = '';
+      } else {
+        current += ch;
+      }
+    }
+    fields.push(current.trim());
+    return fields;
+  };
+
   if (typeof fileData === 'string') {
     const lines = fileData.split(/\r?\n/).filter((l) => l.trim().length > 0);
     const delimiter = lines[0]?.includes('\t')
@@ -796,8 +816,20 @@ export async function parseChainageFile(
       : lines[0]?.includes('|')
       ? '|'
       : ',';
-    rawRows = lines.map((l) => l.split(delimiter).map((c) => c.replace(/^["']|["']$/g, '').trim()));
+    rawRows = lines.map((l) => parseDelimitedRow(l, delimiter));
   } else {
+    const headerBytes = new Uint8Array(fileData.slice(0, 4));
+    if (
+      headerBytes.length >= 4 &&
+      headerBytes[0] === 0xd0 &&
+      headerBytes[1] === 0xcf &&
+      headerBytes[2] === 0x11 &&
+      headerBytes[3] === 0xe0
+    ) {
+      throw new Error(
+        'Legacy binary .xls format is not supported. Please save the spreadsheet as .xlsx or .csv and retry.'
+      );
+    }
     const ExcelJS = await loadExcelJS();
     const workbook = new ExcelJS.Workbook();
     await workbook.xlsx.load(fileData);
@@ -824,7 +856,7 @@ export async function parseChainageFile(
         if (!Array.isArray(row)) return;
         row.forEach((cell) => {
           const str = String(cell).toLowerCase();
-          if (/chainage|ch\b|station|stn|northing|easting|latitude|longitude|lat\b|lon\b/i.test(str)) {
+          if (/\b(chainage|ch|station|stn|northing|easting|latitude|longitude|lat|lon|lng)\b/i.test(str)) {
             matchScore += 10;
           }
         });
@@ -855,25 +887,25 @@ export async function parseChainageFile(
       const cell = String(row[c]).trim().toLowerCase();
       if (chainageColIdx === -1 && /^(chainage|ch|station|stn|km|distance|m)$/i.test(cell)) {
         chainageColIdx = c;
-      } else if (chainageColIdx === -1 && /chainage|ch\b|station/i.test(cell)) {
+      } else if (chainageColIdx === -1 && /\b(chainage|ch|station)\b/i.test(cell)) {
         chainageColIdx = c;
       }
 
       if (latColIdx === -1 && /^(lat|latitude|northing|y)$/i.test(cell)) {
         latColIdx = c;
-      } else if (latColIdx === -1 && /lat|latitude|northing/i.test(cell)) {
+      } else if (latColIdx === -1 && /\b(lat|latitude|northing)\b/i.test(cell)) {
         latColIdx = c;
       }
 
       if (lngColIdx === -1 && /^(lon|lng|long|longitude|easting|x)$/i.test(cell)) {
         lngColIdx = c;
-      } else if (lngColIdx === -1 && /lon|lng|long|easting/i.test(cell)) {
+      } else if (lngColIdx === -1 && /\b(lon|lng|long|longitude|easting)\b/i.test(cell)) {
         lngColIdx = c;
       }
 
       if (elevColIdx === -1 && /^(elev|elevation|level|rl|alt|altitude|z)$/i.test(cell)) {
         elevColIdx = c;
-      } else if (elevColIdx === -1 && /elev|rl|altitude/i.test(cell)) {
+      } else if (elevColIdx === -1 && /\b(elev|elevation|rl|altitude)\b/i.test(cell)) {
         elevColIdx = c;
       }
     }
@@ -1175,17 +1207,40 @@ export function resolveCoordinateForTargetChainage(
     return { lat: point[0], lng: point[1], bearing, exactMatch: false };
   }
 
-  // Fallback: walk the station list rather than the drawn geometry.
+  // Fallback: linearly interpolate along sorted stations rather than snapping to endpoints.
   if (chainages.length >= 2) {
     const sorted = [...chainages].sort((a, b) => a.chainage - b.chainage);
-    const c0 = targetChainage <= sorted[0].chainage ? sorted[0] : sorted[sorted.length - 1];
-    const c1 = targetChainage <= sorted[0].chainage ? sorted[1] : sorted[sorted.length - 2];
-    return {
-      lat: c0.lat,
-      lng: c0.lng,
-      bearing: calculateBearing(c0.lat, c0.lng, c1.lat, c1.lng),
-      exactMatch: false,
-    };
+    if (targetChainage <= sorted[0].chainage) {
+      return {
+        lat: sorted[0].lat,
+        lng: sorted[0].lng,
+        bearing: calculateBearing(sorted[0].lat, sorted[0].lng, sorted[1].lat, sorted[1].lng),
+        exactMatch: false,
+      };
+    }
+    const last = sorted.length - 1;
+    if (targetChainage >= sorted[last].chainage) {
+      return {
+        lat: sorted[last].lat,
+        lng: sorted[last].lng,
+        bearing: calculateBearing(sorted[last - 1].lat, sorted[last - 1].lng, sorted[last].lat, sorted[last].lng),
+        exactMatch: false,
+      };
+    }
+    for (let i = 0; i < last; i++) {
+      const a = sorted[i];
+      const b = sorted[i + 1];
+      if (targetChainage >= a.chainage && targetChainage <= b.chainage) {
+        const span = b.chainage - a.chainage;
+        const t = span > 1e-6 ? (targetChainage - a.chainage) / span : 0;
+        return {
+          lat: a.lat + t * (b.lat - a.lat),
+          lng: a.lng + t * (b.lng - a.lng),
+          bearing: calculateBearing(a.lat, a.lng, b.lat, b.lng),
+          exactMatch: false,
+        };
+      }
+    }
   }
 
   // Last resort: the single point we do have. Its bearing is undefined rather

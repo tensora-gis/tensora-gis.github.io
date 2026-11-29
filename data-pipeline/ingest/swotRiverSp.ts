@@ -15,12 +15,13 @@ export interface SwotRiverSpRecord {
 }
 
 export function parseSwotRiverSp(raw: any): SwotRiverSpRecord {
+  const numOr = (v: unknown, fb: number) => (v !== undefined && v !== null && Number.isFinite(Number(v)) ? Number(v) : fb);
   return {
     reachId: String(raw.reach_id),
-    passDate: String(raw.pass_date || new Date().toISOString().split('T')[0]),
-    wseM: Number(raw.wse || 100.0),
-    wseUncertaintyM: Number(raw.wse_u || 0.15),
-    slopeMmPerKm: Number(raw.slope || 120),
-    observedWidthM: Number(raw.width || 150),
+    passDate: String(raw.pass_date ?? new Date().toISOString().split('T')[0]),
+    wseM: numOr(raw.wse, 0),
+    wseUncertaintyM: numOr(raw.wse_u, 0.15),
+    slopeMmPerKm: numOr(raw.slope, 100),
+    observedWidthM: numOr(raw.width, 0),
   };
 }

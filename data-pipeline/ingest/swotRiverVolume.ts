@@ -15,12 +15,13 @@ export interface SwotRiverVolumeRecord {
 }
 
 export function parseSwotRiverVolume(raw: any): SwotRiverVolumeRecord {
+  const numOr = (v: unknown, fb: number) => (v !== undefined && v !== null && Number.isFinite(Number(v)) ? Number(v) : fb);
   return {
     reachId: String(raw.reach_id),
-    crossSectionShape: raw.shape || 'trapezoidal',
-    bottomWidthM: Number(raw.w_bottom || 50),
-    bankSlopeHtoV: Number(raw.side_slope || 2.0),
-    activeChannelDepthM: Number(raw.depth || 3.5),
-    uncalibratedVolumeM3: Number(raw.volume || 150000),
+    crossSectionShape: raw.shape ?? 'trapezoidal',
+    bottomWidthM: numOr(raw.w_bottom, 0),
+    bankSlopeHtoV: numOr(raw.side_slope, 2.0),
+    activeChannelDepthM: numOr(raw.depth, 0),
+    uncalibratedVolumeM3: numOr(raw.volume, 0),
   };
 }
