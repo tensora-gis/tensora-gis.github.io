@@ -167,7 +167,10 @@ export function resampleCenterline(
         const z1 = p1.raw.bedElevationM;
         const z2 = p2.raw.bedElevationM;
         const z3 = p3.raw.bedElevationM ?? p2.raw.bedElevationM;
-        interpBed = evalCatmullRomSpline(z0, z1, z2, z3, t);
+        interpBed = Math.max(
+          Math.min(z1, z2),
+          Math.min(Math.max(z1, z2), evalCatmullRomSpline(z0, z1, z2, z3, t))
+        );
       }
 
       if (p1.raw.widthM !== undefined && p2.raw.widthM !== undefined) {
@@ -175,7 +178,10 @@ export function resampleCenterline(
         const w1 = p1.raw.widthM;
         const w2 = p2.raw.widthM;
         const w3 = p3.raw.widthM ?? p2.raw.widthM;
-        interpWidth = Math.max(5.0, evalCatmullRomSpline(w0, w1, w2, w3, t));
+        interpWidth = Math.max(
+          5.0,
+          Math.max(Math.min(w1, w2), Math.min(Math.max(w1, w2), evalCatmullRomSpline(w0, w1, w2, w3, t)))
+        );
       }
     } else {
       interpX = pA.x + t * (pB.x - pA.x);
@@ -219,7 +225,7 @@ export interface RiverMeshOptions {
   rotationAngleDeg?: number;             // Mesh rotation (deg)
 
   // Full-River Coverage & Intelligent Curvilinear Shortening along River Shape:
-  shortenReachFraction?: number;         // Fraction of full river reach (0.05 to 1.0, default 1.0 = 100% full river)
+  shortenReachFraction?: number;         // Fraction of full river reach (0.01 to 1.0, default 1.0 = 100% full river)
   startStationM?: number;                // Starting longitudinal station along river (meters, default 0)
   endStationM?: number;                  // Ending longitudinal station along river (meters, default full river reach length)
 
@@ -250,7 +256,8 @@ export function computeIntelligentMeshResolution(
   }
 
   if (options.targetSpacingM && options.targetSpacingM > 0) {
-    const nx = Math.max(2, Math.round(reachLengthM / options.targetSpacingM));
+    // Guard against multi-hundred-thousand cell OOM on continental Origin-to-Disposure rivers
+    const nx = Math.max(2, Math.min(400, Math.round(reachLengthM / options.targetSpacingM)));
     return { nx, targetSpacingM: reachLengthM / nx };
   }
 
@@ -262,12 +269,25 @@ export function computeIntelligentMeshResolution(
     ? options.fullReachLengthM
     : reachLengthM;
 
-  const baseNx = Math.max(30, Math.min(160, Math.round(totalLength / idealDeltaX)));
-  const spanRatio = Math.max(0.05, Math.min(1.0, reachLengthM / totalLength));
-  const nx = Math.max(15, Math.round(baseNx * spanRatio));
+  // Preserve full adaptive streamwise resolution when shortening continental rivers
+  // so focusing on 1%-25% of an Origin-to-Disposure river refines local CFD grid cells.
+  const isFullReach = Math.abs(reachLengthM - totalLength) <= 1.0;
+  const minCells = isFullReach ? 30 : 15;
+  const nx = Math.max(minCells, Math.min(160, Math.round(reachLengthM / idealDeltaX)));
   const actualSpacingM = reachLengthM / nx;
 
   return { nx, targetSpacingM: actualSpacingM };
+}
+
+function haversineSegmentM(lat1: number, lng1: number, lat2: number, lng2: number): number {
+  const R = 6371000.0;
+  const toRad = Math.PI / 180.0;
+  const dLat = (lat2 - lat1) * toRad;
+  const dLng = (lng2 - lng1) * toRad;
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(lat1 * toRad) * Math.cos(lat2 * toRad) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(Math.max(0, 1 - a)));
 }
 
 /**
@@ -284,18 +304,24 @@ export function generateRiverGridMesh(
     throw new Error(`Reach ${reach.id} has an empty centerline`);
   }
 
-  const originLat = rawCenterline[0].lat;
+  let minRawLat = 90.0;
+  let maxRawLat = -90.0;
+  for (const pt of rawCenterline) {
+    if (pt.lat < minRawLat) minRawLat = pt.lat;
+    if (pt.lat > maxRawLat) maxRawLat = pt.lat;
+  }
+  const originLat = 0.5 * (minRawLat + maxRawLat);
   const originLng = rawCenterline[0].lng;
 
-  // 1. Build cumulative station distance metric coordinates along raw physical centerline
+  // 1. Build cumulative Haversine station distance & planar metric coordinates centered at reach mid-latitude
   const metricRaw: { x: number; y: number; station: number; raw: RiverCenterlinePoint }[] = [];
   let cumStation = 0;
   for (let i = 0; i < rawCenterline.length; i++) {
     const pt = rawCenterline[i];
     const [x, y] = geoToLocalMeters(pt.lat, pt.lng, originLat, originLng);
     if (i > 0) {
-      const prev = metricRaw[i - 1];
-      cumStation += Math.hypot(x - prev.x, y - prev.y);
+      const prevPt = rawCenterline[i - 1];
+      cumStation += haversineSegmentM(prevPt.lat, prevPt.lng, pt.lat, pt.lng);
     }
     metricRaw.push({ x, y, station: cumStation, raw: pt });
   }
@@ -312,18 +338,20 @@ export function generateRiverGridMesh(
   // Determine reach coverage fraction & shortening along the true river channel
   let reachFraction = 1.0;
   if (options.shortenReachFraction !== undefined) {
-    reachFraction = Math.max(0.05, Math.min(1.0, options.shortenReachFraction));
+    reachFraction = Math.max(0.01, Math.min(1.0, options.shortenReachFraction));
   } else if (options.streamwiseStretchRatio !== undefined && options.streamwiseStretchRatio < 1.0) {
-    reachFraction = Math.max(0.05, Math.min(1.0, options.streamwiseStretchRatio));
+    reachFraction = Math.max(0.01, Math.min(1.0, options.streamwiseStretchRatio));
   }
 
-  const stretchRatio = Math.max(0.05, Math.min(10.0, options.streamwiseStretchRatio ?? 1.0));
+  const stretchRatio = Math.max(0.01, Math.min(10.0, options.streamwiseStretchRatio ?? 1.0));
   const isElongated = stretchRatio > 1.0 && options.shortenReachFraction === undefined;
 
   const startStationM = Math.max(0.0, Math.min(fullRiverLengthM - 10.0, options.startStationM ?? 0.0));
-  let endStationM = options.endStationM !== undefined
+  const endStationM = options.endStationM !== undefined
     ? Math.max(startStationM + 10.0, Math.min(fullRiverLengthM, options.endStationM))
-    : startStationM + (fullRiverLengthM - startStationM) * reachFraction;
+    : options.startStationM !== undefined
+      ? Math.min(fullRiverLengthM, Math.max(startStationM + 10.0, startStationM + fullRiverLengthM * reachFraction))
+      : startStationM + (fullRiverLengthM - startStationM) * reachFraction;
 
   let effectiveReachLengthM = endStationM - startStationM;
   if (isElongated) {
@@ -402,7 +430,10 @@ export function generateRiverGridMesh(
           const z1 = p1.raw.bedElevationM;
           const z2 = p2.raw.bedElevationM;
           const z3 = p3.raw.bedElevationM ?? p2.raw.bedElevationM;
-          interpBed = evalCatmullRomSpline(z0, z1, z2, z3, t);
+          interpBed = Math.max(
+            Math.min(z1, z2),
+            Math.min(Math.max(z1, z2), evalCatmullRomSpline(z0, z1, z2, z3, t))
+          );
         }
 
         if (p1.raw.widthM !== undefined && p2.raw.widthM !== undefined) {
@@ -410,7 +441,10 @@ export function generateRiverGridMesh(
           const w1 = p1.raw.widthM;
           const w2 = p2.raw.widthM;
           const w3 = p3.raw.widthM ?? p2.raw.widthM;
-          interpWidth = Math.max(5.0, evalCatmullRomSpline(w0, w1, w2, w3, t));
+          interpWidth = Math.max(
+            5.0,
+            Math.max(Math.min(w1, w2), Math.min(Math.max(w1, w2), evalCatmullRomSpline(w0, w1, w2, w3, t)))
+          );
         }
       } else {
         interpX = pA.x + t * (pB.x - pA.x);
@@ -654,7 +688,9 @@ export function generateRiverGridMesh(
 
       const nodeX = cx + lateralDistM * normX;
       const nodeY = cy + lateralDistM * normY;
-      const [nodeLat, nodeLng] = localMetersToGeo(nodeX, nodeY, originLat, originLng);
+      const cosLocal = Math.max(0.1, Math.cos((pt.lat * Math.PI) / 180.0));
+      const nodeLat = pt.lat + (lateralDistM * normY) / METERS_PER_DEG_LAT;
+      const nodeLng = pt.lng + (lateralDistM * normX) / (METERS_PER_DEG_LAT * cosLocal);
 
       // Bed elevation calculation across section & floodplain
       let nodeBed = stationInvert;
@@ -714,7 +750,8 @@ export function generateRiverGridMesh(
       // Centroid
       const centerX = 0.25 * (n00.x + n10.x + n11.x + n01.x);
       const centerY = 0.25 * (n00.y + n10.y + n11.y + n01.y);
-      const [centerLat, centerLng] = localMetersToGeo(centerX, centerY, originLat, originLng);
+      const centerLat = 0.25 * (n00.lat + n10.lat + n11.lat + n01.lat);
+      const centerLng = 0.25 * (n00.lng + n10.lng + n11.lng + n01.lng);
 
       // Average bed elevation & Manning roughness
       const avgBed = 0.25 * (n00.bedElevation + n10.bedElevation + n11.bedElevation + n01.bedElevation);
@@ -1026,7 +1063,8 @@ export function centerMeshAt(
 ): RiverGridMesh {
   const currentCenterLat = (mesh.bounds[0] + mesh.bounds[2]) * 0.5;
   const currentCenterLng = (mesh.bounds[1] + mesh.bounds[3]) * 0.5;
-  const cosLat = Math.cos((0.5 * (currentCenterLat + targetLat) * Math.PI) / 180.0);
+  const translateOriginLat = mesh.centerline[0]?.lat || currentCenterLat;
+  const cosLat = Math.max(0.1, Math.cos((translateOriginLat * Math.PI) / 180.0));
   const dxM = (targetLng - currentCenterLng) * METERS_PER_DEG_LAT * cosLat;
   const dyM = (targetLat - currentCenterLat) * METERS_PER_DEG_LAT;
   return translateMesh(mesh, dxM, dyM);

@@ -583,7 +583,8 @@ export function findCellsInsidePolygon(
         closestIdx = c;
       }
     }
-    const maxAllowedD = Math.max(80.0, Math.sqrt(mesh.cells[closestIdx]?.areaM2 || 100.0) * 2.5);
+    const maxFaceLen = Math.max(0, ...(mesh.cells[closestIdx]?.faceLengths || [0]));
+    const maxAllowedD = Math.max(80.0, Math.sqrt(mesh.cells[closestIdx]?.areaM2 || 100.0) * 2.5, maxFaceLen * 0.85);
     if (minD <= maxAllowedD) {
       affected.add(closestIdx);
       bedElevSum = mesh.cells[closestIdx].bedElevation;
@@ -592,12 +593,12 @@ export function findCellsInsidePolygon(
   }
 
   const cellIndices = Array.from(affected);
-  const count = Math.max(1, cellIndices.length);
+  const count = cellIndices.length;
 
   return {
     cellIndices,
     stationM: count > 0 ? stationSum / count : 0,
-    avgBedElevM: count > 0 ? bedElevSum / count : 100.0,
+    avgBedElevM: count > 0 ? bedElevSum / count : (mesh.cells[0]?.bedElevation ?? 100.0),
   };
 }
 
@@ -649,7 +650,8 @@ export function findCellsInsideCircle(
         nearestIdx = c;
       }
     }
-    const maxAllowedD = radiusM + Math.max(80.0, Math.sqrt(mesh.cells[nearestIdx]?.areaM2 || 100.0) * 2.5);
+    const maxFaceLen = Math.max(0, ...(mesh.cells[nearestIdx]?.faceLengths || [0]));
+    const maxAllowedD = radiusM + Math.max(80.0, Math.sqrt(mesh.cells[nearestIdx]?.areaM2 || 100.0) * 2.5, maxFaceLen * 0.85);
     if (minD <= maxAllowedD) {
       affected.add(nearestIdx);
       bedElevSum = mesh.cells[nearestIdx].bedElevation;
@@ -658,12 +660,12 @@ export function findCellsInsideCircle(
   }
 
   const cellIndices = Array.from(affected);
-  const count = Math.max(1, cellIndices.length);
+  const count = cellIndices.length;
 
   return {
     cellIndices,
     stationM: count > 0 ? stationSum / count : 0,
-    avgBedElevM: count > 0 ? bedElevSum / count : 100.0,
+    avgBedElevM: count > 0 ? bedElevSum / count : (mesh.cells[0]?.bedElevation ?? 100.0),
   };
 }
 
@@ -751,8 +753,20 @@ export function findCellsIntersectingPolyline(
         }
       }
 
-      if (closestIdx >= 0 && minDistM < Math.max(40.0, mesh.meanWidthM * 0.4)) {
-        affected.add(closestIdx);
+      if (closestIdx >= 0) {
+        const closestCell = mesh.cells[closestIdx];
+        const cellRadiusM = Math.sqrt(Math.max(100.0, closestCell.areaM2 || 100.0)) * 1.15;
+        const acceptRadiusM = Math.max(40.0, mesh.meanWidthM * 0.4, cellRadiusM);
+        const insideClosestCell =
+          closestCell.corners &&
+          closestCell.corners.length >= 3 &&
+          isPointInPolygon(
+            { lat: subLat, lng: subLng },
+            closestCell.corners.map(([cLat, cLng]) => ({ lat: cLat, lng: cLng }))
+          );
+        if (insideClosestCell || minDistM <= acceptRadiusM) {
+          affected.add(closestIdx);
+        }
       }
     }
   }
@@ -764,11 +778,11 @@ export function findCellsIntersectingPolyline(
     stationSum += (cell.i / Math.max(1, mesh.nx)) * mesh.reachLengthM;
   }
 
-  const count = Math.max(1, cellIndices.length);
+  const count = cellIndices.length;
   return {
     cellIndices,
-    stationM: stationSum / count,
-    avgBedElevM: bedElevSum / count,
+    stationM: count > 0 ? stationSum / count : 0,
+    avgBedElevM: count > 0 ? bedElevSum / count : (mesh.cells[0]?.bedElevation ?? 100.0),
   };
 }
 

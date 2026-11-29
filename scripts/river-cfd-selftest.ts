@@ -20,6 +20,7 @@ import {
   findNearestGlobalRiver,
   convertEntryToReachDefinition,
 } from '../src/river/data/globalRiverDatabase';
+import { generateRiverGridMesh } from '../src/river/geometry/meshGenerator';
 import { evaluateSwotCalibration } from '../src/river/calibration/swotCalibration';
 import { createRiverExcelWorkbook } from '../src/river/export/riverExport';
 import { DEFAULT_TURBULENCE_PARAMETERS } from '../src/river/types/turbulence';
@@ -52,6 +53,83 @@ async function run() {
     throw new Error(`Failed to locate Rhine River near Basel, got: ${baselMatch?.river.name}`);
   }
   console.log(`  - Spatial lookup test passed: [47.56°, 7.59°] -> ${baselMatch.river.name} (${baselMatch.distanceKm.toFixed(1)} km)`);
+
+  // Verify full polyline segment detection across Origins, Mid-Reaches, and Disposure Mouths
+  const polylineProbeChecks: [number, number, string, number][] = [
+    [46.633, 8.672, 'Rhine River', 15],       // Lake Toma Origin
+    [51.970, 4.130, 'Rhine River', 15],       // Hook of Holland North Sea Disposure
+    [31.100, 30.800, 'Nile River', 45],       // Nile Delta Mediterranean Disposure
+    [29.150, -89.250, 'Mississippi River', 20], // Gulf of Mexico Head of Passes
+  ];
+  for (const [pLat, pLng, expectedName, maxKm] of polylineProbeChecks) {
+    const m = findNearestGlobalRiver(pLat, pLng, maxKm);
+    if (!m || m.river.name !== expectedName) {
+      throw new Error(
+        `Polyline segment lookup [${pLat}, ${pLng}] expected ${expectedName} within ${maxKm}km, got ${m?.river.name ?? 'null'}`
+      );
+    }
+  }
+  console.log('  - Polyline origin-to-disposure segment lookup verified (Lake Toma, Rotterdam, Nile Delta, Mississippi Passes)');
+
+  // Test 2b: Verify ALL 30 rivers span Origin -> Disposure and are 100% completely meshed by default
+  if (GLOBAL_RIVER_DATABASE.length !== 30) {
+    throw new Error(`Expected exactly 30 curated rivers, got ${GLOBAL_RIVER_DATABASE.length}`);
+  }
+  let minCourseKm = Infinity;
+  let maxCourseKm = 0;
+  for (const entry of GLOBAL_RIVER_DATABASE) {
+    if (!entry.originName || !entry.disposureName) {
+      throw new Error(`River ${entry.id} missing originName/disposureName metadata`);
+    }
+    const fullReach = convertEntryToReachDefinition(entry);
+    const fullMesh = generateRiverGridMesh(fullReach);
+    const lenKm = fullReach.reachLengthM / 1000.0;
+    if (lenKm < minCourseKm) minCourseKm = lenKm;
+    if (lenKm > maxCourseKm) maxCourseKm = lenKm;
+    if (fullReach.reachLengthM < 200000) {
+      throw new Error(`River ${entry.id} too short (${lenKm.toFixed(1)} km); expected full Origin-to-Disposure course`);
+    }
+    if (Math.abs(fullMesh.reachLengthM - fullReach.reachLengthM) / fullReach.reachLengthM > 0.01) {
+      throw new Error(`River ${entry.id} default mesh did not cover 100%: mesh=${fullMesh.reachLengthM}m vs reach=${fullReach.reachLengthM}m`);
+    }
+    if (fullMesh.cells.length !== fullMesh.nx * fullMesh.ny || fullMesh.nx < 30) {
+      throw new Error(`River ${entry.id} invalid default mesh dimensions: ${fullMesh.nx}x${fullMesh.ny}`);
+    }
+    const originElev = fullReach.centerline[0].bedElevationM ?? 0;
+    const mouthElev = fullReach.centerline[fullReach.centerline.length - 1].bedElevationM ?? 0;
+    if (originElev <= mouthElev) {
+      throw new Error(`River ${entry.id} non-downhill Origin (${originElev}m) -> Disposure (${mouthElev}m)`);
+    }
+    for (let k = 1; k < fullMesh.centerline.length; k++) {
+      const bz = fullMesh.centerline[k].bedElevationM ?? 0;
+      if (bz < mouthElev - 1e-3 || bz > originElev + 1e-3) {
+        throw new Error(`River ${entry.id} spline overshot bed elevation ${bz}m outside [${mouthElev}, ${originElev}]`);
+      }
+    }
+  }
+  console.log(`  - All 30 global rivers 100% meshed by default (${minCourseKm.toFixed(0)}–${maxCourseKm.toFixed(0)} km full Origin -> Disposure)`);
+
+  // Test 2c: Verify Mesh Shortening & Sub-Reach Windowing retains high local resolution
+  const fullRhineReach = convertEntryToReachDefinition(baselMatch.river);
+  const fullRhineMesh = generateRiverGridMesh(fullRhineReach);
+  const shortenedRhineMesh = generateRiverGridMesh(fullRhineReach, { shortenReachFraction: 0.1 });
+  const midWindowRhineMesh = generateRiverGridMesh(fullRhineReach, {
+    shortenReachFraction: 0.2,
+    startStationM: fullRhineReach.reachLengthM * 0.5,
+  });
+  if (Math.abs(shortenedRhineMesh.reachLengthM - fullRhineMesh.reachLengthM * 0.1) > 100) {
+    throw new Error(`Shortened 10% Rhine mesh mismatch: ${shortenedRhineMesh.reachLengthM}m`);
+  }
+  if (shortenedRhineMesh.nx < 50) {
+    throw new Error(`Shortened Rhine mesh lost resolution: nx=${shortenedRhineMesh.nx}`);
+  }
+  if (Math.abs(midWindowRhineMesh.reachLengthM - fullRhineMesh.reachLengthM * 0.2) > 100) {
+    throw new Error(`Windowed 20% mid-Rhine mesh mismatch: ${midWindowRhineMesh.reachLengthM}m`);
+  }
+  if (Math.hypot(midWindowRhineMesh.centerline[0].lat - fullRhineMesh.centerline[0].lat, midWindowRhineMesh.centerline[0].lng - fullRhineMesh.centerline[0].lng) < 1.0) {
+    throw new Error('Mid-reach windowed Rhine mesh failed to advance past Origin');
+  }
+  console.log(`  - Mesh shortening (10%: ${(shortenedRhineMesh.reachLengthM / 1000).toFixed(1)}km, nx=${shortenedRhineMesh.nx}) & windowing verified`);
 
   const reach = await RiverDataService.getReachById('reach-benchmark-500m');
   if (!reach) throw new Error('Could not load benchmark reach');

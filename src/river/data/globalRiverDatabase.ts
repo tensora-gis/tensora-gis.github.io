@@ -1,10 +1,14 @@
 /**
  * Authoritative Global River Hydrodynamic & Geomorphological Database
  *
- * Comprehensive global catalog of major rivers across all inhabited continents:
- * - North America, South America, Europe, Asia, Africa, and Oceania
+ * Comprehensive global catalog of 30 major world rivers across all six
+ * inhabited continents, defined along their FULL COURSE from geographical
+ * Origin (headwaters/spring/outlet) to Disposure (sea/ocean/delta mouth).
  *
- * Synthesized from credible global hydrological & geodetic sources:
+ * Default meshing covers 100% of each full river course; users may shorten
+ * or focus any sub-reach window via the Mesh Configuration modal.
+ *
+ * Synthesized from global hydrological & geodetic references:
  * - USGS / WWF HydroSHEDS & HydroRIVERS
  * - Copernicus GloFAS (Global Flood Awareness System)
  * - NASA SWOT (Surface Water and Ocean Topography) River Database
@@ -13,14 +17,22 @@
  * - Copernicus GLO-30 / SRTM 30m Global DEM
  */
 
-import { RiverReachDefinition, RiverCenterlinePoint, CrossSectionStation, AccuracyTier, LicenseMetadata } from '../types/riverReach';
-import { createDefaultEmpiricalStation } from '../geometry/empiricalSection';
+import {
+  RiverReachDefinition,
+  RiverCenterlinePoint,
+  CrossSectionStation,
+  AccuracyTier,
+  LicenseMetadata,
+} from '../types/riverReach';
+import { createDefaultEmpiricalStation, estimateBankfullDepthM } from '../geometry/empiricalSection';
 import { SAMPLE_SWOT_OBSERVATIONS } from './swotRiverVolumeLoader';
 
 export interface GlobalRiverEntry {
   id: string;
   name: string;
   reachName: string;
+  originName?: string;
+  disposureName?: string;
   continent: 'North America' | 'South America' | 'Europe' | 'Asia' | 'Africa' | 'Oceania';
   countries: string[];
   basin: string;
@@ -41,1095 +53,11 @@ export interface GlobalRiverEntry {
   bounds: [number, number, number, number]; // [minLat, minLng, maxLat, maxLng]
 }
 
-/**
- * 30 Major Global River Entries (3 with SWOT-reconciled gauges, 27 literature/global estimates)
- */
-export const GLOBAL_RIVER_DATABASE: GlobalRiverEntry[] = [
-  // ==========================================
-  // NORTH AMERICA
-  // ==========================================
-  {
-    id: 'reach-mississippi-memphis',
-    name: 'Mississippi River',
-    reachName: 'Memphis Floodplain Reach',
-    continent: 'North America',
-    countries: ['United States'],
-    basin: 'Mississippi-Missouri River Basin',
-    strahlerOrder: 10,
-    catchmentAreaKm2: 2980000,
-    meanDischargeM3s: 14500,
-    floodDischarge10yrM3s: 38000,
-    floodDischarge100yrM3s: 58000,
-    meanWidthM: 880,
-    averageSlope: 0.00009,
-    manningN: 0.030,
-    d50Mm: 0.35, // Sand bed
-    swotWseM: 61.4,
-    swotSlopeMmPerKm: 88,
-    description: 'Massive low-gradient alluvial sand-bed river with extensive USACE flood control levees and revetments.',
-    bounds: [35.0700, -90.1150, 35.2200, -90.0450],
-    centerline: [
-      { lat: 35.2150, lng: -90.0550, stationM: 0, widthM: 850, bedElevationM: 53.0 },
-      { lat: 35.1850, lng: -90.0520, stationM: 3340, widthM: 900, bedElevationM: 52.3 },
-      { lat: 35.1620, lng: -90.0560, stationM: 5920, widthM: 880, bedElevationM: 51.8 },
-      { lat: 35.1530, lng: -90.0610, stationM: 7050, widthM: 860, bedElevationM: 51.5 },
-      { lat: 35.1410, lng: -90.0630, stationM: 8400, widthM: 840, bedElevationM: 51.2 },
-      { lat: 35.1270, lng: -90.0760, stationM: 10450, widthM: 920, bedElevationM: 50.8 },
-      { lat: 35.1250, lng: -90.0780, stationM: 10700, widthM: 950, bedElevationM: 50.7 },
-      { lat: 35.1100, lng: -90.0910, stationM: 12850, widthM: 940, bedElevationM: 50.3 },
-      { lat: 35.0920, lng: -90.0990, stationM: 14950, widthM: 900, bedElevationM: 49.9 },
-      { lat: 35.0750, lng: -90.1080, stationM: 16852, widthM: 880, bedElevationM: 49.5 },
-    ],
-  },
-  {
-    id: 'reach-colorado-canyon',
-    name: 'Colorado River',
-    reachName: 'Grand Canyon Bedrock Reach',
-    continent: 'North America',
-    countries: ['United States'],
-    basin: 'Colorado River Basin',
-    strahlerOrder: 8,
-    catchmentAreaKm2: 640000,
-    meanDischargeM3s: 450,
-    floodDischarge10yrM3s: 1800,
-    floodDischarge100yrM3s: 3200,
-    meanWidthM: 95,
-    averageSlope: 0.0015,
-    manningN: 0.040,
-    d50Mm: 45.0, // Boulder/cobble rapids
-    swotWseM: 730.0,
-    swotSlopeMmPerKm: 1480,
-    description: 'Deeply incised bedrock canyon with turbulent rapids, hydraulic jumps, and regulated flows from Glen Canyon Dam.',
-    bounds: [36.0695, -112.1435, 36.1164, -112.057],
-    centerline: [
-      { lat: 36.098, lng: -112.072, stationM: 0, widthM: 95, bedElevationM: 737.0 },
-      { lat: 36.0995, lng: -112.078, stationM: 564, widthM: 92, bedElevationM: 735.8 },
-      { lat: 36.1012, lng: -112.0835, stationM: 1093, widthM: 90, bedElevationM: 734.6 },
-      { lat: 36.1014, lng: -112.0863, stationM: 1346, widthM: 88, bedElevationM: 733.5 },
-      { lat: 36.1009, lng: -112.0892, stationM: 1612, widthM: 90, bedElevationM: 732.5 },
-      { lat: 36.0998, lng: -112.0925, stationM: 1933, widthM: 105, bedElevationM: 731.3 },
-      { lat: 36.0982, lng: -112.0955, stationM: 2256, widthM: 98, bedElevationM: 729.8 },
-      { lat: 36.0962, lng: -112.1005, stationM: 2757, widthM: 92, bedElevationM: 728.2 },
-      { lat: 36.0968, lng: -112.1055, stationM: 3211, widthM: 88, bedElevationM: 726.6 },
-      { lat: 36.0986, lng: -112.1103, stationM: 3686, widthM: 85, bedElevationM: 724.8 },
-      { lat: 36.0972, lng: -112.1155, stationM: 4178, widthM: 90, bedElevationM: 722.9 },
-      { lat: 36.0935, lng: -112.1195, stationM: 4724, widthM: 95, bedElevationM: 720.5 },
-      { lat: 36.088, lng: -112.124, stationM: 5457, widthM: 86, bedElevationM: 717.5 },
-      { lat: 36.0845, lng: -112.1285, stationM: 6018, widthM: 95, bedElevationM: 715.0 },
-    ],
-  },
-  {
-    id: 'reach-columbia-bonneville',
-    name: 'Columbia River',
-    reachName: 'Cascade Locks Reach',
-    continent: 'North America',
-    countries: ['United States', 'Canada'],
-    basin: 'Columbia River Basin',
-    strahlerOrder: 9,
-    catchmentAreaKm2: 668000,
-    meanDischargeM3s: 7500,
-    floodDischarge10yrM3s: 16500,
-    floodDischarge100yrM3s: 24000,
-    meanWidthM: 650,
-    averageSlope: 0.00025,
-    manningN: 0.032,
-    d50Mm: 12.0, // Gravel bed
-    swotWseM: 22.8,
-    swotSlopeMmPerKm: 240,
-    description: 'Large regulated Pacific Northwest river passing through the Columbia River Gorge with high hydropower capacity.',
-    bounds: [45.6292, -121.9535, 45.698, -121.833],
-    centerline: [
-      { lat: 45.683, lng: -121.848, stationM: 0, widthM: 680, bedElevationM: 16.8 },
-      { lat: 45.6815, lng: -121.861, stationM: 1024, widthM: 650, bedElevationM: 16.6 },
-      { lat: 45.6775, lng: -121.8725, stationM: 2022, widthM: 640, bedElevationM: 16.4 },
-      { lat: 45.671, lng: -121.884, stationM: 3171, widthM: 660, bedElevationM: 16.2 },
-      { lat: 45.6655, lng: -121.895, stationM: 4222, widthM: 670, bedElevationM: 16.0 },
-      { lat: 45.6623, lng: -121.9012, stationM: 4821, widthM: 650, bedElevationM: 15.8 },
-      { lat: 45.658, lng: -121.91, stationM: 5655, widthM: 690, bedElevationM: 15.6 },
-      { lat: 45.6535, lng: -121.919, stationM: 6515, widthM: 710, bedElevationM: 15.4 },
-      { lat: 45.648, lng: -121.9285, stationM: 7474, widthM: 720, bedElevationM: 15.2 },
-      { lat: 45.6442, lng: -121.9385, stationM: 8359, widthM: 650, bedElevationM: 15.0 },
-    ],
-  },
-  {
-    id: 'reach-stlawrence-montreal',
-    name: 'St. Lawrence River',
-    reachName: 'Montreal Seaway Reach',
-    continent: 'North America',
-    countries: ['Canada', 'United States'],
-    basin: 'Great Lakes - St. Lawrence Basin',
-    strahlerOrder: 9,
-    catchmentAreaKm2: 1344000,
-    meanDischargeM3s: 10200,
-    floodDischarge10yrM3s: 13800,
-    floodDischarge100yrM3s: 16200,
-    meanWidthM: 1200,
-    averageSlope: 0.00012,
-    manningN: 0.026,
-    d50Mm: 8.0,
-    swotWseM: 18.2,
-    swotSlopeMmPerKm: 110,
-    description: 'Vast international shipping corridor connecting the North American Great Lakes to the Atlantic Ocean.',
-    bounds: [45.4766, -73.5535, 45.58, -73.463],
-    centerline: [
-      { lat: 45.4916, lng: -73.5291, stationM: 0, widthM: 1100, bedElevationM: 12.8 },
-      { lat: 45.5005, lng: -73.5335, stationM: 1047, widthM: 1150, bedElevationM: 12.5 },
-      { lat: 45.509, lng: -73.5385, stationM: 2069, widthM: 1180, bedElevationM: 12.2 },
-      { lat: 45.516, lng: -73.5375, stationM: 2851, widthM: 1120, bedElevationM: 12.0 },
-      { lat: 45.5208, lng: -73.535, stationM: 3419, widthM: 1100, bedElevationM: 11.8 },
-      { lat: 45.5295, lng: -73.5255, stationM: 4637, widthM: 1220, bedElevationM: 11.6 },
-      { lat: 45.539, lng: -73.513, stationM: 6074, widthM: 1250, bedElevationM: 11.4 },
-      { lat: 45.5475, lng: -73.5015, stationM: 7376, widthM: 1200, bedElevationM: 11.2 },
-      { lat: 45.556, lng: -73.49, stationM: 8678, widthM: 1180, bedElevationM: 11.0 },
-      { lat: 45.565, lng: -73.478, stationM: 10047, widthM: 1150, bedElevationM: 10.8 },
-    ],
-  },
-  {
-    id: 'reach-hudson-nyc',
-    name: 'Hudson River',
-    reachName: 'New York Harbor Reach',
-    continent: 'North America',
-    countries: ['United States'],
-    basin: 'Hudson River Basin',
-    strahlerOrder: 7,
-    catchmentAreaKm2: 34600,
-    meanDischargeM3s: 620,
-    floodDischarge10yrM3s: 3100,
-    floodDischarge100yrM3s: 5200,
-    meanWidthM: 1100,
-    averageSlope: 0.00004,
-    manningN: 0.025,
-    d50Mm: 0.22, // Silt/fine sand
-    swotWseM: 1.5,
-    swotSlopeMmPerKm: 35,
-    description: 'Tidal fjord estuary flanked by urban seawalls, bulkhead docks, and heavy marine navigation.',
-    bounds: [40.687, -74.035, 40.8667, -73.9377],
-    centerline: [
-      { lat: 40.8517, lng: -73.9527, stationM: 0, widthM: 1200, bedElevationM: -14.0 },
-      { lat: 40.835, lng: -73.961, stationM: 1984, widthM: 1180, bedElevationM: -14.3 },
-      { lat: 40.812, lng: -73.972, stationM: 4704, widthM: 1150, bedElevationM: -14.6 },
-      { lat: 40.785, lng: -73.99, stationM: 8067, widthM: 1120, bedElevationM: -14.9 },
-      { lat: 40.765, lng: -74.002, stationM: 10510, widthM: 1100, bedElevationM: -15.2 },
-      { lat: 40.742, lng: -74.011, stationM: 13177, widthM: 1140, bedElevationM: -15.5 },
-      { lat: 40.725, lng: -74.016, stationM: 15114, widthM: 1180, bedElevationM: -15.8 },
-      { lat: 40.712, lng: -74.019, stationM: 16581, widthM: 1220, bedElevationM: -16.1 },
-      { lat: 40.702, lng: -74.02, stationM: 17696, widthM: 1280, bedElevationM: -16.5 },
-    ],
-  },
-  {
-    id: 'reach-yukon-flats',
-    name: 'Yukon River',
-    reachName: 'Yukon Flats Subarctic Reach',
-    continent: 'North America',
-    countries: ['United States', 'Canada'],
-    basin: 'Yukon River Basin',
-    strahlerOrder: 9,
-    catchmentAreaKm2: 832000,
-    meanDischargeM3s: 6400,
-    floodDischarge10yrM3s: 18500,
-    floodDischarge100yrM3s: 26000,
-    meanWidthM: 750,
-    averageSlope: 0.00018,
-    manningN: 0.034,
-    d50Mm: 1.2,
-    swotWseM: 142.0,
-    swotSlopeMmPerKm: 175,
-    description: 'Braided subarctic wilderness river experiencing major spring break-up ice jams and seasonal permafrost sediment loading.',
-    bounds: [66.503, -145.44, 66.6, -145.15],
-    centerline: [
-      { lat: 66.585, lng: -145.165, stationM: 0, widthM: 750, bedElevationM: 132.5 },
-      { lat: 66.578, lng: -145.2, stationM: 1732, widthM: 760, bedElevationM: 132.2 },
-      { lat: 66.572, lng: -145.235, stationM: 3417, widthM: 820, bedElevationM: 131.9 },
-      { lat: 66.565, lng: -145.265, stationM: 4955, widthM: 780, bedElevationM: 131.6 },
-      { lat: 66.555, lng: -145.298, stationM: 6790, widthM: 740, bedElevationM: 131.4 },
-      { lat: 66.545, lng: -145.335, stationM: 8769, widthM: 730, bedElevationM: 131.2 },
-      { lat: 66.532, lng: -145.378, stationM: 11159, widthM: 750, bedElevationM: 130.9 },
-      { lat: 66.518, lng: -145.425, stationM: 13759, widthM: 760, bedElevationM: 130.6 },
-    ],
-  },
-
-  // ==========================================
-  // SOUTH AMERICA
-  // ==========================================
-  {
-    id: 'reach-amazon-obidos',
-    name: 'Amazon River',
-    reachName: 'Óbidos Narrows Trench',
-    continent: 'South America',
-    countries: ['Brazil'],
-    basin: 'Amazon River Basin',
-    strahlerOrder: 10,
-    catchmentAreaKm2: 6915000,
-    meanDischargeM3s: 210000,
-    floodDischarge10yrM3s: 275000,
-    floodDischarge100yrM3s: 315000,
-    meanWidthM: 2300,
-    averageSlope: 0.000015,
-    manningN: 0.024,
-    d50Mm: 0.28, // Fine/medium sand dunes
-    swotWseM: 14.8,
-    swotSlopeMmPerKm: 15,
-    description: 'World’s greatest river by discharge, constricted at the Óbidos narrows into a single scour trench reaching 60m depth.',
-    bounds: [-1.97, -55.58, -1.85, -55.457],
-    centerline: [
-      { lat: -1.955, lng: -55.565, stationM: 0, widthM: 2450, bedElevationM: 8.5 },
-      { lat: -1.942, lng: -55.55, stationM: 2206, widthM: 2350, bedElevationM: 8.3 },
-      { lat: -1.928, lng: -55.536, stationM: 4407, widthM: 2250, bedElevationM: 8.1 },
-      { lat: -1.914, lng: -55.524, stationM: 6457, widthM: 2150, bedElevationM: 7.9 },
-      { lat: -1.902, lng: -55.5196, stationM: 7878, widthM: 2100, bedElevationM: 7.7 },
-      { lat: -1.89, lng: -55.508, stationM: 9733, widthM: 2200, bedElevationM: 7.5 },
-      { lat: -1.878, lng: -55.492, stationM: 11956, widthM: 2380, bedElevationM: 7.3 },
-      { lat: -1.865, lng: -55.472, stationM: 14607, widthM: 2500, bedElevationM: 7.1 },
-    ],
-  },
-  {
-    id: 'reach-parana-rosario',
-    name: 'Paraná River',
-    reachName: 'Rosario Delta Port Reach',
-    continent: 'South America',
-    countries: ['Argentina', 'Brazil', 'Paraguay'],
-    basin: 'Río de la Plata Basin',
-    strahlerOrder: 9,
-    catchmentAreaKm2: 2580000,
-    meanDischargeM3s: 17200,
-    floodDischarge10yrM3s: 36000,
-    floodDischarge100yrM3s: 52000,
-    meanWidthM: 1100,
-    averageSlope: 0.000045,
-    manningN: 0.027,
-    d50Mm: 0.32,
-    swotWseM: 8.5,
-    swotSlopeMmPerKm: 42,
-    description: 'Second largest river system in South America, major agricultural grain transport waterway with extensive meanders.',
-    bounds: [-32.99, -60.698, -32.8541, -60.599],
-    centerline: [
-      { lat: -32.8691, lng: -60.679, stationM: 0, widthM: 1100, bedElevationM: 1.8 },
-      { lat: -32.882, lng: -60.683, stationM: 1482, widthM: 1120, bedElevationM: 1.6 },
-      { lat: -32.896, lng: -60.6795, stationM: 3073, widthM: 1150, bedElevationM: 1.4 },
-      { lat: -32.91, lng: -60.671, stationM: 4820, widthM: 1100, bedElevationM: 1.2 },
-      { lat: -32.923, lng: -60.658, stationM: 6707, widthM: 1080, bedElevationM: 1.0 },
-      { lat: -32.936, lng: -60.642, stationM: 8785, widthM: 1120, bedElevationM: 0.8 },
-      { lat: -32.947, lng: -60.628, stationM: 10575, widthM: 1150, bedElevationM: 0.6 },
-      { lat: -32.962, lng: -60.619, stationM: 12442, widthM: 1180, bedElevationM: 0.4 },
-      { lat: -32.975, lng: -60.614, stationM: 13961, widthM: 1200, bedElevationM: 0.2 },
-    ],
-  },
-  {
-    id: 'reach-orinoco-bolivar',
-    name: 'Orinoco River',
-    reachName: 'Ciudad Bolívar Narrows',
-    continent: 'South America',
-    countries: ['Venezuela', 'Colombia'],
-    basin: 'Orinoco River Basin',
-    strahlerOrder: 9,
-    catchmentAreaKm2: 989000,
-    meanDischargeM3s: 36000,
-    floodDischarge10yrM3s: 68000,
-    floodDischarge100yrM3s: 89000,
-    meanWidthM: 1400,
-    averageSlope: 0.000035,
-    manningN: 0.026,
-    d50Mm: 0.30,
-    swotWseM: 18.0,
-    swotSlopeMmPerKm: 34,
-    description: 'Third largest river by discharge globally, spanning Guyana shield granites and extensive seasonal llanos floodplains.',
-    bounds: [8.1294, -63.6131, 8.181, -63.465],
-    centerline: [
-      { lat: 8.1444, lng: -63.5981, stationM: 0, widthM: 950, bedElevationM: 6.8 },
-      { lat: 8.1485, lng: -63.582, stationM: 1830, widthM: 1200, bedElevationM: 6.5 },
-      { lat: 8.152, lng: -63.565, stationM: 3741, widthM: 1350, bedElevationM: 6.3 },
-      { lat: 8.1545, lng: -63.548, stationM: 5633, widthM: 1400, bedElevationM: 6.1 },
-      { lat: 8.156, lng: -63.532, stationM: 7402, widthM: 1450, bedElevationM: 5.9 },
-      { lat: 8.1585, lng: -63.515, stationM: 9294, widthM: 1500, bedElevationM: 5.7 },
-      { lat: 8.162, lng: -63.498, stationM: 11205, widthM: 1520, bedElevationM: 5.5 },
-      { lat: 8.166, lng: -63.48, stationM: 13236, widthM: 1550, bedElevationM: 5.3 },
-    ],
-  },
-  {
-    id: 'reach-magdalena-barranquilla',
-    name: 'Magdalena River',
-    reachName: 'Bocas de Ceniza Estuary',
-    continent: 'South America',
-    countries: ['Colombia'],
-    basin: 'Magdalena-Cauca Basin',
-    strahlerOrder: 8,
-    catchmentAreaKm2: 257000,
-    meanDischargeM3s: 7200,
-    floodDischarge10yrM3s: 14200,
-    floodDischarge100yrM3s: 19800,
-    meanWidthM: 680,
-    averageSlope: 0.00015,
-    manningN: 0.029,
-    d50Mm: 0.42,
-    swotWseM: 4.2,
-    swotSlopeMmPerKm: 145,
-    description: 'Principal river of Colombia transporting high sediment yields from the Andes mountains into the Caribbean Sea.',
-    bounds: [10.9353, -74.8854, 11.1103, -74.7412],
-    centerline: [
-      { lat: 10.9503, lng: -74.7562, stationM: 0, widthM: 680, bedElevationM: -1.0 },
-      { lat: 10.965, lng: -74.7585, stationM: 1654, widthM: 660, bedElevationM: -1.2 },
-      { lat: 10.982, lng: -74.762, stationM: 3583, widthM: 700, bedElevationM: -1.4 },
-      { lat: 10.998, lng: -74.769, stationM: 5519, widthM: 720, bedElevationM: -1.6 },
-      { lat: 11.015, lng: -74.781, stationM: 7819, widthM: 690, bedElevationM: -1.8 },
-      { lat: 11.032, lng: -74.802, stationM: 10790, widthM: 670, bedElevationM: -2.0 },
-      { lat: 11.052, lng: -74.825, stationM: 14144, widthM: 650, bedElevationM: -2.2 },
-      { lat: 11.072, lng: -74.848, stationM: 17497, widthM: 640, bedElevationM: -2.4 },
-      { lat: 11.0953, lng: -74.8704, stationM: 21059, widthM: 620, bedElevationM: -2.6 },
-    ],
-  },
-
-  // ==========================================
-  // EUROPE
-  // ==========================================
-  {
-    id: 'reach-rhine-basel',
-    name: 'Rhine River',
-    reachName: 'Upper Rhine Basel Reach',
-    continent: 'Europe',
-    countries: ['Switzerland', 'Germany', 'France'],
-    basin: 'Rhine River Basin',
-    strahlerOrder: 8,
-    catchmentAreaKm2: 185000,
-    meanDischargeM3s: 1050,
-    floodDischarge10yrM3s: 3600,
-    floodDischarge100yrM3s: 5200,
-    meanWidthM: 195,
-    averageSlope: 0.00085,
-    manningN: 0.028,
-    d50Mm: 28.0, // Alpine gravel bed
-    swotWseM: 247.0,
-    swotSlopeMmPerKm: 850,
-    description: 'Upper Rhine reach with coarse gravel bed, high hydraulic conveyance, and engineered flood defense dykes.',
-    bounds: [47.5520, 7.5800, 47.5780, 7.6440],
-    centerline: [
-      { lat: 47.557535, lng: 7.640673, stationM: 0, widthM: 200, bedElevationM: 245.5 },
-      { lat: 47.558522, lng: 7.639458, stationM: 143, widthM: 200, bedElevationM: 245.4 },
-      { lat: 47.559723, lng: 7.637743, stationM: 328, widthM: 200, bedElevationM: 245.27 },
-      { lat: 47.560172, lng: 7.636917, stationM: 408, widthM: 200, bedElevationM: 245.21 },
-      { lat: 47.560570, lng: 7.635941, stationM: 493, widthM: 200, bedElevationM: 245.15 },
-      { lat: 47.561117, lng: 7.633956, stationM: 654, widthM: 200, bedElevationM: 245.03 },
-      { lat: 47.561514, lng: 7.632330, stationM: 782, widthM: 200, bedElevationM: 244.94 },
-      { lat: 47.561629, lng: 7.629432, stationM: 1000, widthM: 200, bedElevationM: 244.79 },
-      { lat: 47.561558, lng: 7.627703, stationM: 1130, widthM: 200, bedElevationM: 244.69 },
-      { lat: 47.561130, lng: 7.625597, stationM: 1294, widthM: 200, bedElevationM: 244.58 },
-      { lat: 47.561084, lng: 7.625437, stationM: 1307, widthM: 200, bedElevationM: 244.57 },
-      { lat: 47.560409, lng: 7.622899, stationM: 1512, widthM: 200, bedElevationM: 244.42 },
-      { lat: 47.559731, lng: 7.620823, stationM: 1686, widthM: 200, bedElevationM: 244.3 },
-      { lat: 47.558833, lng: 7.617234, stationM: 1979, widthM: 200, bedElevationM: 244.09 },
-      { lat: 47.558638, lng: 7.616476, stationM: 2042, widthM: 200, bedElevationM: 244.04 },
-      { lat: 47.558280, lng: 7.615128, stationM: 2152, widthM: 200, bedElevationM: 243.96 },
-      { lat: 47.557625, lng: 7.612660, stationM: 2353, widthM: 200, bedElevationM: 243.82 },
-      { lat: 47.556582, lng: 7.607578, stationM: 2758, widthM: 185, bedElevationM: 243.53 },
-      { lat: 47.556159, lng: 7.603167, stationM: 3093, widthM: 185, bedElevationM: 243.29 },
-      { lat: 47.556040, lng: 7.600266, stationM: 3312, widthM: 185, bedElevationM: 243.14 },
-      { lat: 47.555992, lng: 7.599087, stationM: 3401, widthM: 185, bedElevationM: 243.07 },
-      { lat: 47.556325, lng: 7.596699, stationM: 3584, widthM: 185, bedElevationM: 242.94 },
-      { lat: 47.556337, lng: 7.596615, stationM: 3591, widthM: 185, bedElevationM: 242.94 },
-      { lat: 47.557143, lng: 7.594058, stationM: 3804, widthM: 185, bedElevationM: 242.78 },
-      { lat: 47.558715, lng: 7.591418, stationM: 4048, widthM: 185, bedElevationM: 242.61 },
-      { lat: 47.558868, lng: 7.591160, stationM: 4072, widthM: 185, bedElevationM: 242.59 },
-      { lat: 47.560180, lng: 7.589791, stationM: 4252, widthM: 185, bedElevationM: 242.46 },
-      { lat: 47.560721, lng: 7.589231, stationM: 4323, widthM: 185, bedElevationM: 242.41 },
-      { lat: 47.561141, lng: 7.588792, stationM: 4378, widthM: 185, bedElevationM: 242.37 },
-      { lat: 47.561841, lng: 7.588058, stationM: 4474, widthM: 185, bedElevationM: 242.3 },
-      { lat: 47.563355, lng: 7.586472, stationM: 4688, widthM: 210, bedElevationM: 242.15 },
-      { lat: 47.565195, lng: 7.585279, stationM: 4923, widthM: 210, bedElevationM: 241.98 },
-      { lat: 47.567668, lng: 7.584682, stationM: 5202, widthM: 210, bedElevationM: 241.78 },
-      { lat: 47.569853, lng: 7.584853, stationM: 5445, widthM: 210, bedElevationM: 241.61 },
-      { lat: 47.574278, lng: 7.584799, stationM: 5937, widthM: 210, bedElevationM: 241.26 },
-      { lat: 47.575528, lng: 7.584653, stationM: 6076, widthM: 210, bedElevationM: 241.16 },
-    ],
-  },
-  {
-    id: 'reach-danube-wachau',
-    name: 'Danube River',
-    reachName: 'Wachau Gorge Reach',
-    continent: 'Europe',
-    countries: ['Austria', 'Germany', 'Hungary', 'Romania'],
-    basin: 'Danube River Basin',
-    strahlerOrder: 9,
-    catchmentAreaKm2: 801000,
-    meanDischargeM3s: 1850,
-    floodDischarge10yrM3s: 8200,
-    floodDischarge100yrM3s: 11500,
-    meanWidthM: 295,
-    averageSlope: 0.00042,
-    manningN: 0.032,
-    d50Mm: 18.0,
-    swotWseM: 200.5,
-    swotSlopeMmPerKm: 420,
-    description: 'Major European waterway gorge with deep channel bathymetry, stone training walls, and regulated riverbed sill weirs.',
-    bounds: [48.3550, 15.4350, 48.4150, 15.6150],
-    centerline: [
-      { lat: 48.3620, lng: 15.4420, stationM: 0, widthM: 280, bedElevationM: 198.5 },
-      { lat: 48.3750, lng: 15.4580, stationM: 1850, widthM: 290, bedElevationM: 197.8 },
-      { lat: 48.3950, lng: 15.4720, stationM: 4400, widthM: 310, bedElevationM: 196.8 },
-      { lat: 48.3960, lng: 15.5210, stationM: 7800, widthM: 290, bedElevationM: 195.6 },
-      { lat: 48.3880, lng: 15.5480, stationM: 9900, widthM: 285, bedElevationM: 194.8 },
-      { lat: 48.4030, lng: 15.5820, stationM: 12500, widthM: 300, bedElevationM: 193.9 },
-      { lat: 48.4060, lng: 15.6020, stationM: 14200, widthM: 305, bedElevationM: 193.4 },
-    ],
-  },
-  {
-    id: 'reach-thames-london',
-    name: 'Thames River',
-    reachName: 'London Tideway Reach',
-    continent: 'Europe',
-    countries: ['United Kingdom'],
-    basin: 'Thames River Basin',
-    strahlerOrder: 6,
-    catchmentAreaKm2: 12935,
-    meanDischargeM3s: 65,
-    floodDischarge10yrM3s: 420,
-    floodDischarge100yrM3s: 750,
-    meanWidthM: 240,
-    averageSlope: 0.00008,
-    manningN: 0.026,
-    d50Mm: 0.45,
-    swotWseM: 4.8,
-    swotSlopeMmPerKm: 78,
-    description: 'Tidal urban river flanked by historic Victorian flood defense embankments, bridge piers, and the Thames Barrier downstream.',
-    bounds: [51.4800, -0.1300, 51.5150, 0.0100],
-    centerline: [
-      { lat: 51.4985, lng: -0.1245, stationM: 0, widthM: 220, bedElevationM: -3.5 },
-      { lat: 51.5035, lng: -0.1195, stationM: 650, widthM: 240, bedElevationM: -3.7 },
-      { lat: 51.5080, lng: -0.1170, stationM: 1200, widthM: 250, bedElevationM: -3.9 },
-      { lat: 51.5105, lng: -0.1035, stationM: 2180, widthM: 240, bedElevationM: -4.1 },
-      { lat: 51.5095, lng: -0.0985, stationM: 2550, widthM: 230, bedElevationM: -4.2 },
-      { lat: 51.5085, lng: -0.0935, stationM: 2920, widthM: 220, bedElevationM: -4.3 },
-      { lat: 51.5075, lng: -0.0875, stationM: 3370, widthM: 220, bedElevationM: -4.4 },
-      { lat: 51.5050, lng: -0.0760, stationM: 4250, widthM: 210, bedElevationM: -4.6 },
-      { lat: 51.5030, lng: -0.0630, stationM: 5200, widthM: 230, bedElevationM: -4.8 },
-      { lat: 51.5010, lng: -0.0510, stationM: 6100, widthM: 250, bedElevationM: -5.0 },
-      { lat: 51.5065, lng: -0.0380, stationM: 7200, widthM: 260, bedElevationM: -5.2 },
-      { lat: 51.5045, lng: -0.0270, stationM: 8100, widthM: 280, bedElevationM: -5.4 },
-      { lat: 51.4960, lng: -0.0250, stationM: 9100, widthM: 300, bedElevationM: -5.6 },
-      { lat: 51.4855, lng: -0.0090, stationM: 10700, widthM: 320, bedElevationM: -5.9 },
-      { lat: 51.4840, lng: -0.0060, stationM: 11000, widthM: 320, bedElevationM: -6.0 },
-      { lat: 51.4920, lng: 0.0030, stationM: 12100, widthM: 330, bedElevationM: -6.3 },
-      { lat: 51.5030, lng: 0.0050, stationM: 12975, widthM: 340, bedElevationM: -6.5 },
-    ],
-  },
-  {
-    id: 'reach-seine-paris',
-    name: 'Seine River',
-    reachName: 'Paris Historic Reach',
-    continent: 'Europe',
-    countries: ['France'],
-    basin: 'Seine River Basin',
-    strahlerOrder: 7,
-    catchmentAreaKm2: 78650,
-    meanDischargeM3s: 280,
-    floodDischarge10yrM3s: 1600,
-    floodDischarge100yrM3s: 2400,
-    meanWidthM: 145,
-    averageSlope: 0.00014,
-    manningN: 0.027,
-    d50Mm: 0.65,
-    swotWseM: 26.5,
-    swotSlopeMmPerKm: 140,
-    description: 'Regulated urban corridor with historic stone masonry quays, multi-arch bridge piers, and upstream reservoir flood attenuation.',
-    bounds: [48.8350, 2.2650, 48.8700, 2.3800],
-    centerline: [
-      { lat: 48.8390, lng: 2.3730, stationM: 0, widthM: 130, bedElevationM: 26.5 },
-      { lat: 48.8495, lng: 2.3590, stationM: 1540, widthM: 140, bedElevationM: 26.1 },
-      { lat: 48.8525, lng: 2.3490, stationM: 2350, widthM: 120, bedElevationM: 25.8 },
-      { lat: 48.8570, lng: 2.3410, stationM: 3040, widthM: 135, bedElevationM: 25.6 },
-      { lat: 48.8590, lng: 2.3360, stationM: 3470, widthM: 145, bedElevationM: 25.5 },
-      { lat: 48.8610, lng: 2.3280, stationM: 4100, widthM: 150, bedElevationM: 25.3 },
-      { lat: 48.8630, lng: 2.3190, stationM: 4800, widthM: 155, bedElevationM: 25.1 },
-      { lat: 48.8635, lng: 2.3125, stationM: 5300, widthM: 160, bedElevationM: 25.0 },
-      { lat: 48.8640, lng: 2.3080, stationM: 5650, widthM: 160, bedElevationM: 24.9 },
-      { lat: 48.8635, lng: 2.3010, stationM: 6200, widthM: 155, bedElevationM: 24.7 },
-      { lat: 48.8615, lng: 2.2960, stationM: 6650, widthM: 150, bedElevationM: 24.6 },
-      { lat: 48.8595, lng: 2.2925, stationM: 7000, widthM: 145, bedElevationM: 24.5 },
-      { lat: 48.8555, lng: 2.2875, stationM: 7550, widthM: 140, bedElevationM: 24.4 },
-      { lat: 48.8505, lng: 2.2795, stationM: 8300, widthM: 145, bedElevationM: 24.2 },
-      { lat: 48.8465, lng: 2.2730, stationM: 9006, widthM: 140, bedElevationM: 24.0 },
-    ],
-  },
-  {
-    id: 'reach-po-ferrara',
-    name: 'Po River',
-    reachName: 'Ferrara Floodplain Reach',
-    continent: 'Europe',
-    countries: ['Italy'],
-    basin: 'Po Valley Basin',
-    strahlerOrder: 8,
-    catchmentAreaKm2: 71000,
-    meanDischargeM3s: 1540,
-    floodDischarge10yrM3s: 8800,
-    floodDischarge100yrM3s: 13200,
-    meanWidthM: 420,
-    averageSlope: 0.00018,
-    manningN: 0.030,
-    d50Mm: 0.55,
-    swotWseM: 9.8,
-    swotSlopeMmPerKm: 180,
-    description: 'Major Northern Italian river flowing through the Po plain, heavily defended by towering multi-tier earthen levees.',
-    bounds: [44.8736, 11.543, 44.961, 11.773],
-    centerline: [
-      { lat: 44.912, lng: 11.558, stationM: 0, widthM: 420, bedElevationM: 2.8 },
-      { lat: 44.904, lng: 11.578, stationM: 1809, widthM: 430, bedElevationM: 2.6 },
-      { lat: 44.894, lng: 11.595, stationM: 3550, widthM: 410, bedElevationM: 2.4 },
-      { lat: 44.8886, lng: 11.6081, stationM: 4744, widthM: 400, bedElevationM: 2.2 },
-      { lat: 44.8915, lng: 11.625, stationM: 6114, widthM: 425, bedElevationM: 2.0 },
-      { lat: 44.901, lng: 11.643, stationM: 7882, widthM: 435, bedElevationM: 1.9 },
-      { lat: 44.912, lng: 11.662, stationM: 9815, widthM: 420, bedElevationM: 1.8 },
-      { lat: 44.922, lng: 11.685, stationM: 11940, widthM: 415, bedElevationM: 1.7 },
-      { lat: 44.931, lng: 11.71, stationM: 14148, widthM: 430, bedElevationM: 1.6 },
-      { lat: 44.941, lng: 11.735, stationM: 16408, widthM: 420, bedElevationM: 1.5 },
-      { lat: 44.946, lng: 11.758, stationM: 18302, widthM: 410, bedElevationM: 1.4 },
-    ],
-  },
-  {
-    id: 'reach-volga-samara',
-    name: 'Volga River',
-    reachName: 'Samara Bend Reservoir Reach',
-    continent: 'Europe',
-    countries: ['Russia'],
-    basin: 'Volga-Caspian Basin',
-    strahlerOrder: 9,
-    catchmentAreaKm2: 1360000,
-    meanDischargeM3s: 8060,
-    floodDischarge10yrM3s: 24000,
-    floodDischarge100yrM3s: 38000,
-    meanWidthM: 1600,
-    averageSlope: 0.00005,
-    manningN: 0.028,
-    d50Mm: 0.38,
-    swotWseM: 28.0,
-    swotSlopeMmPerKm: 50,
-    description: 'Longest river in Europe, flowing into the endorheic Caspian Sea through massive hydropower reservoirs and wide meanders.',
-    bounds: [53.147, 49.98, 53.27, 50.17],
-    centerline: [
-      { lat: 53.255, lng: 50.155, stationM: 0, widthM: 1650, bedElevationM: 14.5 },
-      { lat: 53.242, lng: 50.138, stationM: 1835, widthM: 1600, bedElevationM: 14.2 },
-      { lat: 53.225, lng: 50.112, stationM: 4398, widthM: 1550, bedElevationM: 13.9 },
-      { lat: 53.205, lng: 50.082, stationM: 7387, widthM: 1580, bedElevationM: 13.6 },
-      { lat: 53.188, lng: 50.048, stationM: 10337, widthM: 1620, bedElevationM: 13.3 },
-      { lat: 53.175, lng: 50.022, stationM: 12593, widthM: 1680, bedElevationM: 13.0 },
-      { lat: 53.162, lng: 49.995, stationM: 14901, widthM: 1720, bedElevationM: 12.8 },
-    ],
-  },
-  {
-    id: 'reach-elba-dresden',
-    name: 'Elbe River',
-    reachName: 'Dresden Urban Reach',
-    continent: 'Europe',
-    countries: ['Germany', 'Czech Republic'],
-    basin: 'Elbe River Basin',
-    strahlerOrder: 8,
-    catchmentAreaKm2: 148268,
-    meanDischargeM3s: 320,
-    floodDischarge10yrM3s: 2700,
-    floodDischarge100yrM3s: 4600,
-    meanWidthM: 130,
-    averageSlope: 0.00028,
-    manningN: 0.029,
-    d50Mm: 14.0,
-    swotWseM: 104.5,
-    swotSlopeMmPerKm: 280,
-    description: 'Central European river passing historic Dresden; subject to severe historic flash floods, regulated by stone floodwalls.',
-    bounds: [51.0385, 13.68, 51.084, 13.8258],
-    centerline: [
-      { lat: 51.0536, lng: 13.8108, stationM: 0, widthM: 125, bedElevationM: 102.8 },
-      { lat: 51.0565, lng: 13.7975, stationM: 984, widthM: 130, bedElevationM: 102.6 },
-      { lat: 51.061, lng: 13.7865, stationM: 1901, widthM: 135, bedElevationM: 102.4 },
-      { lat: 51.0639, lng: 13.7768, stationM: 2652, widthM: 130, bedElevationM: 102.2 },
-      { lat: 51.0595, lng: 13.765, stationM: 3611, widthM: 128, bedElevationM: 102.0 },
-      { lat: 51.055, lng: 13.7555, stationM: 4442, widthM: 130, bedElevationM: 101.9 },
-      { lat: 51.0535, lng: 13.7475, stationM: 5026, widthM: 132, bedElevationM: 101.8 },
-      { lat: 51.0553, lng: 13.7396, stationM: 5613, widthM: 130, bedElevationM: 101.7 },
-      { lat: 51.0609, lng: 13.732, stationM: 6431, widthM: 128, bedElevationM: 101.6 },
-      { lat: 51.0665, lng: 13.7225, stationM: 7341, widthM: 135, bedElevationM: 101.5 },
-      { lat: 51.069, lng: 13.7085, stationM: 8358, widthM: 132, bedElevationM: 101.4 },
-      { lat: 51.0682, lng: 13.695, stationM: 9305, widthM: 130, bedElevationM: 101.3 },
-    ],
-  },
-
-  // ==========================================
-  // ASIA
-  // ==========================================
-  {
-    id: 'reach-yangtze-threegorges',
-    name: 'Yangtze River (Chang Jiang)',
-    reachName: 'Three Gorges Tailwater Reach',
-    continent: 'Asia',
-    countries: ['China'],
-    basin: 'Yangtze River Basin',
-    strahlerOrder: 10,
-    catchmentAreaKm2: 1800000,
-    meanDischargeM3s: 30166,
-    floodDischarge10yrM3s: 64000,
-    floodDischarge100yrM3s: 88000,
-    meanWidthM: 1100,
-    averageSlope: 0.00015,
-    manningN: 0.028,
-    d50Mm: 0.40,
-    swotWseM: 68.4,
-    swotSlopeMmPerKm: 150,
-    description: 'Longest river in Asia, downstream of the Three Gorges Dam with intensive flood protection dikes and immense flow volume.',
-    bounds: [30.7217, 111.005, 30.857, 111.279],
-    centerline: [
-      { lat: 30.825, lng: 111.02, stationM: 0, widthM: 1050, bedElevationM: 57.5 },
-      { lat: 30.832, lng: 111.042, stationM: 2240, widthM: 1100, bedElevationM: 57.2 },
-      { lat: 30.842, lng: 111.065, stationM: 4701, widthM: 1000, bedElevationM: 56.9 },
-      { lat: 30.841, lng: 111.092, stationM: 7281, widthM: 950, bedElevationM: 56.6 },
-      { lat: 30.831, lng: 111.118, stationM: 10001, widthM: 980, bedElevationM: 56.3 },
-      { lat: 30.821, lng: 111.145, stationM: 12809, widthM: 1020, bedElevationM: 56.0 },
-      { lat: 30.805, lng: 111.175, stationM: 16181, widthM: 1080, bedElevationM: 55.7 },
-      { lat: 30.785, lng: 111.205, stationM: 19808, widthM: 1120, bedElevationM: 55.4 },
-      { lat: 30.762, lng: 111.235, stationM: 23649, widthM: 1150, bedElevationM: 55.1 },
-      { lat: 30.748, lng: 111.252, stationM: 25899, widthM: 1180, bedElevationM: 54.8 },
-      { lat: 30.7367, lng: 111.264, stationM: 27600, widthM: 1100, bedElevationM: 54.5 },
-    ],
-  },
-  {
-    id: 'reach-yellow-zhengzhou',
-    name: 'Yellow River (Huang He)',
-    reachName: 'Zhengzhou Elevated Bed Reach',
-    continent: 'Asia',
-    countries: ['China'],
-    basin: 'Yellow River Basin',
-    strahlerOrder: 9,
-    catchmentAreaKm2: 752000,
-    meanDischargeM3s: 1820,
-    floodDischarge10yrM3s: 10500,
-    floodDischarge100yrM3s: 22000,
-    meanWidthM: 850,
-    averageSlope: 0.00035,
-    manningN: 0.035,
-    d50Mm: 0.065, // Hyperconcentrated loess silt
-    swotWseM: 94.2,
-    swotSlopeMmPerKm: 350,
-    description: 'World’s most sediment-laden river, elevated above the surrounding floodplain ("hanging river") by massive earthen levees.',
-    bounds: [34.867, 113.49, 34.9794, 113.757],
-    centerline: [
-      { lat: 34.962, lng: 113.505, stationM: 0, widthM: 850, bedElevationM: 89.2 },
-      { lat: 34.9644, lng: 113.5228, stationM: 1644, widthM: 840, bedElevationM: 88.9 },
-      { lat: 34.958, lng: 113.55, stationM: 4223, widthM: 880, bedElevationM: 88.6 },
-      { lat: 34.951, lng: 113.582, stationM: 7241, widthM: 860, bedElevationM: 88.3 },
-      { lat: 34.942, lng: 113.615, stationM: 10411, widthM: 890, bedElevationM: 88.0 },
-      { lat: 34.931, lng: 113.645, stationM: 13407, widthM: 850, bedElevationM: 87.7 },
-      { lat: 34.9206, lng: 113.6686, stationM: 15850, widthM: 840, bedElevationM: 87.4 },
-      { lat: 34.908, lng: 113.692, stationM: 18403, widthM: 860, bedElevationM: 87.1 },
-      { lat: 34.892, lng: 113.715, stationM: 21153, widthM: 870, bedElevationM: 86.8 },
-      { lat: 34.882, lng: 113.742, stationM: 23855, widthM: 890, bedElevationM: 86.5 },
-    ],
-  },
-  {
-    id: 'reach-ganges-patna',
-    name: 'Ganges River',
-    reachName: 'Patna Alluvial Corridor',
-    continent: 'Asia',
-    countries: ['India', 'Bangladesh'],
-    basin: 'Ganges-Brahmaputra Basin',
-    strahlerOrder: 9,
-    catchmentAreaKm2: 1080000,
-    meanDischargeM3s: 12000,
-    floodDischarge10yrM3s: 52000,
-    floodDischarge100yrM3s: 75000,
-    meanWidthM: 1100,
-    averageSlope: 0.000075,
-    manningN: 0.032,
-    d50Mm: 0.22, // Fine micaceous sand
-    swotWseM: 52.8,
-    swotSlopeMmPerKm: 75,
-    description: 'Vast braided Himalayan alluvial plain with intense monsoon sediment transport, seasonal sandbars (chars), and bank erosion.',
-    bounds: [25.576, 85.0933, 25.6831, 85.315],
-    centerline: [
-      { lat: 25.6681, lng: 85.1083, stationM: 0, widthM: 1100, bedElevationM: 45.4 },
-      { lat: 25.661, lng: 85.126, stationM: 1942, widthM: 1150, bedElevationM: 45.2 },
-      { lat: 25.652, lng: 85.145, stationM: 4093, widthM: 1180, bedElevationM: 45.0 },
-      { lat: 25.642, lng: 85.165, stationM: 6386, widthM: 1200, bedElevationM: 44.8 },
-      { lat: 25.632, lng: 85.185, stationM: 8679, widthM: 1150, bedElevationM: 44.6 },
-      { lat: 25.6219, lng: 85.2071, stationM: 11163, widthM: 1100, bedElevationM: 44.4 },
-      { lat: 25.614, lng: 85.228, stationM: 13435, widthM: 1120, bedElevationM: 44.2 },
-      { lat: 25.606, lng: 85.25, stationM: 15814, widthM: 1180, bedElevationM: 44.0 },
-      { lat: 25.598, lng: 85.275, stationM: 18474, widthM: 1220, bedElevationM: 43.8 },
-      { lat: 25.591, lng: 85.3, stationM: 21099, widthM: 1250, bedElevationM: 43.6 },
-    ],
-  },
-  {
-    id: 'reach-brahmaputra-guwahati',
-    name: 'Brahmaputra River',
-    reachName: 'Guwahati Narrows Reach',
-    continent: 'Asia',
-    countries: ['India', 'China', 'Bangladesh'],
-    basin: 'Ganges-Brahmaputra Basin',
-    strahlerOrder: 9,
-    catchmentAreaKm2: 580000,
-    meanDischargeM3s: 19800,
-    floodDischarge10yrM3s: 65000,
-    floodDischarge100yrM3s: 88000,
-    meanWidthM: 1400,
-    averageSlope: 0.00018,
-    manningN: 0.033,
-    d50Mm: 0.25,
-    swotWseM: 49.5,
-    swotSlopeMmPerKm: 180,
-    description: 'Mighty trans-Himalayan braided river constricted by stable granitic hills at Guwahati; massive bedload movement.',
-    bounds: [26.15, 91.61, 26.23, 91.835],
-    centerline: [
-      { lat: 26.215, lng: 91.82, stationM: 0, widthM: 1450, bedElevationM: 42.0 },
-      { lat: 26.21, lng: 91.795, stationM: 2555, widthM: 1400, bedElevationM: 41.6 },
-      { lat: 26.204, lng: 91.77, stationM: 5137, widthM: 1350, bedElevationM: 41.2 },
-      { lat: 26.1965, lng: 91.745, stationM: 7767, widthM: 1250, bedElevationM: 40.8 },
-      { lat: 26.191, lng: 91.722, stationM: 10142, widthM: 1300, bedElevationM: 40.4 },
-      { lat: 26.184, lng: 91.698, stationM: 12660, widthM: 1200, bedElevationM: 40.0 },
-      { lat: 26.1754, lng: 91.6722, stationM: 15406, widthM: 1000, bedElevationM: 39.5 },
-      { lat: 26.17, lng: 91.65, stationM: 17701, widthM: 1250, bedElevationM: 39.2 },
-      { lat: 26.165, lng: 91.625, stationM: 20257, widthM: 1400, bedElevationM: 38.9 },
-    ],
-  },
-  {
-    id: 'reach-indus-sukkur',
-    name: 'Indus River',
-    reachName: 'Sukkur Barrage Reach',
-    continent: 'Asia',
-    countries: ['Pakistan', 'India'],
-    basin: 'Indus River Basin',
-    strahlerOrder: 9,
-    catchmentAreaKm2: 1165000,
-    meanDischargeM3s: 6600,
-    floodDischarge10yrM3s: 28000,
-    floodDischarge100yrM3s: 44000,
-    meanWidthM: 900,
-    averageSlope: 0.00011,
-    manningN: 0.031,
-    d50Mm: 0.18,
-    swotWseM: 58.2,
-    swotSlopeMmPerKm: 110,
-    description: 'Lifeline of Pakistan’s agricultural irrigation, regulated by major barrages and extensive longitudinal flood guide bunds.',
-    bounds: [27.65, 68.803, 27.747, 68.937],
-    centerline: [
-      { lat: 27.732, lng: 68.922, stationM: 0, widthM: 920, bedElevationM: 48.0 },
-      { lat: 27.718, lng: 68.908, stationM: 2079, widthM: 880, bedElevationM: 47.7 },
-      { lat: 27.705, lng: 68.898, stationM: 3828, widthM: 850, bedElevationM: 47.4 },
-      { lat: 27.6936, lng: 68.8883, stationM: 5415, widthM: 830, bedElevationM: 47.1 },
-      { lat: 27.689, lng: 68.872, stationM: 7099, widthM: 870, bedElevationM: 46.9 },
-      { lat: 27.685, lng: 68.858, stationM: 8547, widthM: 920, bedElevationM: 46.7 },
-      { lat: 27.6806, lng: 68.8453, stationM: 9890, widthM: 900, bedElevationM: 46.5 },
-      { lat: 27.674, lng: 68.832, stationM: 11391, widthM: 880, bedElevationM: 45.8 },
-      { lat: 27.665, lng: 68.818, stationM: 13095, widthM: 860, bedElevationM: 45.2 },
-    ],
-  },
-  {
-    id: 'reach-mekong-vientiane',
-    name: 'Mekong River',
-    reachName: 'Vientiane Alluvial Reach',
-    continent: 'Asia',
-    countries: ['Laos', 'Thailand', 'Cambodia', 'Vietnam', 'China'],
-    basin: 'Mekong River Basin',
-    strahlerOrder: 9,
-    catchmentAreaKm2: 795000,
-    meanDischargeM3s: 14500,
-    floodDischarge10yrM3s: 38000,
-    floodDischarge100yrM3s: 55000,
-    meanWidthM: 780,
-    averageSlope: 0.00016,
-    manningN: 0.030,
-    d50Mm: 0.35,
-    swotWseM: 168.0,
-    swotSlopeMmPerKm: 160,
-    description: 'Crucial transboundary Southeast Asian artery bordering Laos and Thailand, driven by tropical monsoon floods and sediment pulses.',
-    bounds: [17.853, 102.547, 17.997, 102.75],
-    centerline: [
-      { lat: 17.982, lng: 102.562, stationM: 0, widthM: 780, bedElevationM: 155.5 },
-      { lat: 17.971, lng: 102.585, stationM: 2723, widthM: 760, bedElevationM: 155.2 },
-      { lat: 17.962, lng: 102.605, stationM: 5063, widthM: 790, bedElevationM: 154.9 },
-      { lat: 17.954, lng: 102.622, stationM: 7069, widthM: 820, bedElevationM: 154.6 },
-      { lat: 17.942, lng: 102.641, stationM: 9481, widthM: 800, bedElevationM: 154.3 },
-      { lat: 17.925, lng: 102.662, stationM: 12398, widthM: 770, bedElevationM: 154.0 },
-      { lat: 17.908, lng: 102.685, stationM: 15479, widthM: 780, bedElevationM: 153.7 },
-      { lat: 17.892, lng: 102.704, stationM: 18164, widthM: 760, bedElevationM: 153.4 },
-      { lat: 17.8783, lng: 102.7156, stationM: 20120, widthM: 750, bedElevationM: 153.1 },
-      { lat: 17.868, lng: 102.735, stationM: 22471, widthM: 770, bedElevationM: 152.8 },
-    ],
-  },
-  {
-    id: 'reach-tigris-baghdad',
-    name: 'Tigris River',
-    reachName: 'Baghdad Urban Reach',
-    continent: 'Asia',
-    countries: ['Iraq', 'Turkey'],
-    basin: 'Tigris-Euphrates Basin',
-    strahlerOrder: 7,
-    catchmentAreaKm2: 375000,
-    meanDischargeM3s: 1014,
-    floodDischarge10yrM3s: 4800,
-    floodDischarge100yrM3s: 8200,
-    meanWidthM: 220,
-    averageSlope: 0.000085,
-    manningN: 0.029,
-    d50Mm: 0.28,
-    swotWseM: 34.0,
-    swotSlopeMmPerKm: 85,
-    description: 'Cradle of civilization river flowing through Baghdad, heavily controlled by upstream dams and flood diversion canals.',
-    bounds: [33.2663, 44.349, 33.381, 44.4154],
-    centerline: [
-      { lat: 33.366, lng: 44.364, stationM: 0, widthM: 220, bedElevationM: 31.0 },
-      { lat: 33.359, lng: 44.3695, stationM: 931, widthM: 225, bedElevationM: 30.8 },
-      { lat: 33.3536, lng: 44.3728, stationM: 1605, widthM: 230, bedElevationM: 30.6 },
-      { lat: 33.346, lng: 44.38, stationM: 2683, widthM: 235, bedElevationM: 30.4 },
-      { lat: 33.34, lng: 44.389, stationM: 3753, widthM: 240, bedElevationM: 30.2 },
-      { lat: 33.334, lng: 44.397, stationM: 4752, widthM: 230, bedElevationM: 30.0 },
-      { lat: 33.3285, lng: 44.4004, stationM: 5440, widthM: 225, bedElevationM: 29.8 },
-      { lat: 33.321, lng: 44.398, stationM: 6303, widthM: 220, bedElevationM: 29.6 },
-      { lat: 33.311, lng: 44.3955, stationM: 7439, widthM: 230, bedElevationM: 29.4 },
-      { lat: 33.303, lng: 44.396, stationM: 8330, widthM: 225, bedElevationM: 29.2 },
-      { lat: 33.292, lng: 44.388, stationM: 9761, widthM: 235, bedElevationM: 29.0 },
-      { lat: 33.2845, lng: 44.376, stationM: 11154, widthM: 240, bedElevationM: 28.8 },
-      { lat: 33.2813, lng: 44.3665, stationM: 12106, widthM: 230, bedElevationM: 28.6 },
-    ],
-  },
-
-  // ==========================================
-  // AFRICA
-  // ==========================================
-  {
-    id: 'reach-nile-aswan',
-    name: 'Nile River',
-    reachName: 'Aswan Regulated Reach',
-    continent: 'Africa',
-    countries: ['Egypt', 'Sudan', 'Uganda'],
-    basin: 'Nile River Basin',
-    strahlerOrder: 10,
-    catchmentAreaKm2: 3254555,
-    meanDischargeM3s: 2800,
-    floodDischarge10yrM3s: 6500,
-    floodDischarge100yrM3s: 9800,
-    meanWidthM: 550,
-    averageSlope: 0.00010,
-    manningN: 0.027,
-    d50Mm: 0.32,
-    swotWseM: 92.5,
-    swotSlopeMmPerKm: 100,
-    description: 'Ancient desert alluvial river regulated completely downstream of the Aswan High Dam with steady controlled discharges.',
-    bounds: [24.05, 32.8549, 24.205, 32.911],
-    centerline: [
-      { lat: 24.065, lng: 32.875, stationM: 0, widthM: 520, bedElevationM: 82.2 },
-      { lat: 24.075, lng: 32.883, stationM: 1377, widthM: 540, bedElevationM: 81.9 },
-      { lat: 24.084, lng: 32.891, stationM: 2666, widthM: 550, bedElevationM: 81.7 },
-      { lat: 24.0911, lng: 32.8945, stationM: 3532, widthM: 560, bedElevationM: 81.5 },
-      { lat: 24.101, lng: 32.896, stationM: 4643, widthM: 580, bedElevationM: 81.3 },
-      { lat: 24.112, lng: 32.8935, stationM: 5892, widthM: 590, bedElevationM: 81.1 },
-      { lat: 24.125, lng: 32.8895, stationM: 7393, widthM: 570, bedElevationM: 80.9 },
-      { lat: 24.142, lng: 32.8845, stationM: 9350, widthM: 560, bedElevationM: 80.7 },
-      { lat: 24.162, lng: 32.8785, stationM: 11656, widthM: 550, bedElevationM: 80.5 },
-      { lat: 24.18, lng: 32.8735, stationM: 13721, widthM: 560, bedElevationM: 80.3 },
-      { lat: 24.19, lng: 32.8699, stationM: 14891, widthM: 550, bedElevationM: 80.1 },
-    ],
-  },
-  {
-    id: 'reach-congo-malebo',
-    name: 'Congo River',
-    reachName: 'Malebo Pool Kinshasa Reach',
-    continent: 'Africa',
-    countries: ['DR Congo', 'Republic of the Congo'],
-    basin: 'Congo River Basin',
-    strahlerOrder: 10,
-    catchmentAreaKm2: 4014500,
-    meanDischargeM3s: 41000,
-    floodDischarge10yrM3s: 62000,
-    floodDischarge100yrM3s: 75000,
-    meanWidthM: 2800,
-    averageSlope: 0.00003,
-    manningN: 0.026,
-    d50Mm: 0.30,
-    swotWseM: 278.0,
-    swotSlopeMmPerKm: 30,
-    description: 'Second largest river by discharge on Earth, expanding into the vast Malebo Pool lake before dropping into the Livingstone Falls.',
-    bounds: [-4.339, 15.25, -4.245, 15.465],
-    centerline: [
-      { lat: -4.26, lng: 15.45, stationM: 0, widthM: 2900, bedElevationM: 264.2 },
-      { lat: -4.275, lng: 15.418, stationM: 3921, widthM: 2800, bedElevationM: 264.0 },
-      { lat: -4.292, lng: 15.385, stationM: 8040, widthM: 3100, bedElevationM: 263.8 },
-      { lat: -4.305, lng: 15.352, stationM: 11974, widthM: 3200, bedElevationM: 263.6 },
-      { lat: -4.308, lng: 15.325, stationM: 14986, widthM: 2800, bedElevationM: 263.4 },
-      { lat: -4.302, lng: 15.302, stationM: 17622, widthM: 2400, bedElevationM: 263.2 },
-      { lat: -4.312, lng: 15.282, stationM: 20103, widthM: 2200, bedElevationM: 263.0 },
-      { lat: -4.324, lng: 15.265, stationM: 22412, widthM: 1800, bedElevationM: 262.5 },
-    ],
-  },
-  {
-    id: 'reach-niger-niamey',
-    name: 'Niger River',
-    reachName: 'Niamey Sahel Reach',
-    continent: 'Africa',
-    countries: ['Niger', 'Nigeria', 'Mali'],
-    basin: 'Niger River Basin',
-    strahlerOrder: 8,
-    catchmentAreaKm2: 2117700,
-    meanDischargeM3s: 1020,
-    floodDischarge10yrM3s: 3200,
-    floodDischarge100yrM3s: 4800,
-    meanWidthM: 480,
-    averageSlope: 0.00012,
-    manningN: 0.030,
-    d50Mm: 0.40,
-    swotWseM: 184.0,
-    swotSlopeMmPerKm: 120,
-    description: 'Major West African river sustaining life along the Sahel desert fringe, featuring distinct local red and Guinean flood peaks.',
-    bounds: [13.445, 2.057, 13.553, 2.173],
-    centerline: [
-      { lat: 13.538, lng: 2.072, stationM: 0, widthM: 470, bedElevationM: 179.0 },
-      { lat: 13.526, lng: 2.085, stationM: 1938, widthM: 480, bedElevationM: 178.7 },
-      { lat: 13.515, lng: 2.096, stationM: 3644, widthM: 490, bedElevationM: 178.4 },
-      { lat: 13.5052, lng: 2.1046, stationM: 5076, widthM: 460, bedElevationM: 178.1 },
-      { lat: 13.4985, lng: 2.112, stationM: 6169, widthM: 480, bedElevationM: 177.9 },
-      { lat: 13.4926, lng: 2.1175, stationM: 7054, widthM: 470, bedElevationM: 177.7 },
-      { lat: 13.483, lng: 2.128, stationM: 8612, widthM: 490, bedElevationM: 177.4 },
-      { lat: 13.472, lng: 2.142, stationM: 10558, widthM: 500, bedElevationM: 177.1 },
-      { lat: 13.46, lng: 2.158, stationM: 12743, widthM: 480, bedElevationM: 176.8 },
-    ],
-  },
-  {
-    id: 'reach-zambezi-victoria',
-    name: 'Zambezi River',
-    reachName: 'Victoria Falls Approach Reach',
-    continent: 'Africa',
-    countries: ['Zambia', 'Zimbabwe', 'Mozambique'],
-    basin: 'Zambezi River Basin',
-    strahlerOrder: 8,
-    catchmentAreaKm2: 1390000,
-    meanDischargeM3s: 3400,
-    floodDischarge10yrM3s: 9500,
-    floodDischarge100yrM3s: 14000,
-    meanWidthM: 950,
-    averageSlope: 0.00022,
-    manningN: 0.032,
-    d50Mm: 2.5,
-    swotWseM: 885.0,
-    swotSlopeMmPerKm: 220,
-    description: 'Fourth largest African river, wide and calm basalt bedrock approach before plummeting 108 meters over Victoria Falls.',
-    bounds: [-17.94, 25.8, -17.867, 25.873],
-    centerline: [
-      { lat: -17.882, lng: 25.815, stationM: 0, widthM: 920, bedElevationM: 877.2 },
-      { lat: -17.8914, lng: 25.8308, stationM: 1972, widthM: 980, bedElevationM: 876.9 },
-      { lat: -17.8995, lng: 25.842, stationM: 3461, widthM: 1020, bedElevationM: 876.7 },
-      { lat: -17.907, lng: 25.849, stationM: 4576, widthM: 950, bedElevationM: 876.5 },
-      { lat: -17.914, lng: 25.853, stationM: 5462, widthM: 920, bedElevationM: 876.3 },
-      { lat: -17.9195, lng: 25.855, stationM: 6109, widthM: 1050, bedElevationM: 876.0 },
-      { lat: -17.9239, lng: 25.8567, stationM: 6630, widthM: 1100, bedElevationM: 875.7 },
-      { lat: -17.925, lng: 25.858, stationM: 6814, widthM: 950, bedElevationM: 875.5 },
-    ],
-  },
-
-  // ==========================================
-  // OCEANIA
-  // ==========================================
-  {
-    id: 'reach-murray-mildura',
-    name: 'Murray River',
-    reachName: 'Mildura Weir Reach',
-    continent: 'Oceania',
-    countries: ['Australia'],
-    basin: 'Murray-Darling Basin',
-    strahlerOrder: 8,
-    catchmentAreaKm2: 1061469,
-    meanDischargeM3s: 450,
-    floodDischarge10yrM3s: 2400,
-    floodDischarge100yrM3s: 4100,
-    meanWidthM: 130,
-    averageSlope: 0.00006,
-    manningN: 0.033,
-    d50Mm: 0.28,
-    swotWseM: 36.5,
-    swotSlopeMmPerKm: 60,
-    description: 'Australia’s longest river and principal irrigation artery, controlled by a series of locks, weirs, and red gum floodplains.',
-    bounds: [-34.207, 142.109, -34.127, 142.217],
-    centerline: [
-      { lat: -34.192, lng: 142.202, stationM: 0, widthM: 130, bedElevationM: 31.5 },
-      { lat: -34.188, lng: 142.188, stationM: 1362, widthM: 128, bedElevationM: 31.3 },
-      { lat: -34.1842, lng: 142.1731, stationM: 2796, widthM: 135, bedElevationM: 31.1 },
-      { lat: -34.1785, lng: 142.167, stationM: 3643, widthM: 130, bedElevationM: 30.9 },
-      { lat: -34.1733, lng: 142.16, stationM: 4508, widthM: 140, bedElevationM: 30.7 },
-      { lat: -34.168, lng: 142.152, stationM: 5451, widthM: 125, bedElevationM: 30.5 },
-      { lat: -34.162, lng: 142.141, stationM: 6663, widthM: 130, bedElevationM: 30.3 },
-      { lat: -34.152, lng: 142.132, stationM: 8049, widthM: 128, bedElevationM: 30.1 },
-      { lat: -34.142, lng: 142.124, stationM: 9383, widthM: 132, bedElevationM: 29.9 },
-    ],
-  },
-  {
-    id: 'reach-waikato-hamilton',
-    name: 'Waikato River',
-    reachName: 'Hamilton City Reach',
-    continent: 'Oceania',
-    countries: ['New Zealand'],
-    basin: 'Waikato River Basin',
-    strahlerOrder: 7,
-    catchmentAreaKm2: 14258,
-    meanDischargeM3s: 340,
-    floodDischarge10yrM3s: 1100,
-    floodDischarge100yrM3s: 1650,
-    meanWidthM: 95,
-    averageSlope: 0.00032,
-    manningN: 0.029,
-    d50Mm: 1.5,
-    swotWseM: 14.2,
-    swotSlopeMmPerKm: 320,
-    description: 'New Zealand’s longest river draining Lake Taupo across volcanic pumice plains; regulated by eight hydro stations.',
-    bounds: [-37.817, 175.239, -37.728, 175.316],
-    centerline: [
-      { lat: -37.802, lng: 175.301, stationM: 0, widthM: 95, bedElevationM: 10.0 },
-      { lat: -37.796, lng: 175.295, stationM: 850, widthM: 92, bedElevationM: 9.7 },
-      { lat: -37.7913, lng: 175.2898, stationM: 1544, widthM: 96, bedElevationM: 9.5 },
-      { lat: -37.788, lng: 175.2865, stationM: 2012, widthM: 98, bedElevationM: 9.3 },
-      { lat: -37.7844, lng: 175.2834, stationM: 2496, widthM: 95, bedElevationM: 9.1 },
-      { lat: -37.778, lng: 175.277, stationM: 3403, widthM: 92, bedElevationM: 8.9 },
-      { lat: -37.772, lng: 175.27, stationM: 4311, widthM: 94, bedElevationM: 8.7 },
-      { lat: -37.761, lng: 175.263, stationM: 5680, widthM: 98, bedElevationM: 8.5 },
-      { lat: -37.752, lng: 175.258, stationM: 6773, widthM: 102, bedElevationM: 8.3 },
-      { lat: -37.743, lng: 175.254, stationM: 7834, widthM: 95, bedElevationM: 8.1 },
-    ],
-  },
-];
-
-/**
- * Convert a GlobalRiverEntry into a full RiverReachDefinition ready for 2D CFD
- */
-export function convertEntryToReachDefinition(entry: GlobalRiverEntry): RiverReachDefinition {
-  const reachLengthM = entry.centerline[entry.centerline.length - 1]?.stationM || 3000;
-  const hasRealSwot = Boolean(SAMPLE_SWOT_OBSERVATIONS[entry.id]);
-  const tier: AccuracyTier = entry.accuracyTier || (hasRealSwot ? 'Calibrated (SWOT)' : 'Estimated (Global)');
-
-  const licenseMetadata: LicenseMetadata = {
-    source: 'SWORD / HydroRIVERS / SWOT-River-Volume / Copernicus GLO-30 / GRADES-hydroDL',
-    license: 'CC BY-NC 4.0 (Non-commercial modeled discharge) / CC BY 4.0',
-    tier,
-    nonCommercial: true,
-    citation: 'SWORD v16, SWOT-River-Volume (NASA/Zenodo), GRADES-hydroDL',
-  };
-
-  // Build representative cross-sections along the reach using calibrated widths
-  const crossSections: CrossSectionStation[] = entry.centerline.map((pt) => {
-    const width = pt.widthM || entry.meanWidthM;
-    return createDefaultEmpiricalStation(
-      pt.stationM,
-      pt.bedElevationM ?? 100.0,
-      entry.meanDischargeM3s,
-      entry.manningN,
-      width
-    );
-  });
-
-  return {
-    id: entry.id,
-    name: `${entry.name} (${entry.reachName})`,
-    description: `${entry.description} Basin: ${entry.basin}. Catchment: ${entry.catchmentAreaKm2.toLocaleString()} km². Strahler Order: ${entry.strahlerOrder}.`,
-    source: 'hydrorivers',
-    accuracyTier: tier,
-    licenseMetadata,
-    centerline: entry.centerline,
-    crossSections,
-    bounds: entry.bounds,
-    reachLengthM,
-    meanWidthM: entry.meanWidthM,
-    defaultManningN: entry.manningN,
-    upstreamDischargeEstimateM3s: entry.meanDischargeM3s,
-  };
+interface RawWaypoint {
+  lat: number;
+  lng: number;
+  widthM: number;
+  bedElevationM: number;
 }
 
 /**
@@ -1149,9 +77,1331 @@ export function haversineDistanceKm(lat1: number, lon1: number, lat2: number, lo
   return R * c;
 }
 
+function buildFullCourseGeometry(
+  pts: RawWaypoint[],
+  padDeg = 0.08
+): { centerline: RiverCenterlinePoint[]; bounds: [number, number, number, number] } {
+  const centerline: RiverCenterlinePoint[] = [];
+  let cumM = 0;
+  let minLat = 90;
+  let maxLat = -90;
+  let minLng = 180;
+  let maxLng = -180;
+
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i];
+    if (i > 0) {
+      cumM += haversineDistanceKm(pts[i - 1].lat, pts[i - 1].lng, p.lat, p.lng) * 1000.0;
+    }
+    if (p.lat < minLat) minLat = p.lat;
+    if (p.lat > maxLat) maxLat = p.lat;
+    if (p.lng < minLng) minLng = p.lng;
+    if (p.lng > maxLng) maxLng = p.lng;
+
+    centerline.push({
+      lat: p.lat,
+      lng: p.lng,
+      stationM: Math.round(cumM),
+      widthM: p.widthM,
+      bedElevationM: p.bedElevationM,
+    });
+  }
+
+  return {
+    centerline,
+    bounds: [minLat - padDeg, minLng - padDeg, maxLat + padDeg, maxLng + padDeg],
+  };
+}
+
+/**
+ * Minimum distance (km) from a point to a river centerline polyline (checks all segments).
+ */
+function distancePointToPolylineKm(
+  lat: number,
+  lng: number,
+  polyline: RiverCenterlinePoint[]
+): number {
+  if (polyline.length === 0) return Infinity;
+  if (polyline.length === 1) return haversineDistanceKm(lat, lng, polyline[0].lat, polyline[0].lng);
+
+  let minDistKm = Infinity;
+  const cosRef = Math.max(0.15, Math.cos((lat * Math.PI) / 180.0));
+
+  for (let i = 0; i < polyline.length - 1; i++) {
+    const a = polyline[i];
+    const b = polyline[i + 1];
+
+    // Project (lat, lng) onto segment [a, b] in scaled equirectangular degrees
+    const ax = a.lng * cosRef;
+    const ay = a.lat;
+    const bx = b.lng * cosRef;
+    const by = b.lat;
+    const px = lng * cosRef;
+    const py = lat;
+
+    const dx = bx - ax;
+    const dy = by - ay;
+    const lenSq = dx * dx + dy * dy;
+    let t = 0;
+    if (lenSq > 1e-12) {
+      t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq));
+    }
+
+    const projLat = a.lat + t * (b.lat - a.lat);
+    const projLng = a.lng + t * (b.lng - a.lng);
+    const dKm = haversineDistanceKm(lat, lng, projLat, projLng);
+    if (dKm < minDistKm) minDistKm = dKm;
+  }
+
+  return minDistKm;
+}
+
+/**
+ * 30 Major Global Rivers — Full Origin-to-Disposure Courses
+ */
+export const GLOBAL_RIVER_DATABASE: GlobalRiverEntry[] = [
+  // ==========================================
+  // NORTH AMERICA
+  // ==========================================
+  (() => {
+    const geo = buildFullCourseGeometry([
+      { lat: 47.239, lng: -95.207, widthM: 18, bedElevationM: 449.0 },  // Lake Itasca Origin, MN
+      { lat: 47.473, lng: -94.880, widthM: 42, bedElevationM: 408.0 },  // Bemidji
+      { lat: 47.237, lng: -93.530, widthM: 65, bedElevationM: 386.0 },  // Grand Rapids
+      { lat: 46.358, lng: -94.201, widthM: 110, bedElevationM: 355.0 }, // Brainerd
+      { lat: 45.560, lng: -94.155, widthM: 165, bedElevationM: 305.0 }, // St. Cloud
+      { lat: 44.954, lng: -93.102, widthM: 280, bedElevationM: 212.0 }, // Minneapolis / St. Paul
+      { lat: 43.813, lng: -91.262, widthM: 450, bedElevationM: 192.0 }, // La Crosse
+      { lat: 42.501, lng: -90.665, widthM: 520, bedElevationM: 180.0 }, // Dubuque
+      { lat: 41.523, lng: -90.578, widthM: 610, bedElevationM: 168.0 }, // Quad Cities
+      { lat: 38.627, lng: -90.184, widthM: 760, bedElevationM: 120.0 }, // St. Louis
+      { lat: 37.306, lng: -89.518, widthM: 820, bedElevationM: 95.0 },  // Cape Girardeau
+      { lat: 36.982, lng: -89.142, widthM: 920, bedElevationM: 86.0 },  // Cairo (Ohio Confluence)
+      { lat: 35.151, lng: -90.062, widthM: 880, bedElevationM: 51.5 },  // Memphis
+      { lat: 34.529, lng: -90.583, widthM: 930, bedElevationM: 45.0 },  // Helena
+      { lat: 33.409, lng: -91.139, widthM: 960, bedElevationM: 34.0 },  // Greenville
+      { lat: 32.353, lng: -90.903, widthM: 990, bedElevationM: 21.0 },  // Vicksburg
+      { lat: 31.560, lng: -91.410, widthM: 1020, bedElevationM: 13.0 }, // Natchez
+      { lat: 30.451, lng: -91.192, widthM: 1050, bedElevationM: 4.0 },  // Baton Rouge
+      { lat: 29.951, lng: -90.062, widthM: 1120, bedElevationM: 1.5 },  // New Orleans
+      { lat: 29.152, lng: -89.253, widthM: 1500, bedElevationM: 0.0 },  // Head of Passes / Gulf of Mexico Disposure
+    ]);
+    return {
+      id: 'reach-mississippi-memphis',
+      name: 'Mississippi River',
+      reachName: 'Lake Itasca to Gulf of Mexico (via Memphis)',
+      originName: 'Lake Itasca, Minnesota',
+      disposureName: 'Head of Passes, Gulf of Mexico',
+      continent: 'North America' as const,
+      countries: ['United States'],
+      basin: 'Mississippi-Missouri River Basin',
+      strahlerOrder: 10,
+      catchmentAreaKm2: 2980000,
+      meanDischargeM3s: 14500,
+      floodDischarge10yrM3s: 38000,
+      floodDischarge100yrM3s: 58000,
+      meanWidthM: 880,
+      averageSlope: 0.00014,
+      manningN: 0.030,
+      d50Mm: 0.35,
+      swotWseM: 61.4,
+      swotSlopeMmPerKm: 88,
+      description: 'Full course of the Mississippi River from Lake Itasca headwaters through the Upper & Lower Alluvial Plains to the Gulf of Mexico Delta.',
+      ...geo,
+    };
+  })(),
+
+  (() => {
+    const geo = buildFullCourseGeometry([
+      { lat: 40.470, lng: -105.822, widthM: 12, bedElevationM: 3090.0 }, // La Poudre Pass Origin, CO
+      { lat: 40.105, lng: -105.940, widthM: 28, bedElevationM: 2440.0 }, // Granby
+      { lat: 39.551, lng: -107.325, widthM: 48, bedElevationM: 1750.0 }, // Glenwood Springs
+      { lat: 39.064, lng: -108.562, widthM: 75, bedElevationM: 1390.0 }, // Grand Junction
+      { lat: 38.595, lng: -109.575, widthM: 95, bedElevationM: 1205.0 }, // Moab
+      { lat: 36.937, lng: -111.484, widthM: 120, bedElevationM: 1100.0 }, // Glen Canyon / Page
+      { lat: 36.865, lng: -111.586, widthM: 92, bedElevationM: 945.0 },   // Lees Ferry
+      { lat: 36.098, lng: -112.095, widthM: 95, bedElevationM: 730.0 },   // Grand Canyon
+      { lat: 36.016, lng: -114.738, widthM: 140, bedElevationM: 320.0 },  // Hoover Dam / Lake Mead
+      { lat: 34.848, lng: -114.609, widthM: 155, bedElevationM: 140.0 },  // Needles
+      { lat: 34.296, lng: -114.139, widthM: 150, bedElevationM: 110.0 },  // Parker Dam
+      { lat: 32.725, lng: -114.624, widthM: 130, bedElevationM: 35.0 },   // Yuma
+      { lat: 31.805, lng: -114.805, widthM: 320, bedElevationM: 0.0 },    // Gulf of California Delta Disposure
+    ]);
+    return {
+      id: 'reach-colorado-canyon',
+      name: 'Colorado River',
+      reachName: 'La Poudre Pass to Gulf of California (via Grand Canyon)',
+      originName: 'La Poudre Pass, Rocky Mountains, CO',
+      disposureName: 'Colorado Delta, Gulf of California',
+      continent: 'North America' as const,
+      countries: ['United States', 'Mexico'],
+      basin: 'Colorado River Basin',
+      strahlerOrder: 8,
+      catchmentAreaKm2: 640000,
+      meanDischargeM3s: 450,
+      floodDischarge10yrM3s: 1800,
+      floodDischarge100yrM3s: 3200,
+      meanWidthM: 95,
+      averageSlope: 0.0014,
+      manningN: 0.040,
+      d50Mm: 45.0,
+      swotWseM: 730.0,
+      swotSlopeMmPerKm: 1480,
+      description: 'Full course of the Colorado River from the Continental Divide through the Grand Canyon and Lower Basin to the Gulf of California.',
+      ...geo,
+    };
+  })(),
+
+  (() => {
+    const geo = buildFullCourseGeometry([
+      { lat: 50.254, lng: -115.851, widthM: 40, bedElevationM: 808.0 },  // Columbia Lake Origin, BC
+      { lat: 51.298, lng: -116.968, widthM: 110, bedElevationM: 780.0 }, // Golden, BC
+      { lat: 50.998, lng: -118.210, widthM: 210, bedElevationM: 435.0 }, // Revelstoke
+      { lat: 49.325, lng: -117.661, widthM: 280, bedElevationM: 415.0 }, // Castlegar
+      { lat: 47.956, lng: -118.982, widthM: 420, bedElevationM: 290.0 }, // Grand Coulee
+      { lat: 47.423, lng: -120.305, widthM: 460, bedElevationM: 185.0 }, // Wenatchee
+      { lat: 46.224, lng: -119.105, widthM: 540, bedElevationM: 105.0 }, // Tri-Cities (Snake Conf)
+      { lat: 45.601, lng: -121.178, widthM: 610, bedElevationM: 24.0 },  // The Dalles
+      { lat: 45.662, lng: -121.901, widthM: 650, bedElevationM: 15.8 },  // Cascade Locks / Bonneville
+      { lat: 45.620, lng: -122.680, widthM: 850, bedElevationM: 3.0 },   // Portland / Vancouver
+      { lat: 46.120, lng: -122.960, widthM: 1100, bedElevationM: 1.5 },  // Longview
+      { lat: 46.240, lng: -124.050, widthM: 3200, bedElevationM: 0.0 },  // Astoria / Pacific Ocean Disposure
+    ]);
+    return {
+      id: 'reach-columbia-bonneville',
+      name: 'Columbia River',
+      reachName: 'Columbia Lake to Pacific Ocean (via Bonneville)',
+      originName: 'Columbia Lake, British Columbia',
+      disposureName: 'Astoria Estuary, Pacific Ocean',
+      continent: 'North America' as const,
+      countries: ['Canada', 'United States'],
+      basin: 'Columbia River Basin',
+      strahlerOrder: 9,
+      catchmentAreaKm2: 668000,
+      meanDischargeM3s: 7500,
+      floodDischarge10yrM3s: 16500,
+      floodDischarge100yrM3s: 24000,
+      meanWidthM: 650,
+      averageSlope: 0.00042,
+      manningN: 0.032,
+      d50Mm: 12.0,
+      swotWseM: 22.8,
+      swotSlopeMmPerKm: 240,
+      description: 'Full course of the Columbia River from the Canadian Rockies through Grand Coulee and the Columbia Gorge to the Pacific Ocean.',
+      ...geo,
+    };
+  })(),
+
+  (() => {
+    const geo = buildFullCourseGeometry([
+      { lat: 44.221, lng: -76.480, widthM: 950, bedElevationM: 74.0 },  // Lake Ontario Outlet / Kingston Origin
+      { lat: 44.589, lng: -75.685, widthM: 1100, bedElevationM: 72.0 }, // Brockville
+      { lat: 45.012, lng: -74.730, widthM: 1050, bedElevationM: 46.0 }, // Cornwall
+      { lat: 45.509, lng: -73.538, widthM: 1200, bedElevationM: 12.2 }, // Montreal Seaway
+      { lat: 46.042, lng: -73.116, widthM: 1450, bedElevationM: 6.0 },  // Sorel-Tracy
+      { lat: 46.343, lng: -72.542, widthM: 1650, bedElevationM: 4.0 },  // Trois-Rivières
+      { lat: 46.814, lng: -71.202, widthM: 1250, bedElevationM: 1.5 },  // Québec City Narrows
+      { lat: 48.143, lng: -69.717, widthM: 5000, bedElevationM: 0.2 },  // Tadoussac (Saguenay)
+      { lat: 49.205, lng: -68.140, widthM: 8000, bedElevationM: 0.0 },  // Baie-Comeau
+      { lat: 49.900, lng: -64.500, widthM: 12000, bedElevationM: 0.0 }, // Gulf of St. Lawrence Disposure
+    ]);
+    return {
+      id: 'reach-stlawrence-montreal',
+      name: 'St. Lawrence River',
+      reachName: 'Lake Ontario to Gulf of St. Lawrence (via Montreal)',
+      originName: 'Kingston / Lake Ontario Outlet',
+      disposureName: 'Gulf of St. Lawrence',
+      continent: 'North America' as const,
+      countries: ['Canada', 'United States'],
+      basin: 'Great Lakes - St. Lawrence Basin',
+      strahlerOrder: 9,
+      catchmentAreaKm2: 1344000,
+      meanDischargeM3s: 10200,
+      floodDischarge10yrM3s: 13800,
+      floodDischarge100yrM3s: 16200,
+      meanWidthM: 1200,
+      averageSlope: 0.00007,
+      manningN: 0.026,
+      d50Mm: 8.0,
+      swotWseM: 18.2,
+      swotSlopeMmPerKm: 110,
+      description: 'Full course of the St. Lawrence Seaway connecting Lake Ontario through Montreal and Québec City to the Gulf of St. Lawrence.',
+      ...geo,
+    };
+  })(),
+
+  (() => {
+    const geo = buildFullCourseGeometry([
+      { lat: 44.104, lng: -73.934, widthM: 12, bedElevationM: 1315.0 },  // Lake Tear of the Clouds Origin, Adirondacks
+      { lat: 43.972, lng: -74.142, widthM: 32, bedElevationM: 470.0 },   // Newcomb
+      { lat: 43.698, lng: -73.982, widthM: 55, bedElevationM: 300.0 },   // North Creek
+      { lat: 43.309, lng: -73.644, widthM: 95, bedElevationM: 85.0 },    // Glens Falls
+      { lat: 42.752, lng: -73.685, widthM: 210, bedElevationM: 4.5 },    // Troy Dam (Mohawk Conf)
+      { lat: 42.651, lng: -73.748, widthM: 320, bedElevationM: 1.5 },    // Albany
+      { lat: 41.706, lng: -73.939, widthM: 680, bedElevationM: 0.8 },    // Poughkeepsie
+      { lat: 41.391, lng: -73.954, widthM: 580, bedElevationM: 0.4 },    // West Point Narrows
+      { lat: 40.735, lng: -74.015, widthM: 1100, bedElevationM: -5.0 },  // New York Harbor
+      { lat: 40.550, lng: -74.035, widthM: 2000, bedElevationM: -10.0 }, // Lower NY Bay / Atlantic Disposure
+    ]);
+    return {
+      id: 'reach-hudson-nyc',
+      name: 'Hudson River',
+      reachName: 'Adirondacks to New York Bay (Full Course)',
+      originName: 'Lake Tear of the Clouds, NY',
+      disposureName: 'Upper/Lower New York Bay, Atlantic Ocean',
+      continent: 'North America' as const,
+      countries: ['United States'],
+      basin: 'Hudson River Basin',
+      strahlerOrder: 7,
+      catchmentAreaKm2: 34600,
+      meanDischargeM3s: 620,
+      floodDischarge10yrM3s: 3100,
+      floodDischarge100yrM3s: 5200,
+      meanWidthM: 1100,
+      averageSlope: 0.0026,
+      manningN: 0.028,
+      d50Mm: 0.4,
+      swotWseM: 1.5,
+      swotSlopeMmPerKm: 35,
+      description: 'Full course of the Hudson River from its Adirondack high-peaks source to New York Harbor and the Atlantic Bight.',
+      ...geo,
+    };
+  })(),
+
+  (() => {
+    const geo = buildFullCourseGeometry([
+      { lat: 59.830, lng: -134.180, widthM: 35, bedElevationM: 670.0 },  // Tagish / Atlin Origin
+      { lat: 60.721, lng: -135.056, widthM: 90, bedElevationM: 640.0 },  // Whitehorse
+      { lat: 62.089, lng: -136.283, widthM: 160, bedElevationM: 520.0 }, // Carmacks
+      { lat: 64.060, lng: -139.438, widthM: 280, bedElevationM: 315.0 }, // Dawson City
+      { lat: 64.788, lng: -141.200, widthM: 340, bedElevationM: 260.0 }, // Eagle, AK
+      { lat: 66.565, lng: -145.274, widthM: 420, bedElevationM: 128.0 }, // Yukon Flats / Fort Yukon
+      { lat: 66.005, lng: -149.102, widthM: 520, bedElevationM: 95.0 },  // Stevens Village
+      { lat: 65.171, lng: -152.078, widthM: 640, bedElevationM: 65.0 },  // Tanana
+      { lat: 64.733, lng: -156.925, widthM: 760, bedElevationM: 36.0 },  // Galena
+      { lat: 62.199, lng: -159.772, widthM: 880, bedElevationM: 15.0 },  // Holy Cross
+      { lat: 62.053, lng: -163.175, widthM: 1050, bedElevationM: 4.0 },  // St. Mary's
+      { lat: 62.650, lng: -164.850, widthM: 2400, bedElevationM: 0.0 },  // Yukon-Kuskokwim Delta / Bering Sea Disposure
+    ]);
+    return {
+      id: 'reach-yukon-flats',
+      name: 'Yukon River',
+      reachName: 'Tagish Headwaters to Bering Sea (via Yukon Flats)',
+      originName: 'Tagish / Atlin Headwaters, BC/YT',
+      disposureName: 'Yukon Delta, Bering Sea',
+      continent: 'North America' as const,
+      countries: ['Canada', 'United States'],
+      basin: 'Yukon River Basin',
+      strahlerOrder: 9,
+      catchmentAreaKm2: 854000,
+      meanDischargeM3s: 6430,
+      floodDischarge10yrM3s: 18500,
+      floodDischarge100yrM3s: 26000,
+      meanWidthM: 420,
+      averageSlope: 0.00023,
+      manningN: 0.032,
+      d50Mm: 1.8,
+      swotWseM: 142.0,
+      swotSlopeMmPerKm: 125,
+      description: 'Full subarctic course of the Yukon River spanning Yukon Territory and Alaska from Tagish Lake to the Bering Sea.',
+      ...geo,
+    };
+  })(),
+
+  // ==========================================
+  // SOUTH AMERICA
+  // ==========================================
+  (() => {
+    const geo = buildFullCourseGeometry([
+      { lat: -15.518, lng: -71.690, widthM: 15, bedElevationM: 5050.0 }, // Apurímac Headwaters Origin, Peruvian Andes
+      { lat: -13.600, lng: -72.880, widthM: 65, bedElevationM: 2250.0 }, // Abancay Canyon
+      { lat: -10.700, lng: -73.760, widthM: 240, bedElevationM: 260.0 }, // Atalaya (Ucayali)
+      { lat: -3.743, lng: -73.242, widthM: 1100, bedElevationM: 102.0 }, // Iquitos (Marañón-Ucayali Conf)
+      { lat: -4.220, lng: -69.942, widthM: 1650, bedElevationM: 72.0 },  // Tabatinga / Leticia
+      { lat: -3.350, lng: -64.710, widthM: 2200, bedElevationM: 35.0 },  // Tefé
+      { lat: -4.085, lng: -63.141, widthM: 2450, bedElevationM: 24.0 },  // Coari
+      { lat: -3.132, lng: -59.982, widthM: 3200, bedElevationM: 12.0 },  // Manaus (Meeting of Waters)
+      { lat: -2.628, lng: -56.736, widthM: 2800, bedElevationM: 4.5 },   // Parintins
+      { lat: -1.916, lng: -55.518, widthM: 2300, bedElevationM: 2.8 },   // Óbidos Narrows
+      { lat: -2.419, lng: -54.710, widthM: 3800, bedElevationM: 1.5 },   // Santarém
+      { lat: 0.035, lng: -51.050, widthM: 8000, bedElevationM: 0.4 },    // Macapá
+      { lat: 0.120, lng: -49.500, widthM: 15000, bedElevationM: 0.0 },   // Atlantic Ocean Delta Disposure
+    ]);
+    return {
+      id: 'reach-amazon-obidos',
+      name: 'Amazon River',
+      reachName: 'Peruvian Andes to Atlantic Ocean (via Óbidos)',
+      originName: 'Apurímac Headwaters, Nevado Mismi, Peru',
+      disposureName: 'Amazon Estuary, Atlantic Ocean',
+      continent: 'South America' as const,
+      countries: ['Peru', 'Colombia', 'Brazil'],
+      basin: 'Amazon Basin',
+      strahlerOrder: 10,
+      catchmentAreaKm2: 7050000,
+      meanDischargeM3s: 210000,
+      floodDischarge10yrM3s: 255000,
+      floodDischarge100yrM3s: 295000,
+      meanWidthM: 2300,
+      averageSlope: 0.0008,
+      manningN: 0.035,
+      d50Mm: 0.25,
+      swotWseM: 14.8,
+      swotSlopeMmPerKm: 22,
+      description: 'Full continental course of the Amazon River from the Peruvian Andes across Brazil to the Atlantic Ocean.',
+      ...geo,
+    };
+  })(),
+
+  (() => {
+    const geo = buildFullCourseGeometry([
+      { lat: -20.085, lng: -51.000, widthM: 450, bedElevationM: 325.0 }, // Paranaíba-Grande Confluence Origin, Brazil
+      { lat: -20.425, lng: -51.350, widthM: 680, bedElevationM: 315.0 }, // Ilha Solteira
+      { lat: -22.520, lng: -53.030, widthM: 920, bedElevationM: 235.0 }, // Porto Primavera
+      { lat: -25.408, lng: -54.588, widthM: 720, bedElevationM: 105.0 }, // Itaipu / Triple Frontier
+      { lat: -27.362, lng: -55.895, widthM: 1150, bedElevationM: 76.0 }, // Posadas
+      { lat: -27.460, lng: -58.840, widthM: 1450, bedElevationM: 48.0 }, // Corrientes (Paraguay Conf)
+      { lat: -31.653, lng: -60.690, widthM: 1380, bedElevationM: 14.0 }, // Santa Fe / Paraná
+      { lat: -32.944, lng: -60.631, widthM: 1400, bedElevationM: 4.5 },  // Rosario
+      { lat: -34.280, lng: -58.320, widthM: 2800, bedElevationM: 0.0 },  // Paraná Delta / Río de la Plata Disposure
+    ]);
+    return {
+      id: 'reach-parana-rosario',
+      name: 'Paraná River',
+      reachName: 'Paranaíba-Grande Confluence to Río de la Plata',
+      originName: 'Paranaíba-Grande Confluence, Brazil',
+      disposureName: 'Paraná Delta, Río de la Plata',
+      continent: 'South America' as const,
+      countries: ['Brazil', 'Paraguay', 'Argentina'],
+      basin: 'Río de la Plata Basin',
+      strahlerOrder: 9,
+      catchmentAreaKm2: 2582000,
+      meanDischargeM3s: 17300,
+      floodDischarge10yrM3s: 36000,
+      floodDischarge100yrM3s: 52000,
+      meanWidthM: 1400,
+      averageSlope: 0.00014,
+      manningN: 0.028,
+      d50Mm: 0.3,
+      swotWseM: 8.5,
+      swotSlopeMmPerKm: 42,
+      description: 'Full mainstem course of the Paraná River through Itaipu, Corrientes, and Rosario into the Río de la Plata.',
+      ...geo,
+    };
+  })(),
+
+  (() => {
+    const geo = buildFullCourseGeometry([
+      { lat: 2.318, lng: -63.363, widthM: 20, bedElevationM: 1047.0 },  // Cerro Delgado Chalbaud Origin, Venezuela
+      { lat: 3.172, lng: -65.545, widthM: 120, bedElevationM: 125.0 },  // La Esmeralda
+      { lat: 4.045, lng: -67.702, widthM: 280, bedElevationM: 62.0 },   // San Fernando de Atabapo
+      { lat: 5.663, lng: -67.624, widthM: 420, bedElevationM: 46.0 },   // Puerto Ayacucho
+      { lat: 7.625, lng: -66.161, widthM: 760, bedElevationM: 22.0 },   // Caicara del Orinoco
+      { lat: 8.148, lng: -63.545, widthM: 820, bedElevationM: 11.5 },   // Ciudad Bolívar Narrows
+      { lat: 8.370, lng: -62.640, widthM: 1350, bedElevationM: 5.0 },   // Ciudad Guayana (Caroní Conf)
+      { lat: 9.060, lng: -62.050, widthM: 1900, bedElevationM: 1.5 },   // Tucupita
+      { lat: 8.650, lng: -60.580, widthM: 4500, bedElevationM: 0.0 },   // Boca Grande / Atlantic Ocean Disposure
+    ]);
+    return {
+      id: 'reach-orinoco-bolivar',
+      name: 'Orinoco River',
+      reachName: 'Parima Mountains to Atlantic Ocean Delta',
+      originName: 'Cerro Delgado Chalbaud, Venezuela',
+      disposureName: 'Orinoco Delta, Atlantic Ocean',
+      continent: 'South America' as const,
+      countries: ['Venezuela', 'Colombia'],
+      basin: 'Orinoco Basin',
+      strahlerOrder: 9,
+      catchmentAreaKm2: 989000,
+      meanDischargeM3s: 36000,
+      floodDischarge10yrM3s: 62000,
+      floodDischarge100yrM3s: 78000,
+      meanWidthM: 820,
+      averageSlope: 0.0005,
+      manningN: 0.032,
+      d50Mm: 0.4,
+      swotWseM: 18.0,
+      swotSlopeMmPerKm: 55,
+      description: 'Full arc of the Orinoco River from the Guiana Shield headwaters to the Atlantic Ocean.',
+      ...geo,
+    };
+  })(),
+
+  (() => {
+    const geo = buildFullCourseGeometry([
+      { lat: 1.923, lng: -76.588, widthM: 18, bedElevationM: 3685.0 },  // Laguna de la Magdalena Origin, Andes
+      { lat: 2.927, lng: -75.291, widthM: 120, bedElevationM: 435.0 },  // Neiva
+      { lat: 4.302, lng: -74.808, widthM: 185, bedElevationM: 275.0 },  // Girardot
+      { lat: 5.209, lng: -74.736, widthM: 240, bedElevationM: 215.0 },  // Honda
+      { lat: 7.065, lng: -73.861, widthM: 480, bedElevationM: 68.0 },   // Barrancabermeja
+      { lat: 9.242, lng: -74.754, widthM: 760, bedElevationM: 14.0 },   // Magangué
+      { lat: 10.251, lng: -74.914, widthM: 880, bedElevationM: 4.5 },   // Calamar
+      { lat: 11.105, lng: -74.852, widthM: 1050, bedElevationM: 0.0 },  // Bocas de Ceniza / Caribbean Sea Disposure
+    ]);
+    return {
+      id: 'reach-magdalena-barranquilla',
+      name: 'Magdalena River',
+      reachName: 'Colombian Andes to Caribbean Sea (Full Course)',
+      originName: 'Laguna de la Magdalena, Páramo de las Papas',
+      disposureName: 'Bocas de Ceniza, Caribbean Sea',
+      continent: 'South America' as const,
+      countries: ['Colombia'],
+      basin: 'Magdalena-Cauca Basin',
+      strahlerOrder: 8,
+      catchmentAreaKm2: 257438,
+      meanDischargeM3s: 7200,
+      floodDischarge10yrM3s: 13500,
+      floodDischarge100yrM3s: 18200,
+      meanWidthM: 1050,
+      averageSlope: 0.0024,
+      manningN: 0.031,
+      d50Mm: 0.35,
+      swotWseM: 4.2,
+      swotSlopeMmPerKm: 80,
+      description: 'Full northward course of the Magdalena River through Colombia from the high Andes to Bocas de Ceniza.',
+      ...geo,
+    };
+  })(),
+
+  // ==========================================
+  // EUROPE
+  // ==========================================
+  (() => {
+    const geo = buildFullCourseGeometry([
+      { lat: 46.632, lng: 8.672, widthM: 14, bedElevationM: 2345.0 }, // Tomasee (Vorderrhein Origin), Swiss Alps
+      { lat: 46.773, lng: 9.205, widthM: 32, bedElevationM: 695.0 },  // Ilanz
+      { lat: 46.856, lng: 9.520, widthM: 48, bedElevationM: 560.0 },  // Chur
+      { lat: 47.498, lng: 9.720, widthM: 140, bedElevationM: 395.0 }, // Lake Constance Inlet / Bregenz
+      { lat: 47.685, lng: 8.615, widthM: 160, bedElevationM: 360.0 }, // Schaffhausen (Rhine Falls)
+      { lat: 47.561, lng: 7.591, widthM: 200, bedElevationM: 242.5 }, // Basel
+      { lat: 48.580, lng: 7.800, widthM: 235, bedElevationM: 134.0 }, // Strasbourg / Kehl
+      { lat: 49.020, lng: 8.308, widthM: 255, bedElevationM: 98.0 },  // Karlsruhe
+      { lat: 50.002, lng: 8.280, widthM: 310, bedElevationM: 79.0 },  // Mainz
+      { lat: 50.358, lng: 7.602, widthM: 340, bedElevationM: 58.0 },  // Koblenz (Moselle Conf)
+      { lat: 50.938, lng: 6.968, widthM: 360, bedElevationM: 36.0 },  // Cologne
+      { lat: 51.442, lng: 6.725, widthM: 380, bedElevationM: 22.0 },  // Duisburg (Ruhr)
+      { lat: 51.855, lng: 5.862, widthM: 440, bedElevationM: 8.0 },   // Arnhem / Nijmegen
+      { lat: 51.902, lng: 4.480, widthM: 600, bedElevationM: 0.5 },   // Rotterdam
+      { lat: 51.978, lng: 4.105, widthM: 900, bedElevationM: 0.0 },   // Hook of Holland / North Sea Disposure
+    ]);
+    return {
+      id: 'reach-rhine-basel',
+      name: 'Rhine River',
+      reachName: 'Swiss Alps to North Sea (via Basel)',
+      originName: 'Tomasee, Swiss Alps',
+      disposureName: 'Hook of Holland, North Sea',
+      continent: 'Europe' as const,
+      countries: ['Switzerland', 'Germany', 'France', 'Netherlands'],
+      basin: 'Rhine River Basin',
+      strahlerOrder: 9,
+      catchmentAreaKm2: 185000,
+      meanDischargeM3s: 1050,
+      floodDischarge10yrM3s: 4200,
+      floodDischarge100yrM3s: 5700,
+      meanWidthM: 200,
+      averageSlope: 0.0019,
+      manningN: 0.028,
+      d50Mm: 18.0,
+      swotWseM: 247.0,
+      swotSlopeMmPerKm: 820,
+      description: 'Full Alpine-to-Delta course of the Rhine River from Lake Toma through Basel, the Rhine Gorge, and Rotterdam to the North Sea.',
+      ...geo,
+    };
+  })(),
+
+  (() => {
+    const geo = buildFullCourseGeometry([
+      { lat: 47.952, lng: 8.504, widthM: 18, bedElevationM: 678.0 },  // Donaueschingen Origin, Black Forest
+      { lat: 48.399, lng: 9.998, widthM: 75, bedElevationM: 465.0 },  // Ulm
+      { lat: 49.019, lng: 12.102, widthM: 135, bedElevationM: 328.0 }, // Regensburg
+      { lat: 48.574, lng: 13.471, widthM: 210, bedElevationM: 290.0 }, // Passau (Inn Conf)
+      { lat: 48.308, lng: 14.286, widthM: 255, bedElevationM: 250.0 }, // Linz
+      { lat: 48.402, lng: 15.535, widthM: 295, bedElevationM: 195.5 }, // Wachau Gorge (Krems)
+      { lat: 48.232, lng: 16.410, widthM: 320, bedElevationM: 155.0 }, // Vienna
+      { lat: 48.138, lng: 17.107, widthM: 350, bedElevationM: 132.0 }, // Bratislava
+      { lat: 47.498, lng: 19.040, widthM: 420, bedElevationM: 96.0 },  // Budapest
+      { lat: 45.350, lng: 19.010, widthM: 540, bedElevationM: 78.0 },  // Vukovar
+      { lat: 44.821, lng: 20.449, widthM: 720, bedElevationM: 68.0 },  // Belgrade (Sava Conf)
+      { lat: 44.671, lng: 22.521, widthM: 680, bedElevationM: 42.0 },  // Iron Gates Gorge
+      { lat: 43.854, lng: 25.950, widthM: 820, bedElevationM: 15.0 },  // Ruse
+      { lat: 45.272, lng: 27.981, widthM: 950, bedElevationM: 4.0 },   // Brăila
+      { lat: 45.156, lng: 29.660, widthM: 1100, bedElevationM: 0.0 },  // Sulina / Black Sea Delta Disposure
+    ]);
+    return {
+      id: 'reach-danube-wachau',
+      name: 'Danube River',
+      reachName: 'Black Forest to Black Sea Delta (via Wachau)',
+      originName: 'Donaueschingen, Black Forest, Germany',
+      disposureName: 'Danube Delta, Black Sea',
+      continent: 'Europe' as const,
+      countries: ['Germany', 'Austria', 'Slovakia', 'Hungary', 'Serbia', 'Romania', 'Ukraine'],
+      basin: 'Danube River Basin',
+      strahlerOrder: 9,
+      catchmentAreaKm2: 801000,
+      meanDischargeM3s: 1850,
+      floodDischarge10yrM3s: 8200,
+      floodDischarge100yrM3s: 11500,
+      meanWidthM: 295,
+      averageSlope: 0.00028,
+      manningN: 0.030,
+      d50Mm: 14.0,
+      swotWseM: 200.5,
+      swotSlopeMmPerKm: 410,
+      description: 'Full trans-European course of the Danube River from Germany through Vienna, Budapest, and the Iron Gates to the Black Sea.',
+      ...geo,
+    };
+  })(),
+
+  (() => {
+    const geo = buildFullCourseGeometry([
+      { lat: 51.694, lng: -2.030, widthM: 10, bedElevationM: 108.0 }, // Thames Head Origin, Gloucestershire
+      { lat: 51.641, lng: -1.857, widthM: 18, bedElevationM: 80.0 },  // Cricklade
+      { lat: 51.751, lng: -1.262, widthM: 38, bedElevationM: 54.0 },  // Oxford
+      { lat: 51.460, lng: -0.972, widthM: 65, bedElevationM: 36.0 },  // Reading
+      { lat: 51.483, lng: -0.606, widthM: 85, bedElevationM: 17.0 },  // Windsor
+      { lat: 51.412, lng: -0.308, widthM: 110, bedElevationM: 5.0 },  // Kingston / Teddington Lock
+      { lat: 51.505, lng: -0.075, widthM: 220, bedElevationM: -4.6 }, // London Bridge / Tideway
+      { lat: 51.471, lng: 0.232, widthM: 580, bedElevationM: -5.5 },  // Dartford
+      { lat: 51.495, lng: 0.720, widthM: 2200, bedElevationM: -6.5 }, // Thames Estuary / North Sea Disposure
+    ]);
+    return {
+      id: 'reach-thames-london',
+      name: 'Thames River',
+      reachName: 'Cotswolds to North Sea Estuary (Full Course)',
+      originName: 'Thames Head, Cotswolds, UK',
+      disposureName: 'Nore Sand / North Sea Estuary',
+      continent: 'Europe' as const,
+      countries: ['United Kingdom'],
+      basin: 'Thames Basin',
+      strahlerOrder: 6,
+      catchmentAreaKm2: 12935,
+      meanDischargeM3s: 65,
+      floodDischarge10yrM3s: 420,
+      floodDischarge100yrM3s: 780,
+      meanWidthM: 220,
+      averageSlope: 0.0004,
+      manningN: 0.026,
+      d50Mm: 0.45,
+      swotWseM: 4.8,
+      swotSlopeMmPerKm: 55,
+      description: 'Full course of the River Thames from Cotswold springs through Oxford and Central London to the North Sea estuary.',
+      ...geo,
+    };
+  })(),
+
+  (() => {
+    const geo = buildFullCourseGeometry([
+      { lat: 47.486, lng: 4.717, widthM: 10, bedElevationM: 446.0 }, // Source-Seine Origin, Burgundy
+      { lat: 48.297, lng: 4.078, widthM: 35, bedElevationM: 104.0 }, // Troyes
+      { lat: 48.388, lng: 2.956, widthM: 75, bedElevationM: 46.0 },  // Montereau (Yonne Conf)
+      { lat: 48.538, lng: 2.660, widthM: 105, bedElevationM: 36.0 }, // Melun
+      { lat: 48.856, lng: 2.348, widthM: 145, bedElevationM: 25.0 }, // Paris
+      { lat: 48.991, lng: 1.720, widthM: 185, bedElevationM: 16.0 }, // Mantes-la-Jolie
+      { lat: 49.439, lng: 1.084, widthM: 260, bedElevationM: 4.0 },  // Rouen
+      { lat: 49.440, lng: 0.105, widthM: 1800, bedElevationM: 0.0 }, // Le Havre / English Channel Disposure
+    ]);
+    return {
+      id: 'reach-seine-paris',
+      name: 'Seine River',
+      reachName: 'Burgundy to English Channel (via Paris)',
+      originName: 'Source-Seine, Plateau de Langres',
+      disposureName: 'Baie de Seine, English Channel',
+      continent: 'Europe' as const,
+      countries: ['France'],
+      basin: 'Seine-Normandy Basin',
+      strahlerOrder: 7,
+      catchmentAreaKm2: 78650,
+      meanDischargeM3s: 280,
+      floodDischarge10yrM3s: 1550,
+      floodDischarge100yrM3s: 2450,
+      meanWidthM: 145,
+      averageSlope: 0.00075,
+      manningN: 0.027,
+      d50Mm: 0.8,
+      swotWseM: 26.5,
+      swotSlopeMmPerKm: 90,
+      description: 'Full course of the Seine River from Burgundy through Troyes, Paris, and Rouen to the English Channel at Le Havre.',
+      ...geo,
+    };
+  })(),
+
+  (() => {
+    const geo = buildFullCourseGeometry([
+      { lat: 44.701, lng: 7.095, widthM: 12, bedElevationM: 2020.0 }, // Pian del Re Origin, Monviso
+      { lat: 45.060, lng: 7.700, widthM: 95, bedElevationM: 215.0 },  // Turin
+      { lat: 45.061, lng: 9.698, widthM: 240, bedElevationM: 42.0 },  // Piacenza
+      { lat: 45.125, lng: 10.015, widthM: 310, bedElevationM: 32.0 }, // Cremona
+      { lat: 45.052, lng: 10.751, widthM: 350, bedElevationM: 18.0 }, // Borgoforte
+      { lat: 44.918, lng: 11.615, widthM: 380, bedElevationM: 7.0 },  // Ferrara
+      { lat: 44.960, lng: 12.545, widthM: 750, bedElevationM: 0.0 },  // Po Delta / Adriatic Sea Disposure
+    ]);
+    return {
+      id: 'reach-po-ferrara',
+      name: 'Po River',
+      reachName: 'Cottian Alps to Adriatic Sea Delta (Full Course)',
+      originName: 'Pian del Re, Monviso, Alps',
+      disposureName: 'Po Delta, Adriatic Sea',
+      continent: 'Europe' as const,
+      countries: ['Italy'],
+      basin: 'Po River Basin',
+      strahlerOrder: 8,
+      catchmentAreaKm2: 74000,
+      meanDischargeM3s: 1540,
+      floodDischarge10yrM3s: 7800,
+      floodDischarge100yrM3s: 11500,
+      meanWidthM: 380,
+      averageSlope: 0.0038,
+      manningN: 0.029,
+      d50Mm: 0.35,
+      swotWseM: 9.8,
+      swotSlopeMmPerKm: 130,
+      description: 'Full eastward course of the Po River across Northern Italy from Monviso to the Adriatic Sea.',
+      ...geo,
+    };
+  })(),
+
+  (() => {
+    const geo = buildFullCourseGeometry([
+      { lat: 57.251, lng: 32.468, widthM: 15, bedElevationM: 228.0 }, // Volgoverkhovye Origin, Valdai Hills
+      { lat: 56.262, lng: 34.328, widthM: 95, bedElevationM: 158.0 }, // Rzhev
+      { lat: 56.858, lng: 35.910, widthM: 185, bedElevationM: 124.0 }, // Tver
+      { lat: 58.048, lng: 38.842, widthM: 420, bedElevationM: 98.0 },  // Rybinsk
+      { lat: 57.626, lng: 39.893, widthM: 580, bedElevationM: 82.0 },  // Yaroslavl
+      { lat: 56.327, lng: 44.002, widthM: 780, bedElevationM: 62.0 },  // Nizhny Novgorod (Oka Conf)
+      { lat: 55.792, lng: 49.062, widthM: 1150, bedElevationM: 48.0 }, // Kazan (Kama Conf)
+      { lat: 53.200, lng: 50.080, widthM: 1250, bedElevationM: 25.0 }, // Samara Bend
+      { lat: 51.533, lng: 46.058, widthM: 1350, bedElevationM: 12.0 }, // Saratov
+      { lat: 48.708, lng: 44.525, widthM: 1450, bedElevationM: -12.0 }, // Volgograd
+      { lat: 46.349, lng: 48.030, widthM: 1100, bedElevationM: -24.0 }, // Astrakhan
+      { lat: 45.650, lng: 48.100, widthM: 2200, bedElevationM: -28.0 }, // Caspian Sea Delta Disposure
+    ]);
+    return {
+      id: 'reach-volga-samara',
+      name: 'Volga River',
+      reachName: 'Valdai Hills to Caspian Sea Delta (Full Course)',
+      originName: 'Volgoverkhovye, Valdai Hills',
+      disposureName: 'Volga Delta, Caspian Sea (-28 m MSL)',
+      continent: 'Europe' as const,
+      countries: ['Russia'],
+      basin: 'Volga-Caspian Basin',
+      strahlerOrder: 10,
+      catchmentAreaKm2: 1380000,
+      meanDischargeM3s: 8060,
+      floodDischarge10yrM3s: 28000,
+      floodDischarge100yrM3s: 39000,
+      meanWidthM: 1250,
+      averageSlope: 0.00010,
+      manningN: 0.025,
+      d50Mm: 0.3,
+      swotWseM: 28.0,
+      swotSlopeMmPerKm: 45,
+      description: 'Europe’s longest river, spanning its full course from the Valdai Hills through Nizhny Novgorod, Samara, and Volgograd to the Caspian Sea.',
+      ...geo,
+    };
+  })(),
+
+  (() => {
+    const geo = buildFullCourseGeometry([
+      { lat: 50.771, lng: 15.539, widthM: 12, bedElevationM: 1386.0 }, // Krkonoše Mountains Origin, Czechia
+      { lat: 50.041, lng: 15.776, widthM: 65, bedElevationM: 215.0 },  // Pardubice
+      { lat: 50.351, lng: 14.474, widthM: 120, bedElevationM: 152.0 }, // Mělník (Vltava Conf)
+      { lat: 50.661, lng: 14.041, widthM: 135, bedElevationM: 130.0 }, // Ústí nad Labem
+      { lat: 51.055, lng: 13.745, widthM: 165, bedElevationM: 102.0 }, // Dresden
+      { lat: 52.129, lng: 11.648, widthM: 220, bedElevationM: 42.0 },  // Magdeburg
+      { lat: 52.992, lng: 11.751, widthM: 280, bedElevationM: 18.0 },  // Wittenberge
+      { lat: 53.541, lng: 9.952, widthM: 480, bedElevationM: 2.5 },   // Hamburg
+      { lat: 53.880, lng: 8.690, widthM: 2500, bedElevationM: 0.0 },  // Cuxhaven / North Sea Disposure
+    ]);
+    return {
+      id: 'reach-elba-dresden',
+      name: 'Elbe River',
+      reachName: 'Krkonoše Mountains to North Sea (via Dresden)',
+      originName: 'Krkonoše (Giant Mountains), Czechia',
+      disposureName: 'Cuxhaven Estuary, North Sea',
+      continent: 'Europe' as const,
+      countries: ['Czechia', 'Germany'],
+      basin: 'Elbe River Basin',
+      strahlerOrder: 8,
+      catchmentAreaKm2: 148268,
+      meanDischargeM3s: 711,
+      floodDischarge10yrM3s: 2800,
+      floodDischarge100yrM3s: 4500,
+      meanWidthM: 165,
+      averageSlope: 0.0014,
+      manningN: 0.030,
+      d50Mm: 3.5,
+      swotWseM: 104.5,
+      swotSlopeMmPerKm: 280,
+      description: 'Full course of the Elbe River from northern Czechia through Dresden, Magdeburg, and Hamburg to Cuxhaven on the North Sea.',
+      ...geo,
+    };
+  })(),
+
+  // ==========================================
+  // ASIA
+  // ==========================================
+  (() => {
+    const geo = buildFullCourseGeometry([
+      { lat: 33.430, lng: 91.170, widthM: 25, bedElevationM: 5040.0 },  // Jianggendiru Glacier Origin, Tanggula Mtns
+      { lat: 32.990, lng: 97.230, widthM: 110, bedElevationM: 3550.0 }, // Yushu
+      { lat: 26.870, lng: 99.960, widthM: 210, bedElevationM: 1820.0 }, // Shigu (First Bend)
+      { lat: 26.582, lng: 101.715, widthM: 320, bedElevationM: 980.0 }, // Panzhihua
+      { lat: 28.765, lng: 104.643, widthM: 540, bedElevationM: 260.0 }, // Yibin (Min Conf)
+      { lat: 29.563, lng: 106.582, widthM: 760, bedElevationM: 165.0 }, // Chongqing
+      { lat: 30.760, lng: 111.180, widthM: 1100, bedElevationM: 45.0 }, // Three Gorges / Yichang
+      { lat: 30.584, lng: 114.298, widthM: 1450, bedElevationM: 18.0 }, // Wuhan (Han Conf)
+      { lat: 29.718, lng: 115.992, widthM: 1650, bedElevationM: 11.0 }, // Jiujiang
+      { lat: 32.090, lng: 118.730, widthM: 2100, bedElevationM: 4.0 },  // Nanjing
+      { lat: 31.380, lng: 121.950, widthM: 8000, bedElevationM: 0.0 },  // Shanghai / East China Sea Disposure
+    ]);
+    return {
+      id: 'reach-yangtze-threegorges',
+      name: 'Yangtze River (Chang Jiang)',
+      reachName: 'Tibetan Plateau to East China Sea (Full Course)',
+      originName: 'Tanggula Mountains, Qinghai',
+      disposureName: 'Shanghai Estuary, East China Sea',
+      continent: 'Asia' as const,
+      countries: ['China'],
+      basin: 'Yangtze Basin',
+      strahlerOrder: 10,
+      catchmentAreaKm2: 1808500,
+      meanDischargeM3s: 30140,
+      floodDischarge10yrM3s: 58000,
+      floodDischarge100yrM3s: 76000,
+      meanWidthM: 1100,
+      averageSlope: 0.0009,
+      manningN: 0.032,
+      d50Mm: 0.5,
+      swotWseM: 68.4,
+      swotSlopeMmPerKm: 110,
+      description: 'Full course of Asia’s longest river from the Tanggula glaciers through Chongqing, the Three Gorges, Wuhan, and Nanjing to the East China Sea.',
+      ...geo,
+    };
+  })(),
+
+  (() => {
+    const geo = buildFullCourseGeometry([
+      { lat: 35.020, lng: 96.330, widthM: 20, bedElevationM: 4500.0 },  // Bayan Har Mountains Origin, Qinghai
+      { lat: 36.062, lng: 103.834, widthM: 190, bedElevationM: 1510.0 }, // Lanzhou
+      { lat: 38.485, lng: 106.380, widthM: 340, bedElevationM: 1105.0 }, // Yinchuan
+      { lat: 40.580, lng: 109.840, widthM: 410, bedElevationM: 990.0 },  // Baotou (Ordos Loop)
+      { lat: 34.614, lng: 110.292, widthM: 480, bedElevationM: 320.0 },  // Tongguan (Wei Conf)
+      { lat: 34.920, lng: 113.640, widthM: 750, bedElevationM: 88.0 },   // Zhengzhou / Huayuankou
+      { lat: 36.731, lng: 117.002, widthM: 520, bedElevationM: 22.0 },   // Jinan
+      { lat: 37.760, lng: 119.220, widthM: 1200, bedElevationM: 0.0 },   // Bohai Sea Delta Disposure
+    ]);
+    return {
+      id: 'reach-yellow-zhengzhou',
+      name: 'Yellow River (Huang He)',
+      reachName: 'Bayan Har Mountains to Bohai Sea (Full Course)',
+      originName: 'Bayan Har Mountains, Qinghai',
+      disposureName: 'Yellow River Delta, Bohai Sea',
+      continent: 'Asia' as const,
+      countries: ['China'],
+      basin: 'Yellow River Basin',
+      strahlerOrder: 9,
+      catchmentAreaKm2: 752000,
+      meanDischargeM3s: 2571,
+      floodDischarge10yrM3s: 11000,
+      floodDischarge100yrM3s: 22000,
+      meanWidthM: 750,
+      averageSlope: 0.0010,
+      manningN: 0.025,
+      d50Mm: 0.06,
+      swotWseM: 94.2,
+      swotSlopeMmPerKm: 195,
+      description: 'Full course of the Yellow River from the Qinghai-Tibet Plateau around the Ordos Loop and North China Plain to the Bohai Sea.',
+      ...geo,
+    };
+  })(),
+
+  (() => {
+    const geo = buildFullCourseGeometry([
+      { lat: 30.928, lng: 79.080, widthM: 25, bedElevationM: 3890.0 },  // Gaumukh / Gangotri Origin, Uttarakhand
+      { lat: 30.145, lng: 78.598, widthM: 85, bedElevationM: 465.0 },   // Devprayag
+      { lat: 29.946, lng: 78.170, widthM: 210, bedElevationM: 290.0 },  // Haridwar
+      { lat: 26.472, lng: 80.365, widthM: 620, bedElevationM: 118.0 },  // Kanpur
+      { lat: 25.430, lng: 81.884, widthM: 840, bedElevationM: 74.0 },   // Prayagraj (Yamuna Sangam)
+      { lat: 25.311, lng: 83.020, widthM: 780, bedElevationM: 62.0 },   // Varanasi
+      { lat: 25.615, lng: 85.178, widthM: 1100, bedElevationM: 47.0 },  // Patna (Gandak / Son)
+      { lat: 24.802, lng: 87.921, widthM: 1450, bedElevationM: 21.0 },  // Farakka Barrage
+      { lat: 24.362, lng: 88.602, widthM: 1600, bedElevationM: 14.0 },  // Rajshahi (Padma)
+      { lat: 23.225, lng: 90.645, widthM: 2400, bedElevationM: 3.0 },   // Chandpur (Meghna Conf)
+      { lat: 21.850, lng: 90.450, widthM: 6500, bedElevationM: 0.0 },   // Sunderbans / Bay of Bengal Disposure
+    ]);
+    return {
+      id: 'reach-ganges-patna',
+      name: 'Ganges River',
+      reachName: 'Gangotri Himalayas to Bay of Bengal (via Patna)',
+      originName: 'Gaumukh (Gangotri Glacier), Himalayas',
+      disposureName: 'Sunderbans Estuary, Bay of Bengal',
+      continent: 'Asia' as const,
+      countries: ['India', 'Bangladesh'],
+      basin: 'Ganges-Brahmaputra-Meghna Basin',
+      strahlerOrder: 10,
+      catchmentAreaKm2: 1080000,
+      meanDischargeM3s: 12000,
+      floodDischarge10yrM3s: 45000,
+      floodDischarge100yrM3s: 68000,
+      meanWidthM: 1100,
+      averageSlope: 0.0015,
+      manningN: 0.033,
+      d50Mm: 0.22,
+      swotWseM: 52.8,
+      swotSlopeMmPerKm: 92,
+      description: 'Full Himalayan-to-Delta course of the Ganges River from Gangotri through Haridwar, Varanasi, Patna, and Padma to the Bay of Bengal.',
+      ...geo,
+    };
+  })(),
+
+  (() => {
+    const geo = buildFullCourseGeometry([
+      { lat: 30.295, lng: 82.095, widthM: 20, bedElevationM: 4860.0 },  // Angsi Glacier Origin, Tibet
+      { lat: 29.310, lng: 88.880, widthM: 320, bedElevationM: 3830.0 }, // Shigatse (Yarlung Tsangpo)
+      { lat: 29.620, lng: 95.030, widthM: 180, bedElevationM: 1550.0 }, // Namcha Barwa Great Bend
+      { lat: 28.070, lng: 95.330, widthM: 650, bedElevationM: 152.0 },  // Pasighat (Siang Entry)
+      { lat: 27.480, lng: 94.900, widthM: 1850, bedElevationM: 98.0 },  // Dibrugarh
+      { lat: 26.620, lng: 92.800, widthM: 2100, bedElevationM: 68.0 },  // Tezpur
+      { lat: 26.190, lng: 91.730, widthM: 1650, bedElevationM: 45.0 },  // Guwahati Narrows
+      { lat: 26.020, lng: 89.990, widthM: 2600, bedElevationM: 26.0 },  // Dhubri (Jamuna Entry)
+      { lat: 24.450, lng: 89.720, widthM: 3100, bedElevationM: 10.0 },  // Sirajganj
+      { lat: 22.780, lng: 90.750, widthM: 6500, bedElevationM: 0.0 },   // Meghna Mouth / Bay of Bengal Disposure
+    ]);
+    return {
+      id: 'reach-brahmaputra-guwahati',
+      name: 'Brahmaputra River',
+      reachName: 'Angsi Glacier Tibet to Bay of Bengal (via Guwahati)',
+      originName: 'Angsi Glacier, Tibetan Plateau',
+      disposureName: 'Meghna Estuary, Bay of Bengal',
+      continent: 'Asia' as const,
+      countries: ['China', 'India', 'Bangladesh'],
+      basin: 'Ganges-Brahmaputra-Meghna Basin',
+      strahlerOrder: 10,
+      catchmentAreaKm2: 651335,
+      meanDischargeM3s: 19800,
+      floodDischarge10yrM3s: 62000,
+      floodDischarge100yrM3s: 92000,
+      meanWidthM: 1650,
+      averageSlope: 0.0017,
+      manningN: 0.032,
+      d50Mm: 0.25,
+      swotWseM: 49.5,
+      swotSlopeMmPerKm: 130,
+      description: 'Full trans-Himalayan course from Yarlung Tsangpo across Assam and the Jamuna plain into the Bay of Bengal.',
+      ...geo,
+    };
+  })(),
+
+  (() => {
+    const geo = buildFullCourseGeometry([
+      { lat: 31.300, lng: 81.800, widthM: 22, bedElevationM: 5160.0 },  // Sengge Zangbo Origin, Mount Kailash
+      { lat: 34.125, lng: 77.560, widthM: 75, bedElevationM: 3240.0 },  // Leh, Ladakh
+      { lat: 35.300, lng: 75.630, widthM: 140, bedElevationM: 2220.0 }, // Skardu
+      { lat: 34.090, lng: 72.700, widthM: 420, bedElevationM: 340.0 },  // Tarbela Dam
+      { lat: 32.960, lng: 71.550, widthM: 780, bedElevationM: 200.0 },  // Kalabagh
+      { lat: 28.410, lng: 69.710, widthM: 1120, bedElevationM: 68.0 },  // Guddu Barrage
+      { lat: 27.690, lng: 68.870, widthM: 1180, bedElevationM: 52.0 },  // Sukkur Barrage
+      { lat: 25.370, lng: 68.320, widthM: 880, bedElevationM: 14.0 },   // Kotri / Hyderabad
+      { lat: 23.980, lng: 67.450, widthM: 1800, bedElevationM: 0.0 },   // Keti Bandar / Arabian Sea Disposure
+    ]);
+    return {
+      id: 'reach-indus-sukkur',
+      name: 'Indus River',
+      reachName: 'Tibetan Plateau to Arabian Sea (via Sukkur)',
+      originName: 'Sengge Zangbo, Mount Kailash, Tibet',
+      disposureName: 'Indus Delta, Arabian Sea',
+      continent: 'Asia' as const,
+      countries: ['China', 'India', 'Pakistan'],
+      basin: 'Indus River Basin',
+      strahlerOrder: 9,
+      catchmentAreaKm2: 1165000,
+      meanDischargeM3s: 6600,
+      floodDischarge10yrM3s: 28000,
+      floodDischarge100yrM3s: 42000,
+      meanWidthM: 1180,
+      averageSlope: 0.0018,
+      manningN: 0.029,
+      d50Mm: 0.18,
+      swotWseM: 58.2,
+      swotSlopeMmPerKm: 115,
+      description: 'Full course of the Indus River descending from the Karakoram/Tibet ranges through Punjab and Sindh to the Arabian Sea.',
+      ...geo,
+    };
+  })(),
+
+  (() => {
+    const geo = buildFullCourseGeometry([
+      { lat: 33.750, lng: 94.680, widthM: 20, bedElevationM: 5220.0 },  // Lasagongma Spring Origin, Qinghai
+      { lat: 31.140, lng: 97.170, widthM: 95, bedElevationM: 3230.0 },  // Qamdo (Lancang)
+      { lat: 22.010, lng: 100.790, widthM: 310, bedElevationM: 535.0 }, // Jinghong
+      { lat: 20.275, lng: 100.090, widthM: 480, bedElevationM: 360.0 }, // Chiang Saen (Golden Triangle)
+      { lat: 19.890, lng: 102.140, widthM: 540, bedElevationM: 275.0 }, // Luang Prabang
+      { lat: 17.920, lng: 102.630, widthM: 890, bedElevationM: 158.0 }, // Vientiane
+      { lat: 15.115, lng: 105.800, widthM: 1250, bedElevationM: 88.0 }, // Pakse
+      { lat: 13.530, lng: 105.960, widthM: 1450, bedElevationM: 38.0 }, // Stung Treng
+      { lat: 11.560, lng: 104.930, widthM: 1350, bedElevationM: 7.0 },  // Phnom Penh (Tonlé Sap Conf)
+      { lat: 10.040, lng: 105.790, widthM: 1850, bedElevationM: 1.5 },  // Can Tho
+      { lat: 9.750, lng: 106.550, widthM: 3500, bedElevationM: 0.0 },   // South China Sea Delta Disposure
+    ]);
+    return {
+      id: 'reach-mekong-vientiane',
+      name: 'Mekong River',
+      reachName: 'Tibetan Plateau to South China Sea Delta',
+      originName: 'Lasagongma Spring, Tibetan Plateau',
+      disposureName: 'Mekong Delta, South China Sea',
+      continent: 'Asia' as const,
+      countries: ['China', 'Myanmar', 'Laos', 'Thailand', 'Cambodia', 'Vietnam'],
+      basin: 'Mekong Basin',
+      strahlerOrder: 9,
+      catchmentAreaKm2: 795000,
+      meanDischargeM3s: 14800,
+      floodDischarge10yrM3s: 36000,
+      floodDischarge100yrM3s: 48000,
+      meanWidthM: 890,
+      averageSlope: 0.0012,
+      manningN: 0.031,
+      d50Mm: 0.4,
+      swotWseM: 168.0,
+      swotSlopeMmPerKm: 185,
+      description: 'Full six-nation course of the Mekong River from Qinghai through Laos, Thailand, and Cambodia to the Vietnam Delta.',
+      ...geo,
+    };
+  })(),
+
+  (() => {
+    const geo = buildFullCourseGeometry([
+      { lat: 38.430, lng: 39.420, widthM: 18, bedElevationM: 1150.0 }, // Lake Hazar Origin, Taurus Mtns, Turkey
+      { lat: 37.905, lng: 40.240, widthM: 75, bedElevationM: 585.0 },  // Diyarbakır
+      { lat: 37.330, lng: 42.190, widthM: 130, bedElevationM: 360.0 }, // Cizre
+      { lat: 36.350, lng: 43.130, widthM: 220, bedElevationM: 212.0 }, // Mosul
+      { lat: 34.200, lng: 43.860, widthM: 260, bedElevationM: 56.0 },  // Samarra
+      { lat: 33.330, lng: 44.380, widthM: 245, bedElevationM: 30.0 },  // Baghdad
+      { lat: 32.500, lng: 45.820, widthM: 230, bedElevationM: 13.0 },  // Kut Barrage
+      { lat: 31.010, lng: 47.440, widthM: 380, bedElevationM: 3.0 },   // Al-Qurnah (Euphrates Conf / Shatt al-Arab)
+      { lat: 30.520, lng: 47.840, widthM: 620, bedElevationM: 1.5 },   // Basra
+      { lat: 29.930, lng: 48.610, widthM: 1400, bedElevationM: 0.0 },  // Al-Faw / Persian Gulf Disposure
+    ]);
+    return {
+      id: 'reach-tigris-baghdad',
+      name: 'Tigris River',
+      reachName: 'Taurus Mountains to Persian Gulf (via Baghdad)',
+      originName: 'Lake Hazar, Taurus Mountains, Turkey',
+      disposureName: 'Shatt al-Arab Estuary, Persian Gulf',
+      continent: 'Asia' as const,
+      countries: ['Turkey', 'Syria', 'Iraq'],
+      basin: 'Tigris-Euphrates Basin',
+      strahlerOrder: 8,
+      catchmentAreaKm2: 375000,
+      meanDischargeM3s: 1014,
+      floodDischarge10yrM3s: 4500,
+      floodDischarge100yrM3s: 7800,
+      meanWidthM: 245,
+      averageSlope: 0.00065,
+      manningN: 0.029,
+      d50Mm: 0.35,
+      swotWseM: 34.0,
+      swotSlopeMmPerKm: 95,
+      description: 'Full Mesopotamian course of the Tigris River from eastern Turkey through Mosul, Baghdad, and Shatt al-Arab to the Persian Gulf.',
+      ...geo,
+    };
+  })(),
+
+  // ==========================================
+  // AFRICA
+  // ==========================================
+  (() => {
+    const geo = buildFullCourseGeometry([
+      { lat: -2.280, lng: 29.330, widthM: 15, bedElevationM: 2250.0 },  // Kagera Origin, Nyungwe, Rwanda
+      { lat: 0.420, lng: 33.200, widthM: 260, bedElevationM: 1134.0 },  // Jinja / Lake Victoria Ripon Falls Outlet
+      { lat: 4.850, lng: 31.600, widthM: 340, bedElevationM: 452.0 },   // Juba
+      { lat: 9.530, lng: 31.650, widthM: 410, bedElevationM: 385.0 },   // Malakal
+      { lat: 15.610, lng: 32.520, widthM: 760, bedElevationM: 376.0 },  // Khartoum (Blue Nile Conf)
+      { lat: 19.170, lng: 30.480, widthM: 680, bedElevationM: 225.0 },  // Dongola
+      { lat: 24.088, lng: 32.899, widthM: 550, bedElevationM: 87.5 },   // Aswan
+      { lat: 25.700, lng: 32.630, widthM: 520, bedElevationM: 73.0 },   // Luxor
+      { lat: 27.190, lng: 31.190, widthM: 500, bedElevationM: 46.0 },   // Asyut
+      { lat: 30.050, lng: 31.230, widthM: 540, bedElevationM: 15.0 },   // Cairo (Delta Apex)
+      { lat: 31.460, lng: 30.360, widthM: 850, bedElevationM: 0.5 },    // Rosetta Mouth
+      { lat: 31.500, lng: 30.360, widthM: 1400, bedElevationM: 0.0 },   // Mediterranean Sea Disposure
+    ]);
+    return {
+      id: 'reach-nile-aswan',
+      name: 'Nile River',
+      reachName: 'Kagera-Victoria Headwaters to Mediterranean Sea',
+      originName: 'Kagera Source, Rwanda / Jinja Outlet',
+      disposureName: 'Nile Delta, Mediterranean Sea',
+      continent: 'Africa' as const,
+      countries: ['Rwanda', 'Tanzania', 'Uganda', 'South Sudan', 'Sudan', 'Egypt'],
+      basin: 'Nile Basin',
+      strahlerOrder: 10,
+      catchmentAreaKm2: 3349000,
+      meanDischargeM3s: 2800,
+      floodDischarge10yrM3s: 6200,
+      floodDischarge100yrM3s: 8800,
+      meanWidthM: 550,
+      averageSlope: 0.00038,
+      manningN: 0.029,
+      d50Mm: 0.35,
+      swotWseM: 92.5,
+      swotSlopeMmPerKm: 80,
+      description: 'Full transcontinental course of the Nile River from the East African Kagera-Victoria headwaters through Khartoum, Aswan, and Cairo to the Mediterranean Sea.',
+      ...geo,
+    };
+  })(),
+
+  (() => {
+    const geo = buildFullCourseGeometry([
+      { lat: -11.750, lng: 26.500, widthM: 25, bedElevationM: 1420.0 }, // Lualaba Headwaters Origin, Katanga
+      { lat: -9.200, lng: 25.850, widthM: 280, bedElevationM: 565.0 },  // Bukama
+      { lat: -2.940, lng: 25.920, widthM: 560, bedElevationM: 452.0 },  // Kindu
+      { lat: 0.510, lng: 25.190, widthM: 920, bedElevationM: 376.0 },   // Kisangani (Boyoma Falls)
+      { lat: 0.050, lng: 18.250, widthM: 3200, bedElevationM: 305.0 },  // Mbandaka (Ubangi Conf)
+      { lat: -4.290, lng: 15.350, widthM: 4200, bedElevationM: 272.0 }, // Malebo Pool (Kinshasa / Brazzaville)
+      { lat: -5.820, lng: 13.450, widthM: 1200, bedElevationM: 24.0 },  // Matadi (Livingstone Rapids Tailwater)
+      { lat: -6.020, lng: 12.390, widthM: 3500, bedElevationM: 0.0 },   // Atlantic Ocean Disposure
+    ]);
+    return {
+      id: 'reach-congo-malebo',
+      name: 'Congo River',
+      reachName: 'Katanga Headwaters to Atlantic Ocean (Full Course)',
+      originName: 'Lualaba Headwaters, Katanga Plateau',
+      disposureName: 'Banana Estuary, Atlantic Ocean',
+      continent: 'Africa' as const,
+      countries: ['DR Congo', 'Republic of the Congo', 'Angola'],
+      basin: 'Congo Basin',
+      strahlerOrder: 10,
+      catchmentAreaKm2: 4014500,
+      meanDischargeM3s: 41200,
+      floodDischarge10yrM3s: 62000,
+      floodDischarge100yrM3s: 78000,
+      meanWidthM: 4200,
+      averageSlope: 0.00032,
+      manningN: 0.032,
+      d50Mm: 0.4,
+      swotWseM: 278.0,
+      swotSlopeMmPerKm: 50,
+      description: 'Full equatorial arc of the Congo River descending from Katanga through Kisangani, Malebo Pool, and the Lower Rapids to the Atlantic Ocean.',
+      ...geo,
+    };
+  })(),
+
+  (() => {
+    const geo = buildFullCourseGeometry([
+      { lat: 9.095, lng: -10.750, widthM: 18, bedElevationM: 800.0 }, // Guinea Highlands Origin
+      { lat: 10.650, lng: -9.880, widthM: 140, bedElevationM: 360.0 }, // Kouroussa
+      { lat: 12.630, lng: -7.990, widthM: 420, bedElevationM: 318.0 }, // Bamako
+      { lat: 14.490, lng: -4.200, widthM: 880, bedElevationM: 262.0 }, // Mopti (Inner Niger Delta)
+      { lat: 16.680, lng: -3.000, widthM: 580, bedElevationM: 252.0 }, // Timbuktu
+      { lat: 16.270, lng: -0.050, widthM: 640, bedElevationM: 240.0 }, // Gao
+      { lat: 13.510, lng: 2.110, widthM: 580, bedElevationM: 178.0 },  // Niamey
+      { lat: 7.800, lng: 6.750, widthM: 1200, bedElevationM: 42.0 },   // Lokoja (Benue Conf)
+      { lat: 6.150, lng: 6.770, widthM: 1350, bedElevationM: 18.0 },   // Onitsha
+      { lat: 4.300, lng: 6.080, widthM: 2200, bedElevationM: 0.0 },    // Niger Delta / Gulf of Guinea Disposure
+    ]);
+    return {
+      id: 'reach-niger-niamey',
+      name: 'Niger River',
+      reachName: 'Guinea Highlands to Gulf of Guinea (Full Course)',
+      originName: 'Guinea Highlands, Fouta Djallon Edge',
+      disposureName: 'Niger Delta, Gulf of Guinea',
+      continent: 'Africa' as const,
+      countries: ['Guinea', 'Mali', 'Niger', 'Benin', 'Nigeria'],
+      basin: 'Niger Basin',
+      strahlerOrder: 9,
+      catchmentAreaKm2: 2117700,
+      meanDischargeM3s: 5589,
+      floodDischarge10yrM3s: 14000,
+      floodDischarge100yrM3s: 21000,
+      meanWidthM: 580,
+      averageSlope: 0.00020,
+      manningN: 0.030,
+      d50Mm: 0.3,
+      swotWseM: 184.0,
+      swotSlopeMmPerKm: 95,
+      description: 'Full West African boomerang arc of the Niger River from Guinea through the Inner Delta, Niamey, and Lokoja to the Gulf of Guinea.',
+      ...geo,
+    };
+  })(),
+
+  (() => {
+    const geo = buildFullCourseGeometry([
+      { lat: -11.370, lng: 24.310, widthM: 20, bedElevationM: 1450.0 }, // Kalene Hills Origin, Zambia
+      { lat: -13.550, lng: 23.110, widthM: 220, bedElevationM: 1020.0 }, // Zambezi Town
+      { lat: -16.120, lng: 23.260, widthM: 480, bedElevationM: 985.0 },  // Senanga / Barotse Floodplain
+      { lat: -17.910, lng: 25.840, widthM: 1650, bedElevationM: 882.0 }, // Victoria Falls
+      { lat: -16.520, lng: 28.760, widthM: 680, bedElevationM: 480.0 },  // Kariba Gorge
+      { lat: -15.580, lng: 32.700, widthM: 760, bedElevationM: 310.0 },  // Cahora Bassa
+      { lat: -16.160, lng: 33.590, widthM: 920, bedElevationM: 118.0 },  // Tete
+      { lat: -17.820, lng: 35.350, widthM: 1350, bedElevationM: 26.0 },  // Caia
+      { lat: -18.850, lng: 36.280, widthM: 2400, bedElevationM: 0.0 },   // Chinde Delta / Indian Ocean Disposure
+    ]);
+    return {
+      id: 'reach-zambezi-victoria',
+      name: 'Zambezi River',
+      reachName: 'Kalene Hills to Indian Ocean (via Victoria Falls)',
+      originName: 'Kalene Hills, NW Zambia',
+      disposureName: 'Chinde Delta, Indian Ocean',
+      continent: 'Africa' as const,
+      countries: ['Zambia', 'Angola', 'Namibia', 'Botswana', 'Zimbabwe', 'Mozambique'],
+      basin: 'Zambezi Basin',
+      strahlerOrder: 9,
+      catchmentAreaKm2: 1390000,
+      meanDischargeM3s: 4134,
+      floodDischarge10yrM3s: 12000,
+      floodDischarge100yrM3s: 19000,
+      meanWidthM: 1650,
+      averageSlope: 0.00058,
+      manningN: 0.036,
+      d50Mm: 35.0,
+      swotWseM: 885.0,
+      swotSlopeMmPerKm: 350,
+      description: 'Full eastward course of the Zambezi River across southern Africa over Victoria Falls and Cahora Bassa into the Indian Ocean.',
+      ...geo,
+    };
+  })(),
+
+  // ==========================================
+  // OCEANIA
+  // ==========================================
+  (() => {
+    const geo = buildFullCourseGeometry([
+      { lat: -36.800, lng: 148.190, widthM: 12, bedElevationM: 1430.0 }, // Cowombat Flat Origin, Australian Alps
+      { lat: -36.080, lng: 146.920, widthM: 95, bedElevationM: 152.0 },  // Albury-Wodonga
+      { lat: -36.120, lng: 144.750, widthM: 125, bedElevationM: 92.0 },  // Echuca
+      { lat: -35.340, lng: 143.560, widthM: 140, bedElevationM: 62.0 },  // Swan Hill
+      { lat: -34.170, lng: 142.160, widthM: 195, bedElevationM: 32.0 },  // Mildura
+      { lat: -34.170, lng: 140.750, widthM: 210, bedElevationM: 16.0 },  // Renmark
+      { lat: -35.120, lng: 139.280, widthM: 280, bedElevationM: 2.0 },   // Murray Bridge
+      { lat: -35.558, lng: 138.880, widthM: 450, bedElevationM: 0.0 },   // Murray Mouth / Southern Ocean Disposure
+    ]);
+    return {
+      id: 'reach-murray-mildura',
+      name: 'Murray River',
+      reachName: 'Australian Alps to Southern Ocean (Full Course)',
+      originName: 'Cowombat Flat, Australian Alps',
+      disposureName: 'Murray Mouth, Southern Ocean',
+      continent: 'Oceania' as const,
+      countries: ['Australia'],
+      basin: 'Murray-Darling Basin',
+      strahlerOrder: 8,
+      catchmentAreaKm2: 1061469,
+      meanDischargeM3s: 767,
+      floodDischarge10yrM3s: 3200,
+      floodDischarge100yrM3s: 5800,
+      meanWidthM: 195,
+      averageSlope: 0.00058,
+      manningN: 0.032,
+      d50Mm: 0.25,
+      swotWseM: 36.5,
+      swotSlopeMmPerKm: 65,
+      description: 'Australia’s longest river from the Snowy Mountains through Albury, Echuca, and Mildura to the Southern Ocean.',
+      ...geo,
+    };
+  })(),
+
+  (() => {
+    const geo = buildFullCourseGeometry([
+      { lat: -39.200, lng: 175.600, widthM: 14, bedElevationM: 1520.0 }, // Mount Ruapehu Origin (Upper Waikato/Tongariro)
+      { lat: -38.985, lng: 175.810, widthM: 55, bedElevationM: 357.0 },  // Turangi / Lake Taupō
+      { lat: -38.685, lng: 176.080, widthM: 75, bedElevationM: 354.0 },  // Taupō Control Gates / Huka Falls
+      { lat: -38.370, lng: 175.770, widthM: 88, bedElevationM: 155.0 },  // Mangakino
+      { lat: -37.900, lng: 175.470, widthM: 92, bedElevationM: 36.0 },   // Cambridge
+      { lat: -37.780, lng: 175.280, widthM: 95, bedElevationM: 10.0 },   // Hamilton City
+      { lat: -37.555, lng: 175.155, widthM: 145, bedElevationM: 5.0 },   // Huntly
+      { lat: -37.280, lng: 175.040, widthM: 190, bedElevationM: 2.0 },   // Mercer
+      { lat: -37.376, lng: 174.714, widthM: 450, bedElevationM: 0.0 },   // Port Waikato / Tasman Sea Disposure
+    ]);
+    return {
+      id: 'reach-waikato-hamilton',
+      name: 'Waikato River',
+      reachName: 'Mount Ruapehu to Tasman Sea (Full Course)',
+      originName: 'Mount Ruapehu / Lake Taupō Headwaters',
+      disposureName: 'Port Waikato, Tasman Sea',
+      continent: 'Oceania' as const,
+      countries: ['New Zealand'],
+      basin: 'Waikato River Basin',
+      strahlerOrder: 7,
+      catchmentAreaKm2: 14258,
+      meanDischargeM3s: 340,
+      floodDischarge10yrM3s: 1100,
+      floodDischarge100yrM3s: 1650,
+      meanWidthM: 95,
+      averageSlope: 0.0036,
+      manningN: 0.029,
+      d50Mm: 1.5,
+      swotWseM: 14.2,
+      swotSlopeMmPerKm: 320,
+      description: 'New Zealand’s longest river from the central volcanic plateau through Lake Taupō and Hamilton to Port Waikato on the Tasman Sea.',
+      ...geo,
+    };
+  })(),
+];
+
+/**
+ * Convert a GlobalRiverEntry into a full Origin-to-Disposure RiverReachDefinition ready for 2D CFD
+ */
+export function convertEntryToReachDefinition(entry: GlobalRiverEntry): RiverReachDefinition {
+  const { centerline, bounds } = buildFullCourseGeometry(
+    entry.centerline.map((pt) => ({
+      lat: pt.lat,
+      lng: pt.lng,
+      widthM: pt.widthM ?? entry.meanWidthM,
+      bedElevationM: pt.bedElevationM ?? 100.0,
+    }))
+  );
+  const reachLengthM = centerline[centerline.length - 1]?.stationM || 3000;
+  const hasRealSwot = Boolean(SAMPLE_SWOT_OBSERVATIONS[entry.id]);
+  const tier: AccuracyTier =
+    entry.accuracyTier || (hasRealSwot ? 'Calibrated (SWOT)' : 'Estimated (Global)');
+
+  const licenseMetadata: LicenseMetadata = {
+    source: 'SWORD / HydroRIVERS / SWOT-River-Volume / Copernicus GLO-30 / GRADES-hydroDL',
+    license: 'CC BY-NC 4.0 (Non-commercial modeled discharge) / CC BY 4.0',
+    tier,
+    nonCommercial: true,
+    citation: 'SWORD v16, SWOT-River-Volume (NASA/Zenodo), GRADES-hydroDL',
+  };
+
+  // Build progressive cross-sections along the full river from Origin (0%) to Disposure (100%)
+  const crossSections: CrossSectionStation[] = centerline.map((pt, idx) => {
+    const frac = idx / Math.max(1, centerline.length - 1);
+    const localQ = Math.max(5.0, entry.meanDischargeM3s * (0.08 + 0.92 * Math.pow(frac, 0.85)));
+    const width = pt.widthM ?? entry.meanWidthM;
+    const depth = estimateBankfullDepthM(localQ);
+    return createDefaultEmpiricalStation(
+      pt.stationM,
+      pt.bedElevationM ?? 100.0,
+      localQ,
+      entry.manningN,
+      width,
+      depth
+    );
+  });
+
+  const courseTag =
+    entry.originName && entry.disposureName
+      ? `Course: ${entry.originName} -> ${entry.disposureName}. `
+      : '';
+
+  return {
+    id: entry.id,
+    name: `${entry.name} (${entry.reachName})`,
+    description: `${courseTag}${entry.description} Basin: ${entry.basin}. Catchment: ${entry.catchmentAreaKm2.toLocaleString()} km². Strahler Order: ${entry.strahlerOrder}.`,
+    source: 'hydrorivers',
+    accuracyTier: tier,
+    licenseMetadata,
+    centerline,
+    crossSections,
+    bounds,
+    reachLengthM,
+    meanWidthM: entry.meanWidthM,
+    defaultManningN: entry.manningN,
+    upstreamDischargeEstimateM3s: entry.meanDischargeM3s,
+  };
+}
+
 /**
  * Find the nearest global river in our database to a given latitude and longitude.
- * Returns the river entry and distance in kilometers.
+ * Checks distance against EVERY polyline segment of every river from Origin to Disposure.
  */
 export function findNearestGlobalRiver(
   lat: number,
@@ -1162,10 +1412,7 @@ export function findNearestGlobalRiver(
   let minDistance = Infinity;
 
   for (const entry of GLOBAL_RIVER_DATABASE) {
-    const midLat = 0.5 * (entry.bounds[0] + entry.bounds[2]);
-    const midLng = 0.5 * (entry.bounds[1] + entry.bounds[3]);
-    const dist = haversineDistanceKm(lat, lng, midLat, midLng);
-
+    const dist = distancePointToPolylineKm(lat, lng, entry.centerline);
     if (dist < minDistance && dist <= maxDistanceKm) {
       minDistance = dist;
       bestRiver = entry;

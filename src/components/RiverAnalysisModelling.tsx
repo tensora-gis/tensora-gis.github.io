@@ -44,6 +44,7 @@ import {
   findNearestGlobalRiver,
   convertEntryToReachDefinition,
 } from '../river/data/globalRiverDatabase';
+import { detectFullRiverFromOriginToDisposure } from '../river/data/globalRiverSearchService';
 import { RiverDataService } from '../river/data/riverDataService';
 import { generateRiverGridMesh, RiverMeshOptions, scaleMesh } from '../river/geometry/meshGenerator';
 import {
@@ -86,21 +87,46 @@ import { ParaView3DVisualizer } from '../river/components/ParaView3DVisualizer';
 import { LidarTerrainStudio } from '../river/components/LidarTerrainStudio';
 import { sampleLidarTerrainForMesh } from '../river/geometry/lidarService';
 
+function computeDefaultBoundariesForMesh(
+  targetReach: RiverReachDefinition,
+  targetMesh: RiverGridMesh,
+  prev?: Partial<RiverBoundaryConditions>
+): RiverBoundaryConditions {
+  const downstreamSlice = targetMesh.cells.slice(Math.max(0, (targetMesh.nx - 1) * targetMesh.ny));
+  const downstreamInvert =
+    downstreamSlice.length > 0 ? Math.min(...downstreamSlice.map((c) => c.bedElevation)) : 0.0;
+  const estDepth =
+    targetReach.id === 'conical-flume'
+      ? 0.45
+      : Math.max(0.5, Math.min(6.0, (targetReach.meanWidthM || 100.0) * 0.025));
+  const newDownstreamStageM = parseFloat((downstreamInvert + estDepth).toFixed(2));
+  const p0 = targetReach.centerline[0];
+  const pN = targetReach.centerline[targetReach.centerline.length - 1];
+  const elev0 = p0?.bedElevationM ?? downstreamInvert;
+  const elevN = pN?.bedElevationM ?? downstreamInvert;
+  const dz = Math.abs(elev0 - elevN);
+  const estSlope = Math.max(0.0001, dz / Math.max(1, targetReach.reachLengthM));
+
+  return {
+    upstreamType: prev?.upstreamType ?? 'constant-discharge',
+    upstreamDischargeM3s: targetReach.upstreamDischargeEstimateM3s || 1050.0,
+    downstreamType: prev?.downstreamType ?? 'normal-depth',
+    downstreamSlope: estSlope,
+    downstreamStageM: newDownstreamStageM,
+    rainfallMmPerHour: prev?.rainfallMmPerHour ?? 0.0,
+    initialWaterDepthM: estDepth,
+    manningRoughnessDefault: targetReach.defaultManningN || 0.028,
+  };
+}
+
 export const RiverAnalysisModelling: React.FC = () => {
-  // Default to actual real-world river: Rhine River (Basel, Switzerland/Germany)
+  // Default to full Origin-to-Disposure course of the Rhine River (100% meshed by default)
   const [reach, setReach] = useState<RiverReachDefinition>(() => createRhineReach());
   const [mesh, setMesh] = useState<RiverGridMesh>(() => generateRiverGridMesh(reach));
 
-  const [boundaries, setBoundaries] = useState<RiverBoundaryConditions>(() => ({
-    upstreamType: 'constant-discharge',
-    upstreamDischargeM3s: reach.upstreamDischargeEstimateM3s || 1050.0,
-    downstreamType: 'normal-depth',
-    downstreamSlope: 0.00085,
-    downstreamStageM: 242.0,
-    rainfallMmPerHour: 0.0,
-    initialWaterDepthM: 2.8,
-    manningRoughnessDefault: reach.defaultManningN || 0.028,
-  }));
+  const [boundaries, setBoundaries] = useState<RiverBoundaryConditions>(() =>
+    computeDefaultBoundariesForMesh(reach, mesh)
+  );
 
   const [structures, setStructures] = useState<RiverHydraulicStructure[]>([]);
   const [turbParams, setTurbParams] = useState<TurbulenceParameters>(() => ({
@@ -145,6 +171,7 @@ export const RiverAnalysisModelling: React.FC = () => {
   const [selectedCell, setSelectedCell] = useState<{ cell: RiverGridCell; idx: number } | null>(null);
   const [isLidarStudioOpen, setIsLidarStudioOpen] = useState(false);
   const [reachSpanPct, setReachSpanPct] = useState<number>(100);
+  const [reachStartPct, setReachStartPct] = useState<number>(0);
   const [isSyncingEarthDem, setIsSyncingEarthDem] = useState<boolean>(false);
   const [earthDemStatus, setEarthDemStatus] = useState<string | null>(null);
 
@@ -168,7 +195,14 @@ export const RiverAnalysisModelling: React.FC = () => {
   const [meshShiftM, setMeshShiftM] = useState({ x: 0, y: 0, rot: 0 });
 
   // Auto-Detected River Prompt (when clicking map)
-  const [detectedRiver, setDetectedRiver] = useState<{ river: any; distanceKm: number } | null>(null);
+  const [detectedRiver, setDetectedRiver] = useState<{
+    river: any;
+    distanceKm: number;
+    clickedLat: number;
+    clickedLng: number;
+  } | null>(null);
+  const [isDetectingFullRiver, setIsDetectingFullRiver] = useState(false);
+  const [detectRiverError, setDetectRiverError] = useState<string | null>(null);
 
   // Real-Time Simulation State
   const [isSimulating, setIsSimulating] = useState(false);
@@ -294,11 +328,18 @@ export const RiverAnalysisModelling: React.FC = () => {
 
     const map = L.map(mapContainerRef.current, {
       center: [centerLat, centerLng],
-      zoom: 15,
+      zoom: 6,
       zoomControl: false,
       maxZoom: 18,
       minZoom: 2,
     });
+    map.fitBounds(
+      [
+        [minLat, minLng],
+        [maxLat, maxLng],
+      ],
+      { padding: [50, 50], maxZoom: 16 }
+    );
 
     L.control.zoom({ position: 'bottomright' }).addTo(map);
 
@@ -478,11 +519,15 @@ export const RiverAnalysisModelling: React.FC = () => {
           );
         }
       } else {
-        // Clicked on the world map: Auto-detect nearest river
+        // Clicked on the world map: Auto-detect nearest full river or prepare OSM/DEM trace
         const match = findNearestGlobalRiver(e.latlng.lat, e.latlng.lng, 3500);
-        if (match) {
-          setDetectedRiver(match);
-        }
+        setDetectRiverError(null);
+        setDetectedRiver({
+          river: match?.river ?? null,
+          distanceKm: match?.distanceKm ?? Infinity,
+          clickedLat: e.latlng.lat,
+          clickedLng: e.latlng.lng,
+        });
       }
     });
 
@@ -874,11 +919,13 @@ export const RiverAnalysisModelling: React.FC = () => {
     isReinitializingSolverRef.current = true;
     setReach(newReach);
 
-    // Reset reach shortening fraction to 1.0 (100% full river reach)
+    // Reset reach shortening fraction to 1.0 (100% full river Origin to Disposure)
     // and let adaptive resolution compute optimal nx and aspect ratio along this river
     const resetOptions: RiverMeshOptions = {
       ...meshOptions,
       shortenReachFraction: 1.0,
+      startStationM: undefined,
+      endStationM: undefined,
       streamwiseStretchRatio: 1.0,
       streamwiseCellsCount: undefined,
       originOffsetXM: 0,
@@ -888,32 +935,14 @@ export const RiverAnalysisModelling: React.FC = () => {
     setMeshOptions(resetOptions);
     setMeshShiftM({ x: 0, y: 0, rot: 0 });
     setReachSpanPct(100);
+    setReachStartPct(0);
     setEarthDemStatus(null);
 
     const newMesh = generateRiverGridMesh(newReach, resetOptions);
     setMesh(newMesh);
     meshRef.current = newMesh;
 
-    // Calculate reach-appropriate downstream stage and initial water depth to avoid boundary shock
-    const downstreamSlice = newMesh.cells.slice((newMesh.nx - 1) * newMesh.ny);
-    const downstreamInvert = downstreamSlice.length > 0 ? Math.min(...downstreamSlice.map((c) => c.bedElevation)) : 100.0;
-    const estDepth = newReach.id === 'conical-flume' ? 0.45 : Math.max(0.5, Math.min(6.0, newReach.meanWidthM * 0.025));
-    const newDownstreamStageM = parseFloat((downstreamInvert + estDepth).toFixed(2));
-    const p0 = newReach.centerline[0];
-    const pN = newReach.centerline[newReach.centerline.length - 1];
-    const elev0 = p0?.bedElevationM ?? 100.0;
-    const elevN = pN?.bedElevationM ?? 99.0;
-    const dz = Math.abs(elev0 - elevN);
-    const estSlope = Math.max(0.0001, dz / Math.max(1, newReach.reachLengthM));
-
-    const newBoundaries: RiverBoundaryConditions = {
-      ...boundaries,
-      upstreamDischargeM3s: newReach.upstreamDischargeEstimateM3s || 1000.0,
-      downstreamStageM: newDownstreamStageM,
-      initialWaterDepthM: estDepth,
-      downstreamSlope: estSlope,
-      manningRoughnessDefault: newReach.defaultManningN || 0.028,
-    };
+    const newBoundaries = computeDefaultBoundariesForMesh(newReach, newMesh, boundaries);
     setBoundaries(newBoundaries);
 
     // Pre-populate benchmark obstacle if Conical Flume is selected
@@ -1176,7 +1205,21 @@ export const RiverAnalysisModelling: React.FC = () => {
   // Computational Mesh Generation & CFD Discretization Handler
   const handleRegenerateMesh = (updatedOptions: Partial<RiverMeshOptions>) => {
     const merged = { ...meshOptions, ...updatedOptions };
+    if (merged.shortenReachFraction !== undefined && merged.shortenReachFraction >= 0.999) {
+      merged.startStationM = undefined;
+      merged.endStationM = undefined;
+    }
     setMeshOptions(merged);
+    if (merged.shortenReachFraction !== undefined) {
+      const spanPct = Math.max(1, Math.min(100, Math.round(merged.shortenReachFraction * 100)));
+      setReachSpanPct(
+        merged.streamwiseStretchRatio && merged.streamwiseStretchRatio > 1.0 && spanPct === 100
+          ? Math.round(merged.streamwiseStretchRatio * 100)
+          : spanPct
+      );
+      if (spanPct >= 100) setReachStartPct(0);
+    }
+
     const newMesh = generateRiverGridMesh(reach, {
       ...merged,
       originOffsetXM: meshShiftM.x,
@@ -1186,6 +1229,16 @@ export const RiverAnalysisModelling: React.FC = () => {
     });
     setMesh(newMesh);
     meshRef.current = newMesh;
+
+    // Keep downstream outlet stage physically valid if reach outlet shifted when shortened
+    const updatedBoundaries = computeDefaultBoundariesForMesh(reach, newMesh, boundariesRef.current);
+    const finalBoundaries: RiverBoundaryConditions = {
+      ...boundariesRef.current,
+      downstreamStageM: updatedBoundaries.downstreamStageM,
+      downstreamSlope: updatedBoundaries.downstreamSlope,
+    };
+    setBoundaries(finalBoundaries);
+    boundariesRef.current = finalBoundaries;
 
     // Re-index all existing solid structures on the new discretized mesh
     const updatedStructures = structures.map((s) => {
@@ -1202,7 +1255,7 @@ export const RiverAnalysisModelling: React.FC = () => {
     setStructures(updatedStructures);
     structuresRef.current = updatedStructures;
 
-    const newHydro = createInitialHydroState(newMesh, boundariesRef.current, updatedStructures);
+    const newHydro = createInitialHydroState(newMesh, finalBoundaries, updatedStructures);
     const newTurb = createInitialTurbulenceState(newMesh);
     const newSed = createInitialSedimentState(newMesh);
 
@@ -1214,33 +1267,76 @@ export const RiverAnalysisModelling: React.FC = () => {
     turbRef.current = newTurb;
     sedRef.current = newSed;
 
-    setCadNotification(`Mesh discretized: ${newMesh.nx}×${newMesh.ny} cells (${newMesh.cells.length} finite volumes, ${updatedStructures.length} structures updated)`);
+    setCadNotification(`Mesh discretized: ${newMesh.nx}×${newMesh.ny} cells (${newMesh.cells.length} finite volumes, ${(newMesh.reachLengthM / 1000).toFixed(2)} km)`);
     setTimeout(() => setCadNotification(null), 3500);
   };
 
   // Interactive Reach Span & Elongation / Shortening along River Shape
-  const handleUpdateReachSpan = (newPct: number) => {
-    const clamped = Math.max(10, Math.min(300, Math.round(newPct)));
+  const handleUpdateReachSpan = (newPct: number, explicitStartPct?: number) => {
+    const clamped = Math.max(1, Math.min(300, Math.round(newPct)));
+    const rawStart = explicitStartPct !== undefined ? explicitStartPct : reachStartPct;
+    const clampedStart = clamped >= 100 ? 0 : Math.max(0, Math.min(100 - clamped, Math.round(rawStart)));
     setReachSpanPct(clamped);
+    setReachStartPct(clampedStart);
     const ratio = clamped / 100.0;
     if (clamped < 100) {
+      const startStationM = clampedStart > 0 ? (clampedStart / 100.0) * reach.reachLengthM : undefined;
+      const endStationM =
+        startStationM !== undefined
+          ? Math.min(reach.reachLengthM, startStationM + reach.reachLengthM * ratio)
+          : undefined;
       handleRegenerateMesh({
         shortenReachFraction: ratio,
+        startStationM,
+        endStationM,
         streamwiseStretchRatio: 1.0,
         streamwiseCellsCount: undefined,
       });
     } else if (clamped > 100) {
       handleRegenerateMesh({
         shortenReachFraction: 1.0,
+        startStationM: undefined,
+        endStationM: undefined,
         streamwiseStretchRatio: ratio,
         streamwiseCellsCount: undefined,
       });
     } else {
       handleRegenerateMesh({
         shortenReachFraction: 1.0,
+        startStationM: undefined,
+        endStationM: undefined,
         streamwiseStretchRatio: 1.0,
         streamwiseCellsCount: undefined,
       });
+    }
+  };
+
+  const handleFocusActiveMesh = () => {
+    if (!mapInstanceRef.current || !meshRef.current.bounds) return;
+    const [minLat, minLng, maxLat, maxLng] = meshRef.current.bounds;
+    mapInstanceRef.current.flyToBounds(
+      [
+        [minLat, minLng],
+        [maxLat, maxLng],
+      ],
+      { padding: [50, 50], duration: 1.0, maxZoom: 16 }
+    );
+  };
+
+  const handleTraceFullRiverAtClick = async (lat: number, lng: number, preferLiveOsm: boolean) => {
+    setIsDetectingFullRiver(true);
+    setDetectRiverError(null);
+    try {
+      const result = await detectFullRiverFromOriginToDisposure(lat, lng, { preferLiveOsm });
+      await handleSelectReach(result.reach);
+      setCadNotification(
+        `Loaded full ${result.reach.name} (${(result.reach.reachLengthM / 1000).toFixed(1)} km Origin → Disposure, ${result.sourceType})`
+      );
+      setTimeout(() => setCadNotification(null), 5000);
+    } catch (err: any) {
+      setDetectRiverError(err?.message || 'Could not detect waterway at this point.');
+    } finally {
+      setIsDetectingFullRiver(false);
     }
   };
 
@@ -1968,17 +2064,17 @@ export const RiverAnalysisModelling: React.FC = () => {
               📐 Mesh Studio ({mesh.nx}×{mesh.ny})
             </button>
 
-            {/* Interactive Reach Span: Shorten (10%-90%) or Elongate (110%-300%) along River Shape */}
+            {/* Interactive Reach Span: Shorten (1%-99%) or Elongate (101%-300%) along River Shape */}
             <div
               className="flex items-center gap-1 bg-slate-900/90 border border-slate-700/80 rounded px-1.5 py-0.5 shadow-sm text-[11px] ml-0.5"
-              title="Interactive Reach Length Span: Shorten (10%-90%) or Elongate (110%-300%) computational mesh along river channel"
+              title="Interactive Reach Length Span: Shorten (1%-99%) along full river or Elongate (101%-300%)"
             >
               <span className="text-[10px] text-cyan-400 font-semibold uppercase tracking-wider">Span:</span>
               <button
                 type="button"
-                onClick={() => handleUpdateReachSpan(Math.max(10, reachSpanPct - 10))}
+                onClick={() => handleUpdateReachSpan(Math.max(1, reachSpanPct <= 10 ? reachSpanPct - 2 : reachSpanPct - 10))}
                 className="w-4 h-4 flex items-center justify-center rounded bg-slate-800 hover:bg-slate-700 text-cyan-300 font-bold border border-slate-700 hover:border-cyan-500 transition leading-none text-xs"
-                title="Shorten mesh coverage along river (-10%)"
+                title="Shorten mesh coverage along river"
               >
                 −
               </button>
@@ -1987,25 +2083,36 @@ export const RiverAnalysisModelling: React.FC = () => {
               </span>
               <button
                 type="button"
-                onClick={() => handleUpdateReachSpan(Math.min(300, reachSpanPct + 10))}
+                onClick={() => handleUpdateReachSpan(Math.min(300, reachSpanPct < 10 ? 10 : reachSpanPct + 10))}
                 className="w-4 h-4 flex items-center justify-center rounded bg-slate-800 hover:bg-slate-700 text-cyan-300 font-bold border border-slate-700 hover:border-cyan-500 transition leading-none text-xs"
-                title="Elongate mesh along river (+10%)"
+                title="Expand mesh coverage along river"
               >
                 +
               </button>
               <span className="text-[10px] text-slate-400 font-mono hidden sm:inline">
-                {(mesh.reachLengthM / 1000).toFixed(2)}km
+                {mesh.reachLengthM >= 1000
+                  ? `${(mesh.reachLengthM / 1000).toFixed(mesh.reachLengthM >= 100000 ? 0 : 1)}km`
+                  : `${mesh.reachLengthM.toFixed(0)}m`}
               </span>
               {reachSpanPct !== 100 && (
                 <button
                   type="button"
-                  onClick={() => handleUpdateReachSpan(100)}
+                  onClick={() => handleUpdateReachSpan(100, 0)}
                   className="text-[9px] text-amber-400 hover:text-amber-300 underline font-medium ml-0.5"
-                  title="Reset to 100% full river reach"
+                  title="Reset to 100% full Origin-to-Disposure river"
                 >
                   Full
                 </button>
               )}
+              <button
+                type="button"
+                onClick={handleFocusActiveMesh}
+                className="text-[10px] text-cyan-300 hover:text-white px-1 rounded bg-slate-800/80 border border-slate-700/80 ml-0.5"
+                title="Fit map view to active meshed river bounds"
+                aria-label="Fit map to active mesh"
+              >
+                ⌖
+              </button>
             </div>
 
             {/* Move & Align Mesh Button (Direct Drag & Drop) */}
@@ -2437,28 +2544,87 @@ export const RiverAnalysisModelling: React.FC = () => {
             <div className="flex items-center justify-between border-b border-slate-800 pb-1.5">
               <span className="font-bold text-cyan-400 flex items-center gap-1.5">
                 <span>🌊</span>
-                <span>Auto-Detected River</span>
+                <span>Origin → Disposure River Detection</span>
               </span>
-              <button onClick={() => setDetectedRiver(null)} className="text-slate-400 hover:text-white">
+              <button
+                type="button"
+                onClick={() => setDetectedRiver(null)}
+                className="text-slate-400 hover:text-white"
+              >
                 ✕
               </button>
             </div>
-            <div>
-              <div className="font-semibold text-slate-100">{detectedRiver.river.name}</div>
-              <div className="text-[11px] text-slate-400">
-                {detectedRiver.river.reachName} • Q ≈ {detectedRiver.river.meanDischargeM3s.toLocaleString()} m³/s • W ≈{' '}
-                {detectedRiver.river.meanWidthM} m
+
+            {detectedRiver.river && (
+              <div>
+                <div className="font-semibold text-slate-100">{detectedRiver.river.name}</div>
+                <div className="text-[11px] text-slate-400">
+                  {detectedRiver.river.originName || 'Origin'} → {detectedRiver.river.disposureName || 'Disposure'}
+                </div>
+                <div className="text-[10px] text-slate-400 mt-0.5">
+                  Q ≈ {detectedRiver.river.meanDischargeM3s.toLocaleString()} m³/s • W ≈{' '}
+                  {detectedRiver.river.meanWidthM} m • {detectedRiver.distanceKm.toFixed(0)} km from pin
+                </div>
               </div>
-              <div className="text-[10px] text-slate-500 mt-0.5">
-                Distance: {detectedRiver.distanceKm.toFixed(0)} km from map click
-              </div>
+            )}
+
+            <div className="text-[10px] text-slate-400 font-mono">
+              Pin: [{detectedRiver.clickedLat.toFixed(4)}, {detectedRiver.clickedLng.toFixed(4)}]
             </div>
-            <button
-              onClick={() => handleSelectReach(convertEntryToReachDefinition(detectedRiver.river))}
-              className="w-full py-1.5 bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 text-white rounded-lg text-xs font-bold transition shadow"
-            >
-              Simulate {detectedRiver.river.name} in 2D CFD →
-            </button>
+
+            {detectRiverError && (
+              <div className="text-[11px] text-rose-300 bg-rose-950/70 border border-rose-800/70 px-2 py-1 rounded-lg">
+                {detectRiverError}
+              </div>
+            )}
+
+            {detectedRiver.river && detectedRiver.distanceKm <= 60 ? (
+              <>
+                <button
+                  type="button"
+                  disabled={isDetectingFullRiver}
+                  onClick={() => handleSelectReach(convertEntryToReachDefinition(detectedRiver.river))}
+                  className="w-full py-1.5 bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 text-white rounded-lg text-xs font-bold transition shadow"
+                >
+                  Mesh Full {detectedRiver.river.name} (Origin → Disposure) →
+                </button>
+                <button
+                  type="button"
+                  disabled={isDetectingFullRiver}
+                  onClick={() =>
+                    void handleTraceFullRiverAtClick(detectedRiver.clickedLat, detectedRiver.clickedLng, true)
+                  }
+                  className="w-full py-1 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-cyan-300 rounded-lg text-[11px] font-medium transition"
+                >
+                  {isDetectingFullRiver ? 'Tracing OSM + Copernicus DEM...' : 'Trace Exact Live Waterway at Pin (OSM + DEM)'}
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  disabled={isDetectingFullRiver}
+                  onClick={() =>
+                    void handleTraceFullRiverAtClick(detectedRiver.clickedLat, detectedRiver.clickedLng, true)
+                  }
+                  className="w-full py-1.5 bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 text-white rounded-lg text-xs font-bold transition shadow"
+                >
+                  {isDetectingFullRiver
+                    ? 'Tracing Origin → Disposure (OSM + DEM)...'
+                    : '🌊 Trace Full River at Pin (Origin → Disposure)'}
+                </button>
+                {detectedRiver.river && (
+                  <button
+                    type="button"
+                    disabled={isDetectingFullRiver}
+                    onClick={() => handleSelectReach(convertEntryToReachDefinition(detectedRiver.river))}
+                    className="w-full py-1 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 rounded-lg text-[11px] font-medium transition"
+                  >
+                    Or load {detectedRiver.river.name} ({detectedRiver.distanceKm.toFixed(0)} km away)
+                  </button>
+                )}
+              </>
+            )}
           </div>
         )}
 
@@ -2815,48 +2981,49 @@ export const RiverAnalysisModelling: React.FC = () => {
             <div className="space-y-4 text-xs">
               {/* Primary: River Reach Coverage & Centerline Shortening */}
               <div className="bg-slate-950/80 p-3.5 rounded-xl border border-cyan-800/60 shadow-inner space-y-3">
-                <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+                <div className="flex items-center justify-between border-b border-slate-800 pb-2 flex-wrap gap-2">
                   <div>
                     <span className="text-cyan-400 font-bold uppercase tracking-wider text-[11px] flex items-center gap-1.5">
-                      <span>🌊</span> River Reach Coverage & Centerline Shortening
+                      <span>🌊</span> Full-River Origin-to-Disposure Coverage &amp; Shortening
                     </span>
                     <span className="text-[10px] text-slate-400 block mt-0.5">
-                      Full River Reach Length: <strong className="text-slate-200">{(reach.reachLengthM / 1000).toFixed(2)} km</strong> ({reach.reachLengthM.toLocaleString()} m)
+                      Full Course Length: <strong className="text-slate-200">{(reach.reachLengthM / 1000).toFixed(2)} km</strong> ({Math.round(reach.reachLengthM).toLocaleString()} m)
                     </span>
                   </div>
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-1 flex-wrap">
                     <button
                       type="button"
-                      onClick={() => handleRegenerateMesh({ shortenReachFraction: 1.0, streamwiseStretchRatio: 1.0 })}
-                      className={`px-2.5 py-1 rounded text-[10px] font-bold border transition ${
-                        (meshOptions.shortenReachFraction ?? 1.0) >= 0.99
+                      onClick={() => handleUpdateReachSpan(100, 0)}
+                      className={`px-2 py-1 rounded text-[10px] font-bold border transition ${
+                        (meshOptions.shortenReachFraction ?? 1.0) >= 0.999
                           ? 'bg-emerald-950 border-emerald-500 text-emerald-300 shadow-sm'
                           : 'bg-slate-900 border-slate-700 text-slate-300 hover:border-emerald-500/60'
                       }`}
-                      title="Simulate 100% full river reach from inlet to outlet"
+                      title="Simulate 100% complete river from Origin to Disposure"
                     >
                       ✓ Full River (100%)
                     </button>
+                    {[75, 50, 25, 10, 2].map((pctPreset) => (
+                      <button
+                        key={pctPreset}
+                        type="button"
+                        onClick={() => handleUpdateReachSpan(pctPreset)}
+                        className={`px-2 py-1 border rounded text-[10px] font-semibold transition ${
+                          Math.round((meshOptions.shortenReachFraction ?? 1.0) * 100) === pctPreset
+                            ? 'bg-cyan-950 border-cyan-500 text-cyan-300'
+                            : 'bg-slate-900 hover:bg-slate-800 text-slate-300 border-slate-700'
+                        }`}
+                      >
+                        {pctPreset}%
+                      </button>
+                    ))}
                     <button
                       type="button"
-                      onClick={() => handleRegenerateMesh({ shortenReachFraction: 0.75 })}
-                      className="px-2 py-1 bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-700 rounded text-[10px] font-semibold"
+                      onClick={handleFocusActiveMesh}
+                      className="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-slate-700 rounded text-[10px] font-semibold"
+                      title="Zoom map directly to active sub-reach or full river mesh"
                     >
-                      75%
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleRegenerateMesh({ shortenReachFraction: 0.50 })}
-                      className="px-2 py-1 bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-700 rounded text-[10px] font-semibold"
-                    >
-                      50%
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleRegenerateMesh({ shortenReachFraction: 0.25 })}
-                      className="px-2 py-1 bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-700 rounded text-[10px] font-semibold"
-                    >
-                      25%
+                      ⌖ Focus Map
                     </button>
                   </div>
                 </div>
@@ -2865,32 +3032,64 @@ export const RiverAnalysisModelling: React.FC = () => {
                   <div className="flex justify-between items-center text-slate-300 font-semibold mb-1">
                     <span>Active Computational Mesh Span</span>
                     <span className="font-mono text-cyan-300 text-xs">
-                      {((meshOptions.shortenReachFraction ?? 1.0) * 100).toFixed(0)}%
+                      {Math.round((meshOptions.shortenReachFraction ?? 1.0) * 100)}%
                       <span className="text-slate-400 font-normal ml-1.5">
-                        ({(((reach.reachLengthM * (meshOptions.shortenReachFraction ?? 1.0))) / 1000).toFixed(2)} km of {(reach.reachLengthM / 1000).toFixed(2)} km)
+                        ({(mesh.reachLengthM / 1000).toFixed(2)} km of {(reach.reachLengthM / 1000).toFixed(2)} km)
                       </span>
                     </span>
                   </div>
                   <input
                     type="range"
-                    min="10"
+                    min="1"
                     max="100"
-                    step="5"
-                    value={Math.round((meshOptions.shortenReachFraction ?? 1.0) * 100)}
-                    onChange={(e) =>
-                      handleRegenerateMesh({ shortenReachFraction: parseInt(e.target.value) / 100.0 })
-                    }
+                    step="1"
+                    aria-label="Shorten river mesh coverage percentage"
+                    value={Math.max(1, Math.min(100, Math.round((meshOptions.shortenReachFraction ?? 1.0) * 100)))}
+                    onChange={(e) => handleUpdateReachSpan(parseInt(e.target.value, 10))}
                     className="w-full accent-cyan-500 cursor-pointer"
                   />
                   <div className="flex justify-between text-[10px] text-slate-500 mt-1">
-                    <span>10% (Short Inlet Reach)</span>
-                    <span className="text-emerald-400 font-semibold">100% (Full River CFD)</span>
+                    <span>1% (Short Local Sub-Reach)</span>
+                    <span className="text-emerald-400 font-semibold">100% (Full Origin → Disposure)</span>
                   </div>
-                  <p className="text-[10px] text-slate-400 mt-1.5 leading-relaxed">
-                    Intelligently draws and clips the 2D computational grid along the physical river centerline.
-                    The mesh conforms to all river bends and cross-sections without skewing away from the natural channel.
-                  </p>
                 </div>
+
+                {(meshOptions.shortenReachFraction ?? 1.0) < 0.999 && (
+                  <div className="pt-2 border-t border-slate-800/80">
+                    <div className="flex justify-between items-center text-slate-300 font-semibold mb-1">
+                      <span>Sub-Reach Origin Offset along River</span>
+                      <span className="font-mono text-amber-300 text-xs">
+                        {reachStartPct}% → {Math.min(100, reachStartPct + Math.round((meshOptions.shortenReachFraction ?? 1.0) * 100))}%
+                        <span className="text-slate-400 font-normal ml-1.5">
+                          ({((reachStartPct / 100) * (reach.reachLengthM / 1000)).toFixed(1)} km downstream of origin)
+                        </span>
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min="0"
+                      max={Math.max(0, 100 - Math.max(1, Math.round((meshOptions.shortenReachFraction ?? 1.0) * 100)))}
+                      step="1"
+                      aria-label="Sub-reach start offset percentage from river origin"
+                      value={Math.min(reachStartPct, Math.max(0, 100 - Math.max(1, Math.round((meshOptions.shortenReachFraction ?? 1.0) * 100))))}
+                      onChange={(e) =>
+                        handleUpdateReachSpan(
+                          Math.round((meshOptions.shortenReachFraction ?? 1.0) * 100),
+                          parseInt(e.target.value, 10)
+                        )
+                      }
+                      className="w-full accent-amber-500 cursor-pointer"
+                    />
+                    <div className="flex justify-between text-[10px] text-slate-500 mt-0.5">
+                      <span>0% (Headwaters Origin)</span>
+                      <span>Downstream Mouth Disposure</span>
+                    </div>
+                  </div>
+                )}
+
+                <p className="text-[10px] text-slate-400 leading-relaxed">
+                  All rivers mesh 100% from Origin to Disposure by default. Shortening focuses the full high-resolution curvilinear grid onto any chosen section along the real channel centerline.
+                </p>
               </div>
 
               {/* Row 1: nx and ny */}
